@@ -1751,6 +1751,7 @@ where
     let mut signs_all: Vec<crate::ocr::SignCue> = Vec::new();
     let mut memory = TranslationMemory::default();
     let mut any_gap_fill = false;
+    let mut last_progress = 0;
     let title_opt = (!title.trim().is_empty()).then_some(title);
     let safe_title = if title.trim().is_empty() {
         video_id.to_string()
@@ -1759,7 +1760,10 @@ where
     };
 
     for (seg_idx, &(seg_start_sec, seg_len_sec)) in session.segments.iter().enumerate() {
-        let scan_pct = 18 + (((seg_idx * 78) / total_segs) as u8).min(78);
+        let scan_pct = monotonic_progress(
+            &mut last_progress,
+            18 + (((seg_idx * 78) / total_segs) as u8).min(78),
+        );
         on_progress(
             scan_pct,
             format!(
@@ -1815,7 +1819,10 @@ where
             any_gap_fill = true;
         }
 
-        let tr_pct = (scan_pct + (38 / (total_segs as u8).max(1)).max(2)).min(97);
+        let tr_pct = monotonic_progress(
+            &mut last_progress,
+            (scan_pct + (38 / (total_segs as u8).max(1)).max(2)).min(97),
+        );
         on_progress(
             tr_pct,
             format!(
@@ -1901,7 +1908,10 @@ where
         }
 
         // Ensure progress jumps >= 22% right after Segment 0 so Extension immediately renders live!
-        let done_seg_pct = (22 + (((seg_idx + 1) * 75) / total_segs) as u8).min(98);
+        let done_seg_pct = monotonic_progress(
+            &mut last_progress,
+            (22 + (((seg_idx + 1) * 75) / total_segs) as u8).min(98),
+        );
         on_progress(
             done_seg_pct,
             format!(
@@ -1935,6 +1945,11 @@ where
         signs: signs_all,
         memory,
     }))
+}
+
+fn monotonic_progress(last: &mut u8, next: u8) -> u8 {
+    *last = (*last).max(next);
+    *last
 }
 
 async fn extract_raw_cues<F>(
@@ -3397,6 +3412,14 @@ pub async fn restore_subtitles_from_cloud(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progressive_ocr_progress_never_decreases_and_finishes_at_100() {
+        let mut last = 0;
+        let events = [47, 44, 72, 70, 100].map(|next| monotonic_progress(&mut last, next));
+        assert!(events.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(events.last(), Some(&100));
+    }
 
     fn mk_cue(start_ms: u64, end_ms: u64, original: &str) -> SubtitleCue {
         SubtitleCue {
