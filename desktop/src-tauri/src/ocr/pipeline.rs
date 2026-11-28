@@ -1051,6 +1051,19 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_roi_keeps_complete_low_contrast_subtitle() {
+        let frames = vec![
+            (146_000, vec![mk_box("算了妹妹只有一个", 0.5, 0.5)]),
+            (146_250, vec![mk_box("算了妹妹只有", 1.0, 0.5)]),
+            (146_500, vec![mk_box("算了妹妹只有", 1.0, 0.5)]),
+            (146_750, vec![mk_box("算了妹妹只有", 1.0, 0.5)]),
+        ];
+        let cues = merge_roi_frames_into_cues(&frames, 250);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].original, "算了妹妹只有一个");
+    }
+
+    #[test]
     fn test_pixel_diff_mad_identifies_static_vs_changed_frames() {
         let w = 64u32;
         let h = 16u32;
