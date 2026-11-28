@@ -367,13 +367,14 @@ pub fn merge_roi_frames_into_cues(
             let na = normalize_ocr_text(&active.best_text);
             let nb = normalize_ocr_text(&text);
             let min_chars = na.chars().count().min(nb.chars().count());
-            let fade_substr =
-                (na.contains(&nb) || nb.contains(&na)) && min_chars >= 3 && active.frame_count <= 3;
+            let fade_substr = (na.contains(&nb) || nb.contains(&na)) && min_chars >= 2;
 
-            if sim >= 0.78 || fade_substr {
+            if ts_ms <= active.end_ms && (sim >= 0.78 || fade_substr) {
                 active.end_ms = ts_ms + frame_step_ms;
                 active.frame_count += 1;
-                if cand_score > active.best_score {
+                if (fade_substr && nb.chars().count() > na.chars().count())
+                    || ((!fade_substr || na == nb) && cand_score > active.best_score)
+                {
                     active.best_score = cand_score;
                     active.best_text = text;
                     active.best_conf = conf;
@@ -385,7 +386,7 @@ pub fn merge_roi_frames_into_cues(
             if finished.frame_count >= 2 || finished.best_conf >= 0.74 {
                 cues.push(SubtitleCue {
                     start_ms: finished.start_ms,
-                    end_ms: ts_ms,
+                    end_ms: finished.end_ms.min(ts_ms),
                     original: finished.best_text,
                     translated: String::new(),
                     speaker: None,
@@ -415,7 +416,6 @@ pub fn merge_roi_frames_into_cues(
         }
     }
 
-    // Bridge short 1–3 frame OCR dropouts (e.g. 500–850ms) so one subtitle is not split into two identical cues.
     let mut merged: Vec<SubtitleCue> = Vec::with_capacity(cues.len());
     for cue in cues {
         if let Some(prev) = merged.last_mut() {
@@ -425,7 +425,7 @@ pub fn merge_roi_frames_into_cues(
                 .min(normalize_ocr_text(&cue.original).chars().count());
             let same_cue = char_similarity(&prev.original, &cue.original) >= 0.85
                 || (min_len >= 4 && char_bag_overlap(&prev.original, &cue.original) >= 0.72);
-            if cue.start_ms <= prev.end_ms + 850 && same_cue {
+            if cue.start_ms <= prev.end_ms && same_cue {
                 prev.end_ms = prev.end_ms.max(cue.end_ms);
                 if cue.original.chars().count() > prev.original.chars().count() {
                     prev.original = cue.original;
@@ -1027,6 +1027,27 @@ mod tests {
         assert_eq!(cues[1].original, "你说什么？！");
         assert_eq!(cues[1].start_ms, 1500);
         assert_eq!(cues[1].end_ms, 2000);
+    }
+
+    #[test]
+    fn test_merge_roi_fade_fragments_and_repeated_dialogue() {
+        let frames = vec![
+            (56_000, vec![mk_box("走上人生巅峰", 0.9, 0.5)]),
+            (56_250, vec![mk_box("走上人生巅峰", 0.9, 0.5)]),
+            (56_500, vec![mk_box("走上人生巅峰", 0.9, 0.5)]),
+            (56_750, vec![mk_box("走上", 0.9, 0.5)]),
+            (57_000, vec![mk_box("然后天降广告牌", 0.9, 0.5)]),
+            (57_250, vec![]),
+            (57_500, vec![]),
+            (57_750, vec![mk_box("然后天降广告牌", 0.9, 0.5)]),
+        ];
+        let cues = merge_roi_frames_into_cues(&frames, 250);
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].original, "走上人生巅峰");
+        assert_eq!((cues[0].start_ms, cues[0].end_ms), (56_000, 57_000));
+        assert_eq!(cues[1].original, "然后天降广告牌");
+        assert_eq!(cues[2].original, "然后天降广告牌");
+        assert!(cues.windows(2).all(|pair| pair[0].end_ms <= pair[1].start_ms));
     }
 
     #[test]
