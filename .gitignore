@@ -13,3 +13,4 @@ server/tmp/
 desktop/src-tauri/target/
 dist/
 video/node_modules/
+.codemap
