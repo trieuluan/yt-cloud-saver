@@ -258,7 +258,7 @@ pub fn merge_roi_frames_into_cues(
 
         // Prioritize the primary centered subtitle line so background paper/table text in ROI
         // cannot crowd out the actual dialogue line.
-        if valid.len() > 2 {
+        if valid.len() > 1 {
             let score_box = |b: &OcrTextBox| -> f32 {
                 let center_w = (1.0 - (b.center_x() - 0.5).abs() * 1.4).max(0.2);
                 let len_w = (b.text.chars().count().min(16) as f32).sqrt().max(1.0);
@@ -278,7 +278,9 @@ pub fn merge_roi_frames_into_cues(
             valid.retain(|b| {
                 std::ptr::eq(*b, primary)
                     || ((b.center_y() - anchor_y).abs() <= anchor_h * 2.0
-                        && b.height >= anchor_h * 0.55)
+                        && b.height >= anchor_h * 0.55
+                        && ((b.center_y() - anchor_y).abs() <= anchor_h
+                            || b.height >= anchor_h * 0.75))
             });
         }
 
@@ -845,7 +847,7 @@ pub async fn scan_video_ocr_segment(
         let upper_h = session.locked_roi.y_top.clamp(0.25, 0.85);
         let sign_out_pattern = seg_dir.join("sign_%04d.jpg").to_string_lossy().to_string();
         let filter_complex = format!(
-            "[0:v]split=2[vroi][vsign];[vroi]fps=4,crop=iw:ih*{:.4}:0:ih*{:.4},scale='min(640,iw)':-2[outroi];[vsign]fps=1,crop=iw:ih*{upper_h:.4}:0:0,scale='min(640,iw)':-2[outsign]",
+            "[0:v]split=2[vroi][vsign];[vroi]fps=4,crop=iw:ih*{:.4}:0:ih*{:.4},scale='min(1280,iw*2)':-2[outroi];[vsign]fps=1,crop=iw:ih*{upper_h:.4}:0:0,scale='min(640,iw)':-2[outsign]",
             session.locked_roi.height, session.locked_roi.y_top
         );
         Command::new(ffmpeg)
@@ -877,7 +879,7 @@ pub async fn scan_video_ocr_segment(
             .status
     } else {
         let roi_vf = format!(
-            "fps=4,crop=iw:ih*{:.4}:0:ih*{:.4},scale='min(640,iw)':-2",
+            "fps=4,crop=iw:ih*{:.4}:0:ih*{:.4},scale='min(1280,iw*2)':-2",
             session.locked_roi.height, session.locked_roi.y_top
         );
         Command::new(ffmpeg)
@@ -1016,6 +1018,20 @@ pub async fn scan_video_ocr_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_merge_real_vision_frames() {
+        for (fixture, text) in [
+            (include_str!("fixtures/vision-084750.json"), "我拼了命也要赚钱养她"),
+            (include_str!("fixtures/vision-157000.json"), "我的表在车祸中碎了"),
+            (include_str!("fixtures/vision-271000.json"), "你不会是谈恋爱了吧"),
+            (include_str!("fixtures/vision-775000.json"), "直接一张端城票送原主"),
+        ] {
+            let frames: Vec<(u64, Vec<OcrTextBox>)> = serde_json::from_str(fixture).unwrap();
+            let cues = merge_roi_frames_into_cues(&frames, 250);
+            assert_eq!(cues.iter().filter(|cue| cue.original == text).count(), 1, "{cues:?}");
+        }
+    }
 
     fn mk_box(text: &str, conf: f32, cx: f32) -> OcrTextBox {
         OcrTextBox {

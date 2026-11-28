@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Deserialize))]
 pub struct OcrTextBox {
     pub text: String,
     pub confidence: f32,
