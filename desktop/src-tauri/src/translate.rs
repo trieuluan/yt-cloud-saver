@@ -1380,10 +1380,45 @@ fn find_segment_speech_gaps(
         prev_end = prev_end.max(c.end_ms);
     }
     if seg_end_ms > prev_end + MIN_GAP_MS {
-        gaps.push((prev_end + 150, (seg_end_ms - 150).min(prev_end + 35_000)));
+        gaps.push((prev_end + 150, seg_end_ms - 150));
     }
-    gaps.truncate(2);
     gaps
+}
+
+fn select_audio_gaps(
+    gaps: &[(u64, u64)],
+    offset_ms: u64,
+    scores: Option<&[crate::yamnet::YamnetFrameScore]>,
+    pcm: Option<&[i16]>,
+    budget_ms: u64,
+) -> Vec<(u64, u64)> {
+    let mut remaining = budget_ms;
+    let mut selected = Vec::new();
+    for &(start, end) in gaps {
+        let rel_start = start.saturating_sub(offset_ms) as usize;
+        let rel_end = end.saturating_sub(offset_ms) as usize;
+        let has_audio = if let Some(frames) = scores.filter(|frames| !frames.is_empty()) {
+            let first = (rel_start / 480).min(frames.len());
+            let last = (rel_end / 480).min(frames.len());
+            first == last || frames[first..last].iter()
+                .filter(|frame| frame.male + frame.female >= 0.22).count() >= 5
+        } else if let Some(samples) = pcm {
+            let first = (rel_start * 16).min(samples.len());
+            let last = (rel_end * 16).min(samples.len());
+            first == last || samples[first..last].chunks(1600).filter(|frame| {
+                frame.iter().map(|sample| (*sample as f64).powi(2)).sum::<f64>()
+                    / frame.len() as f64 >= 164.0_f64.powi(2)
+            }).count() >= 5
+        } else {
+            true
+        };
+        if has_audio && remaining >= 2_500 {
+            let selected_end = end.min(start.saturating_add(remaining));
+            selected.push((start, selected_end));
+            remaining -= selected_end - start;
+        }
+    }
+    selected
 }
 
 fn filter_gap_cues(cues: &mut Vec<SubtitleCue>, ocr: &[SubtitleCue]) {
@@ -1507,6 +1542,22 @@ async fn postprocess_ocr_segment_audio(
         None
     };
 
+    let pcm = if yamnet_scores.as_ref().map_or(true, |scores| scores.is_empty()) && !gaps.is_empty() {
+        hound::WavReader::open(&seg_wav).ok().and_then(|mut reader| {
+            reader.samples::<i16>().collect::<Result<Vec<_>, _>>().ok()
+        })
+    } else {
+        None
+    };
+    let budget_ms = std::env::var("YTCS_GAP_FILL_MAX_SECONDS_PER_SEGMENT")
+        .ok().and_then(|value| value.parse::<u64>().ok())
+        .map(|seconds| seconds.saturating_mul(1000))
+        .unwrap_or(seg_end_ms.saturating_sub(seg_offset_ms));
+    let selected_gaps = select_audio_gaps(&gaps, seg_offset_ms, yamnet_scores.as_deref(), pcm.as_deref(), budget_ms);
+    if !gaps.is_empty() {
+        let duration_ms: u64 = selected_gaps.iter().map(|(start, end)| end - start).sum();
+        eprintln!("[gap-fill] segment {seg_idx}: {} candidates, {} selected, {:.1}s audio; cloud billing and latency depend on provider", gaps.len(), selected_gaps.len(), duration_ms as f64 / 1000.0);
+    }
     let mut used_gap_fill = false;
     if !gaps.is_empty() {
         let is_cloud =
@@ -1527,22 +1578,8 @@ async fn postprocess_ocr_segment_audio(
             } else {
                 config.whisper_language.trim()
             };
-            for (g_idx, (g_start, g_end)) in gaps.iter().enumerate() {
+            for (g_idx, (g_start, g_end)) in selected_gaps.iter().enumerate() {
                 let rel_start_ms = g_start.saturating_sub(seg_offset_ms);
-                let rel_end_ms = g_end.saturating_sub(seg_offset_ms);
-                if let Some(ref scores) = yamnet_scores {
-                    let f_start = (rel_start_ms as usize) / 480;
-                    let f_end = ((rel_end_ms as usize) / 480).min(scores.len());
-                    if f_end > f_start {
-                        let speech_frames = scores[f_start..f_end]
-                            .iter()
-                            .filter(|s| (s.male + s.female) >= 0.22)
-                            .count();
-                        if speech_frames < 5 {
-                            continue;
-                        }
-                    }
-                }
                 let dur_sec = ((*g_end - *g_start) as f64) / 1000.0;
                 if dur_sec < 2.5 {
                     continue;
@@ -1618,6 +1655,7 @@ async fn postprocess_ocr_segment_audio(
                 let _ = fs::remove_file(&slice_path);
                 cleanup_whisper_cues(&mut gap_cues);
                 filter_gap_cues(&mut gap_cues, seg_cues);
+                eprintln!("[gap-fill] segment {seg_idx} gap {g_idx}: {} cues added", gap_cues.len());
                 if !gap_cues.is_empty() {
                     used_gap_fill = true;
                     seg_cues.extend(gap_cues);
@@ -3368,6 +3406,27 @@ mod tests {
             translated: String::new(),
             speaker: None,
         }
+    }
+
+    #[test]
+    fn test_select_audio_gaps() {
+        let cues = vec![mk_cue(9_000, 10_000, "a"), mk_cue(19_000, 20_000, "b"), mk_cue(29_000, 30_000, "c")];
+        let gaps = find_segment_speech_gaps(&cues, 0, 40_000);
+        assert_eq!(gaps.len(), 4);
+        let mut pcm = vec![0i16; 40 * 16_000];
+        for &(start, end) in &gaps[..3] {
+            pcm[start as usize * 16..end as usize * 16].fill(1000);
+        }
+        let selected = select_audio_gaps(&gaps, 0, None, Some(&pcm), 40_000);
+        assert_eq!(selected, gaps[..3]);
+        assert_eq!(select_audio_gaps(&gaps, 0, None, Some(&pcm), 9_000).len(), 1);
+        let mut scores = vec![crate::yamnet::YamnetFrameScore { male: 0.0, female: 0.0 }; 84];
+        for (index, score) in scores.iter_mut().enumerate() {
+            if gaps[..3].iter().any(|(start, end)| (index as u64 * 480) >= *start && (index as u64 * 480) < *end) {
+                score.female = 0.3;
+            }
+        }
+        assert_eq!(select_audio_gaps(&gaps, 0, Some(&scores), None, 40_000), gaps[..3]);
     }
 
     #[test]
