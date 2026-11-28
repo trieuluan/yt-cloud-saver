@@ -419,9 +419,13 @@ pub fn merge_roi_frames_into_cues(
     let mut merged: Vec<SubtitleCue> = Vec::with_capacity(cues.len());
     for cue in cues {
         if let Some(prev) = merged.last_mut() {
-            if cue.start_ms <= prev.end_ms + 850
-                && char_similarity(&prev.original, &cue.original) >= 0.85
-            {
+            let min_len = normalize_ocr_text(&prev.original)
+                .chars()
+                .count()
+                .min(normalize_ocr_text(&cue.original).chars().count());
+            let same_cue = char_similarity(&prev.original, &cue.original) >= 0.85
+                || (min_len >= 4 && char_bag_overlap(&prev.original, &cue.original) >= 0.72);
+            if cue.start_ms <= prev.end_ms + 850 && same_cue {
                 prev.end_ms = prev.end_ms.max(cue.end_ms);
                 if cue.original.chars().count() > prev.original.chars().count() {
                     prev.original = cue.original;
@@ -433,6 +437,30 @@ pub fn merge_roi_frames_into_cues(
     }
 
     merged
+}
+
+/// Order-insensitive multiset character overlap `[0.0..1.0]` to catch OCR cues with reordered tokens or 1 dropped char.
+fn char_bag_overlap(a: &str, b: &str) -> f32 {
+    let na: Vec<char> = normalize_ocr_text(a).chars().collect();
+    let nb: Vec<char> = normalize_ocr_text(b).chars().collect();
+    let max_len = na.len().max(nb.len());
+    if max_len == 0 {
+        return 1.0;
+    }
+    let mut counts = std::collections::HashMap::<char, usize>::new();
+    for ch in &na {
+        *counts.entry(*ch).or_insert(0) += 1;
+    }
+    let mut common = 0usize;
+    for ch in &nb {
+        if let Some(c) = counts.get_mut(ch) {
+            if *c > 0 {
+                *c -= 1;
+                common += 1;
+            }
+        }
+    }
+    common as f32 / max_len as f32
 }
 
 async fn download_lowres_video_for_ocr<F>(

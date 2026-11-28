@@ -21,6 +21,24 @@
   let lastSpokenTextNorm = '';
   let lastSpokenOrigNorm = '';
   let lastSpokenCueEndMs = -1;
+
+  function charBagOverlap(a, b) {
+    const ca = String(a || '').replace(/[\s.,!?;:'"…\-—()]+/g, '');
+    const cb = String(b || '').replace(/[\s.,!?;:'"…\-—()]+/g, '');
+    const maxLen = Math.max(ca.length, cb.length);
+    if (!maxLen) return 1;
+    const counts = new Map();
+    for (const ch of ca) counts.set(ch, (counts.get(ch) || 0) + 1);
+    let common = 0;
+    for (const ch of cb) {
+      const n = counts.get(ch) || 0;
+      if (n > 0) {
+        counts.set(ch, n - 1);
+        common++;
+      }
+    }
+    return common / maxLen;
+  }
   let savedVolume = null;
   let syncRaf = null;
   let subStyle = {
@@ -1325,12 +1343,19 @@
         } else if (idx >= 0 && idx !== lastSpokenCueIdx) {
           const normTr = String(cue.translated || cue.original || '').trim().toLowerCase().replace(/\s+/g, ' ');
           const normOrig = String(cue.original || '').trim().toLowerCase().replace(/\s+/g, ' ');
+          const withinWindow =
+            cue.startMs >= lastSpokenCueEndMs - 300 && cue.startMs - lastSpokenCueEndMs <= 1500;
           const isDupSplit =
-            normTr &&
-            normTr === lastSpokenTextNorm &&
-            (!normOrig || !lastSpokenOrigNorm || normOrig === lastSpokenOrigNorm) &&
-            cue.startMs >= lastSpokenCueEndMs - 300 &&
-            cue.startMs - lastSpokenCueEndMs <= 1500;
+            withinWindow &&
+            Boolean(normTr) &&
+            ((normTr === lastSpokenTextNorm &&
+              (!normOrig || !lastSpokenOrigNorm || normOrig === lastSpokenOrigNorm)) ||
+              (normOrig &&
+                lastSpokenOrigNorm &&
+                Math.min(normOrig.length, lastSpokenOrigNorm.length) >= 4 &&
+                charBagOverlap(normOrig, lastSpokenOrigNorm) >= 0.72) ||
+              (Math.min(normTr.length, lastSpokenTextNorm.length) >= 8 &&
+                charBagOverlap(normTr, lastSpokenTextNorm) >= 0.75));
           lastSpokenCueIdx = idx;
           lastSpokenCueEndMs = Math.max(lastSpokenCueEndMs, Number(cue.endMs || 0));
           if (!isDupSplit) {

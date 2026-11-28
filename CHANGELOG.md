@@ -2,6 +2,12 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.2.52] - 2026-11-29
+
+### Improved
+- **Fuzzy Order-Insensitive Duplicate Dub & OCR Cue Guard (`content.js`, `player.js`, `ocr/pipeline.rs`)**:
+  - Upgraded dub playback deduplication and OCR cue merging with order-insensitive character-bag overlap (`>= 72%` on source or `>= 75%` on translated text), catching split cues caused by reordered OCR tokens or single-character dropouts.
+
 ## [1.2.51] - 2026-11-29
 
 ### Added
