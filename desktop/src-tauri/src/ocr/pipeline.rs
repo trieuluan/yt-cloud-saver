@@ -425,7 +425,50 @@ pub fn merge_roi_frames_into_cues(
                 .min(normalize_ocr_text(&cue.original).chars().count());
             let same_cue = char_similarity(&prev.original, &cue.original) >= 0.85
                 || (min_len >= 4 && char_bag_overlap(&prev.original, &cue.original) >= 0.72);
-            if cue.start_ms <= prev.end_ms && same_cue {
+            let mut gap_evidence = false;
+            let mut gap_clear = true;
+            let mut gap_frames = 0;
+            let mut empty_frames = 0;
+            if cue.start_ms > prev.end_ms
+                && cue.start_ms - prev.end_ms <= 1000
+                && normalize_ocr_text(&prev.original) == normalize_ocr_text(&cue.original)
+            {
+                for (ts, boxes) in timed_boxes
+                    .iter()
+                    .filter(|(ts, _)| *ts >= prev.end_ms && *ts < cue.start_ms)
+                {
+                    gap_clear &= *ts == prev.end_ms + gap_frames * frame_step_ms;
+                    gap_frames += 1;
+                    let mut frame_evidence = false;
+                    for b in boxes
+                        .iter()
+                        .filter(|b| (0.16..=0.84).contains(&b.center_x()))
+                    {
+                        let norm = normalize_ocr_text(&b.text);
+                        if norm.is_empty() || is_noise_or_watermark_token(&norm) {
+                            continue;
+                        }
+                        if b.confidence >= 0.25
+                            && char_similarity(&prev.original, &b.text) >= 0.8
+                        {
+                            gap_evidence = true;
+                            frame_evidence = true;
+                        } else if b.confidence >= 0.45 {
+                            gap_clear = false;
+                        }
+                    }
+                    empty_frames = if frame_evidence {
+                        0
+                    } else {
+                        empty_frames + 1
+                    };
+                    gap_clear &= empty_frames <= 1;
+                }
+            }
+            let supported_gap = gap_clear
+                && gap_evidence
+                && gap_frames as u64 * frame_step_ms == cue.start_ms.saturating_sub(prev.end_ms);
+            if (cue.start_ms <= prev.end_ms && same_cue) || supported_gap {
                 prev.end_ms = prev.end_ms.max(cue.end_ms);
                 if cue.original.chars().count() > prev.original.chars().count() {
                     prev.original = cue.original;
@@ -1061,6 +1104,67 @@ mod tests {
         let cues = merge_roi_frames_into_cues(&frames, 250);
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].original, "算了妹妹只有一个");
+    }
+
+    #[test]
+    fn test_merge_roi_duplicate_gaps_require_text_evidence() {
+        let texts = [
+            "我拼了命也要赚钱养她",
+            "我的表在车祸中碎了",
+            "算了先把这烫手山芋还了",
+            "你不会是谈恋爱了吧",
+            "幸好我的女朋友笨拙又单纯",
+            "正好以后没空理你",
+            "易景洲学长今年去国外交换",
+            "如果你担心距离太远",
+            "直接一张端城票送原主",
+            "虚荣的要命",
+        ];
+        for text in texts {
+            let frames = vec![
+                (0, vec![mk_box(text, 1.0, 0.5)]),
+                (250, vec![mk_box(text, 0.3, 0.5)]),
+                (500, vec![]),
+                (750, vec![mk_box(text, 1.0, 0.5)]),
+            ];
+            let cues = merge_roi_frames_into_cues(&frames, 250);
+            assert_eq!(cues.len(), 1, "{text}");
+            assert_eq!((cues[0].start_ms, cues[0].end_ms), (0, 1000));
+        }
+
+        let observed = vec![
+            (519_500, vec![mk_box("易景洲学长今年去国外交换", 1.0, 0.5)]),
+            (519_750, vec![mk_box("2w易景洲学长今年去国外交换", 0.3, 0.5)]),
+            (520_000, vec![]),
+            (520_250, vec![mk_box("易景洲学长今年去国外交换", 1.0, 0.5)]),
+        ];
+        let cues = merge_roi_frames_into_cues(&observed, 250);
+        assert_eq!(cues.len(), 1);
+        assert_eq!((cues[0].start_ms, cues[0].end_ms), (519_500, 520_500));
+
+        let text = "你不会是谈恋爱了吧";
+        let repeated = vec![
+            (0, vec![mk_box(text, 1.0, 0.5)]),
+            (250, vec![]),
+            (500, vec![]),
+            (750, vec![mk_box(text, 1.0, 0.5)]),
+        ];
+        assert_eq!(merge_roi_frames_into_cues(&repeated, 250).len(), 2);
+        let clear_gap = vec![
+            (0, vec![mk_box(text, 1.0, 0.5)]),
+            (250, vec![mk_box(text, 0.3, 0.5)]),
+            (500, vec![]),
+            (750, vec![]),
+            (1000, vec![mk_box(text, 1.0, 0.5)]),
+        ];
+        assert_eq!(merge_roi_frames_into_cues(&clear_gap, 250).len(), 2);
+        let other_text = vec![
+            (0, vec![mk_box(text, 1.0, 0.5)]),
+            (250, vec![mk_box(text, 0.3, 0.5)]),
+            (500, vec![mk_box("完全不同的对话", 0.5, 0.5)]),
+            (750, vec![mk_box(text, 1.0, 0.5)]),
+        ];
+        assert_eq!(merge_roi_frames_into_cues(&other_text, 250).len(), 2);
     }
 
     #[test]
