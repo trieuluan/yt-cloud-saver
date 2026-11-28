@@ -1386,6 +1386,46 @@ fn find_segment_speech_gaps(
     gaps
 }
 
+fn filter_gap_cues(cues: &mut Vec<SubtitleCue>, ocr: &[SubtitleCue]) {
+    let han = ocr.iter().flat_map(|c| c.original.chars())
+        .filter(|c| matches!(*c as u32, 0x3400..=0x9fff)).count();
+    let is_hangul = |c: char| matches!(c as u32, 0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7af);
+    let hangul = ocr.iter().flat_map(|c| c.original.chars()).filter(|c| is_hangul(*c)).count();
+    let normalize = |text: &str| text.chars().filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase).collect::<String>();
+    cues.retain(|cue| {
+        let text = normalize(&cue.original);
+        let foreign_hangul = han >= 20 && hangul == 0 && !text.is_empty() && text.chars().all(is_hangul);
+        !text.is_empty() && !foreign_hangul && !(han >= 20 && matches!(text.as_str(), "thanksforwatching" | "thankyouforwatching"))
+    });
+    for ocr_cue in ocr {
+        let target: Vec<char> = normalize(&ocr_cue.original).chars().collect();
+        if target.len() < 4 {
+            continue;
+        }
+        for end in (0..cues.len()).rev() {
+            if cues[end].end_ms > ocr_cue.start_ms || ocr_cue.start_ms - cues[end].end_ms > 500 {
+                continue;
+            }
+            let mut start = end;
+            while start > 0 && cues[start].start_ms.saturating_sub(cues[start - 1].end_ms) <= 500 {
+                start -= 1;
+            }
+            let candidate: Vec<char> = cues[start..=end].iter()
+                .flat_map(|c| normalize(&c.original).chars().collect::<Vec<_>>()).collect();
+            if candidate.len() >= 4 && candidate.len() <= target.len()
+                && target.windows(candidate.len()).any(|window| {
+                    window.iter().zip(&candidate).filter(|(a, b)| a != b).count()
+                        <= usize::from(candidate.len() >= 6)
+                })
+            {
+                cues.drain(start..=end);
+                break;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn postprocess_ocr_segment_audio(
     data_dir: &Path,
@@ -1577,6 +1617,7 @@ async fn postprocess_ocr_segment_audio(
                 };
                 let _ = fs::remove_file(&slice_path);
                 cleanup_whisper_cues(&mut gap_cues);
+                filter_gap_cues(&mut gap_cues, seg_cues);
                 if !gap_cues.is_empty() {
                     used_gap_fill = true;
                     seg_cues.extend(gap_cues);
@@ -3327,6 +3368,17 @@ mod tests {
             translated: String::new(),
             speaker: None,
         }
+    }
+
+    #[test]
+    fn test_filter_gap_cues() {
+        let ocr = vec![mk_cue(1000, 2000, "这是中文视频里面的对话足够用于判断主要文字内容。"), mk_cue(259250, 260000, "辞哥你说你这也太不小！")];
+        let mut cues = vec![mk_cue(148150, 156850, "-끝-"), mk_cue(200000, 201000, "你好朋友"), mk_cue(249400, 257440, "慈哥"), mk_cue(257440, 259100, "你说你这也")];
+        filter_gap_cues(&mut cues, &ocr);
+        assert_eq!(cues.iter().map(|c| c.original.as_str()).collect::<Vec<_>>(), vec!["你好朋友"]);
+        let mut korean = vec![mk_cue(0, 1000, "끝")];
+        filter_gap_cues(&mut korean, &[mk_cue(0, 1000, "한국어 대화입니다")]);
+        assert_eq!(korean.len(), 1);
     }
 
     #[test]
