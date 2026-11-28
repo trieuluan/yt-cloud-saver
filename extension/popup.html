@@ -78,8 +78,15 @@
           </div>
 
           <div id="castBox" class="space-y-sm hidden" style="padding-top:6px;border-top:1px solid rgba(255,255,255,0.08);">
-            <div class="between">
+            <div class="between" style="gap:6px;">
               <span class="label-sm" style="font-weight:600;color:#e6e8ec;">🎭 Cast trong tập này</span>
+              <div style="display:flex;align-items:center;gap:4px;">
+                <button id="expandCastBtn" type="button" class="btn-xs-inline" style="padding:2px 6px;font-size:10px;" title="Mở rộng xem toàn bộ Cast trong popup">⤢ Xem hết</button>
+                <button id="popoutCastBtn" type="button" class="btn-xs-inline" style="padding:2px 6px;font-size:10px;" title="Mở cửa sổ Cast riêng (không tự đóng khi bấm vào YouTube)">↗</button>
+              </div>
+            </div>
+            <div class="between">
+              <span id="castCountHint" class="label-sm" style="font-size:10.5px;"></span>
               <label class="flex-row" style="display:flex;align-items:center;gap:4px;cursor:pointer;font-size:10.5px;color:#9aa3b2;">
                 <input id="autoMergeSmallToggle" type="checkbox" style="width:13px;height:13px;margin:0;" />
                 <span>Tự gộp cụm &lt;25 câu</span>
@@ -266,7 +273,7 @@
     </section>
 
     <footer class="popup-footer">
-      <span class="footer-ver">YT Cloud Saver · v1.2.50</span>
+      <span class="footer-ver">YT Cloud Saver · v1.2.51</span>
       <button id="popSupportBtn" class="footer-link" type="button">☕ Support</button>
     </footer>
 
@@ -288,6 +295,28 @@
       </div>
     </div>
 
+    <div id="castModal" class="hidden" style="position:fixed;inset:0;background:#0f1115;z-index:90;display:flex;flex-direction:column;padding:10px 12px;gap:8px;">
+      <div class="between" style="border-bottom:1px solid #222631;padding-bottom:8px;">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+          <strong style="font-size:13px;color:#e6e8ec;">🎭 Cast trong tập này</strong>
+          <span id="castModalCount" class="badge badge-online" style="background:rgba(59,130,246,0.18);color:#93c5fd;font-size:10px;">0</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button id="modalPopoutCastBtn" type="button" class="btn-xs-inline" style="padding:3px 7px;font-size:10.5px;" title="Mở cửa sổ Cast riêng">↗ Cửa sổ riêng</button>
+          <button id="closeCastModalBtn" type="button" class="btn-ghost" style="padding:3px 8px;font-size:11px;">✕ Đóng</button>
+        </div>
+      </div>
+      <div class="between" style="gap:6px;">
+        <span id="castModalTitle" class="label-sm" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;"></span>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;font-size:10.5px;color:#9aa3b2;flex-shrink:0;">
+          <input id="modalAutoMergeSmallToggle" type="checkbox" style="width:13px;height:13px;margin:0;" />
+          <span>Tự gộp cụm &lt;25 câu</span>
+        </label>
+      </div>
+      <div id="castModalList" class="space-y-sm" style="flex:1;overflow-y:auto;padding-right:2px;"></div>
+    </div>
+
+    <script src="cast-ui.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>

@@ -2,6 +2,18 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.2.51] - 2026-11-29
+
+### Added
+- **Expanded Episode Cast Viewer (`popup.html`, `cast.html`, `cast-ui.js`)**:
+  - Added `⤢ Xem hết` full-height in-popup modal (`#castModal`) and `↗` standalone pop-out window (`cast.html`) with a 2-column grid so all cast members can be reviewed and edited without closing when clicking on YouTube.
+  - Extracted shared cast rendering & event handling into `cast-ui.js` with live bidirectional sync via `castSyncTick`.
+
+### Fixed
+- **Duplicate Dubbing & Short OCR Dropout Guard (`content.js`, `player.js`, `ocr/pipeline.rs`)**:
+  - Added immediate duplicate-cue guard during dub playback (`<= 1.5s` gap with identical text) so existing subtitle files never double-read split lines.
+  - Bridged short 1–3 frame (`<= 850ms`) OCR dropouts in `ocr/pipeline.rs` when consecutive cues share `>= 85%` similarity.
+
 ## [1.2.50] - 2026-11-29
 
 ### Fixed

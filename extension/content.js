@@ -18,6 +18,9 @@
   let subMode = 'off'; // 'off' | 'bilingual' | 'translated'
   let dubEnabled = false;
   let lastSpokenCueIdx = -1;
+  let lastSpokenTextNorm = '';
+  let lastSpokenOrigNorm = '';
+  let lastSpokenCueEndMs = -1;
   let savedVolume = null;
   let syncRaf = null;
   let subStyle = {
@@ -878,7 +881,12 @@
 
   function stopDubbingSpeech(video, resetCue = false) {
     speakSeq += 1;
-    if (resetCue) lastSpokenCueIdx = -1;
+    if (resetCue) {
+      lastSpokenCueIdx = -1;
+      lastSpokenTextNorm = '';
+      lastSpokenOrigNorm = '';
+      lastSpokenCueEndMs = -1;
+    }
     if (speakTimer) {
       clearTimeout(speakTimer);
       speakTimer = null;
@@ -1315,8 +1323,21 @@
             pauseDubbingSpeech(video);
           }
         } else if (idx >= 0 && idx !== lastSpokenCueIdx) {
+          const normTr = String(cue.translated || cue.original || '').trim().toLowerCase().replace(/\s+/g, ' ');
+          const normOrig = String(cue.original || '').trim().toLowerCase().replace(/\s+/g, ' ');
+          const isDupSplit =
+            normTr &&
+            normTr === lastSpokenTextNorm &&
+            (!normOrig || !lastSpokenOrigNorm || normOrig === lastSpokenOrigNorm) &&
+            cue.startMs >= lastSpokenCueEndMs - 300 &&
+            cue.startMs - lastSpokenCueEndMs <= 1500;
           lastSpokenCueIdx = idx;
-          speakCue(cue, video, idx);
+          lastSpokenCueEndMs = Math.max(lastSpokenCueEndMs, Number(cue.endMs || 0));
+          if (!isDupSplit) {
+            lastSpokenTextNorm = normTr;
+            lastSpokenOrigNorm = normOrig;
+            speakCue(cue, video, idx);
+          }
         }
       }
     }

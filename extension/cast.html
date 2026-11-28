@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <title>Cast trong tập · YT Cloud Saver</title>
+    <link rel="stylesheet" href="popup.css" />
+    <style>
+      body {
+        width: 100% !important;
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+      }
+      .cast-win-main {
+        flex: 1;
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .cast-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(245px, 1fr));
+        gap: 8px;
+      }
+      .cast-win-meta {
+        font-size: 11px;
+        color: #9aa3b2;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="header">
+      <div class="title-row">
+        <div class="brand">
+          <div class="brand-icon">YT</div>
+          <h1>🎭 Cast trong tập này</h1>
+        </div>
+        <div class="header-actions">
+          <span id="castWinCount" class="badge badge-online" style="background:rgba(59,130,246,0.18);color:#93c5fd;">0 nhân vật</span>
+          <span id="castWinSync" class="badge badge-online">Tự đồng bộ</span>
+        </div>
+      </div>
+      <div class="between" style="margin-top:6px;gap:8px;">
+        <div id="castWinTitle" class="cast-win-meta">Đang tải thông tin tập...</div>
+        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;font-size:11px;color:#cbd5e1;flex-shrink:0;">
+          <input id="castWinAutoMerge" type="checkbox" style="width:14px;height:14px;margin:0;" />
+          <span>Tự gộp cụm &lt;25 câu</span>
+        </label>
+      </div>
+    </header>
+
+    <main class="cast-win-main">
+      <div id="castWinEmpty" class="card hidden" style="text-align:center;color:#9aa3b2;padding:24px 12px;">
+        Chưa có dữ liệu Cast hoặc Auto Multi-Voice đang tắt.
+      </div>
+      <div id="castWinList" class="cast-grid"></div>
+    </main>
+
+    <script src="cast-ui.js"></script>
+    <script src="cast.js"></script>
+  </body>
+</html>

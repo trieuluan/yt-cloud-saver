@@ -48,7 +48,17 @@ const dubFemaleSelect = document.getElementById('dubFemaleSelect');
 const dubMaleSelect = document.getElementById('dubMaleSelect');
 const castBox = document.getElementById('castBox');
 const castListEl = document.getElementById('castList');
+const castCountHint = document.getElementById('castCountHint');
 const autoMergeSmallToggle = document.getElementById('autoMergeSmallToggle');
+const expandCastBtn = document.getElementById('expandCastBtn');
+const popoutCastBtn = document.getElementById('popoutCastBtn');
+const castModal = document.getElementById('castModal');
+const castModalList = document.getElementById('castModalList');
+const castModalCount = document.getElementById('castModalCount');
+const castModalTitle = document.getElementById('castModalTitle');
+const modalAutoMergeSmallToggle = document.getElementById('modalAutoMergeSmallToggle');
+const modalPopoutCastBtn = document.getElementById('modalPopoutCastBtn');
+const closeCastModalBtn = document.getElementById('closeCastModalBtn');
 const remoteSuggestions = document.getElementById('remoteSuggestions');
 const browseBtn = document.getElementById('browseBtn');
 const browserBox = document.getElementById('browserBox');
@@ -281,116 +291,29 @@ async function loadCustomVieneuVoices() {
 let activeEpisodeId = '';
 let activeEpisodeBundle = null;
 
-function getSpeakerVoicePool(eng) {
-  if (eng === 'edge') return EDGE_VOICES;
-  return [
-    ...customVieneuVoices.map((v) => ({ value: `vieneu:custom:${v.id}`, label: `🎙 ${v.name}` })),
-    ...VIENEU_PRESET_VOICES.filter((v) => v.value !== 'vieneu:default'),
-  ];
-}
-
-function getDefaultVoiceForCode(code, idx, eng) {
-  const sp = String(code || '');
-  if (eng === 'edge') {
-    return sp.startsWith('M:') ? 'vi-VN-NamMinhNeural' : 'vi-VN-HoaiMyNeural';
-  }
-  if (sp.startsWith('M:')) {
-    const mPool = [
-      subStyle.dubMaleVoice || 'vieneu:Hải Đăng',
-      'vieneu:Thiện Minh',
-      'vieneu:Quang Sơn',
-      'vieneu:Thái Sơn',
-    ].filter((v, i, a) => v && a.indexOf(v) === i);
-    return mPool[idx % mPool.length];
-  }
-  const fPool = [
-    subStyle.dubFemaleVoice || 'vieneu:Ngọc Huyền',
-    'vieneu:Thùy Dung',
-    'vieneu:Trúc Ly',
-    'vieneu:Ngọc Trân',
-  ].filter((v, i, a) => v && a.indexOf(v) === i);
-  return fPool[idx % fPool.length];
-}
-
 function renderCastSection() {
   if (!castBox || !castListEl) return;
-  const curVoice = subStyle.dubVoice || 'vi-VN-HoaiMyNeural';
-  const eng = curVoice === 'browser' ? 'browser' : curVoice.startsWith('vieneu:') ? 'vieneu' : 'edge';
-  const cues = activeEpisodeBundle?.cues;
-  if (!subStyle.multiVoice || eng === 'browser' || !Array.isArray(cues) || !cues.length) {
-    castBox.classList.add('hidden');
-    return;
+  if (modalAutoMergeSmallToggle) {
+    modalAutoMergeSmallToggle.checked = Boolean(subStyle.autoMergeSmallClusters);
   }
-
-  const counts = new Map();
-  for (const c of cues) {
-    if (c?.speaker) {
-      counts.set(c.speaker, (counts.get(c.speaker) || 0) + 1);
-    }
-  }
-  if (!counts.size) {
+  const { html, count } = window.YTCSCastUI.buildCastCardsHtml({
+    bundle: activeEpisodeBundle,
+    subStyle,
+    customVieneuVoices,
+    escapeHtml,
+  });
+  if (!count) {
     castBox.classList.add('hidden');
+    if (castModal) castModal.classList.add('hidden');
     return;
   }
 
   castBox.classList.remove('hidden');
-  const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
-  const leadMale = sorted.find(([c]) => c.startsWith('M:'))?.[0] || '';
-  const leadFemale = sorted.find(([c]) => c.startsWith('F:'))?.[0] || '';
-  const castMap = activeEpisodeBundle.cast || {};
-  const overrides = activeEpisodeBundle.speakerOverrides || {};
-  const pool = getSpeakerVoicePool(eng);
-
-  let mSeen = 0;
-  let fSeen = 0;
-  castListEl.innerHTML = sorted
-    .map(([code, cnt]) => {
-      const isMale = code.startsWith('M:');
-      const slotIdx = isMale ? mSeen++ : fSeen++;
-      const isLead = code === leadMale || code === leadFemale;
-      const ov = overrides[code] || '';
-      const isMerged = ov.startsWith('merge:');
-      const mergeTarget = isMerged ? ov.slice('merge:'.length) : '';
-      const defName = isMale
-        ? code === leadMale
-          ? 'Nam chính'
-          : `Nam phụ ${code.split(':')[1] || ''}`
-        : code === leadFemale
-          ? 'Nữ chính'
-          : `Nữ phụ ${code.split(':')[1] || ''}`;
-      const displayName = castMap[code] || defName;
-      const selectedVoice = !isMerged && ov ? ov : getDefaultVoiceForCode(code, slotIdx, eng);
-      const mergeTargetName = mergeTarget ? (castMap[mergeTarget] || mergeTarget) : '';
-      const badgeCol = isMale ? '#60a5fa' : '#f472b6';
-
-      const voiceCtrl = isMerged
-        ? `<span style="font-size:10.5px;color:#86efac;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">🔗 Chung giọng: ${escapeHtml(mergeTargetName)}</span>`
-        : `<select data-cast-voice="${escapeHtml(code)}" class="select-full" style="padding:3px 6px;font-size:11px;min-width:0;flex:1;">
-            ${pool.map((v) => `<option value="${escapeHtml(v.value)}" ${v.value === selectedVoice ? 'selected' : ''}>${escapeHtml(v.label.replace(/^VieNeu · /, ''))}</option>`).join('')}
-          </select>`;
-
-      const mergeBtn = !isLead
-        ? `<button type="button" data-cast-merge="${escapeHtml(code)}" data-cast-target="${escapeHtml(isMale ? (leadMale || leadFemale) : (leadFemale || leadMale))}" class="btn-xs-inline" style="padding:3px 6px;font-size:10.5px;${isMerged ? 'border-color:#3b82f6;color:#93c5fd;' : ''}" title="Gộp vào giọng nhân vật chính">${isMerged ? 'Tách' : '🔗 Gộp'}</button>`
-        : '';
-
-      return `
-        <div class="mini-box" style="padding:6px 8px;gap:4px;display:flex;flex-direction:column;">
-          <div class="between" style="gap:6px;">
-            <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1;">
-              <span style="font-family:monospace;font-size:10.5px;font-weight:700;color:${badgeCol};background:rgba(255,255,255,0.06);padding:1px 5px;border-radius:4px;flex-shrink:0;">${escapeHtml(code)}</span>
-              <input type="text" data-cast-name="${escapeHtml(code)}" value="${escapeHtml(displayName)}" style="padding:2px 5px;font-size:11px;background:transparent;border:1px solid transparent;border-radius:4px;color:#e6e8ec;min-width:0;flex:1;" title="Bấm để sửa tên nhân vật" />
-            </div>
-            <span class="label-sm" style="font-size:10px;flex-shrink:0;">${cnt} câu</span>
-          </div>
-          <div style="display:flex;align-items:center;gap:4px;">
-            ${voiceCtrl}
-            <button type="button" data-cast-swap="${escapeHtml(code)}" class="btn-xs-inline" style="padding:3px 6px;font-size:10.5px;" title="Đảo nhanh giọng Nam ↔ Nữ">⇄</button>
-            ${mergeBtn}
-          </div>
-        </div>
-      `;
-    })
-    .join('');
+  castListEl.innerHTML = html;
+  if (castCountHint) castCountHint.textContent = `${count} nhân vật`;
+  if (castModalList) castModalList.innerHTML = html;
+  if (castModalCount) castModalCount.textContent = `${count} nhân vật`;
+  if (castModalTitle) castModalTitle.textContent = activeEpisodeBundle?.title || '';
 }
 
 async function persistActiveCastUpdate(nextCast, nextOverrides) {
@@ -466,10 +389,18 @@ async function loadSubStyle() {
   loadActiveEpisodeCast();
 }
 
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.subStyle?.newValue) {
+chrome.storage.onChanged.addListener(async (changes, area) => {
+  if (area !== 'local') return;
+  if (changes.subStyle?.newValue) {
     subStyle = { ...DEFAULT_SUB_STYLE, ...changes.subStyle.newValue };
     renderSubStyle();
+  }
+  if (changes.castSyncTick && activeEpisodeId) {
+    const fresh = await sendBg('GET_SUBTITLES', { videoId: activeEpisodeId }).catch(() => null);
+    if (fresh) {
+      activeEpisodeBundle = fresh;
+      renderCastSection();
+    }
   }
 });
 
@@ -777,52 +708,39 @@ autoMergeSmallToggle?.addEventListener('change', () => {
   saveSubStyle();
   chrome.storage.local.set({ castSyncTick: Date.now() });
 });
-castListEl?.addEventListener('change', (e) => {
-  const voiceCode = e.target.getAttribute('data-cast-voice');
-  const nameCode = e.target.getAttribute('data-cast-name');
-  if (voiceCode && activeEpisodeBundle) {
-    const nextOv = { ...(activeEpisodeBundle.speakerOverrides || {}), [voiceCode]: e.target.value };
-    persistActiveCastUpdate(null, nextOv);
-  } else if (nameCode && activeEpisodeBundle) {
-    const nextCast = { ...(activeEpisodeBundle.cast || {}), [nameCode]: e.target.value.trim() };
-    persistActiveCastUpdate(nextCast, null);
-  }
+modalAutoMergeSmallToggle?.addEventListener('change', () => {
+  subStyle.autoMergeSmallClusters = modalAutoMergeSmallToggle.checked;
+  saveSubStyle();
+  chrome.storage.local.set({ castSyncTick: Date.now() });
 });
-castListEl?.addEventListener('click', (e) => {
-  const mergeBtn = e.target.closest('[data-cast-merge]');
-  const swapBtn = e.target.closest('[data-cast-swap]');
-  if (mergeBtn && activeEpisodeBundle) {
-    const code = mergeBtn.getAttribute('data-cast-merge');
-    const target = mergeBtn.getAttribute('data-cast-target');
-    const nextOv = { ...(activeEpisodeBundle.speakerOverrides || {}) };
-    if (String(nextOv[code] || '').startsWith('merge:')) {
-      delete nextOv[code];
-    } else if (target) {
-      nextOv[code] = `merge:${target}`;
-    }
-    persistActiveCastUpdate(null, nextOv);
-  } else if (swapBtn && activeEpisodeBundle) {
-    const code = swapBtn.getAttribute('data-cast-swap');
-    const curVoice = subStyle.dubVoice || 'vi-VN-HoaiMyNeural';
-    const eng = curVoice.startsWith('vieneu:') ? 'vieneu' : 'edge';
-    const nextOv = { ...(activeEpisodeBundle.speakerOverrides || {}) };
-    const curAssigned = nextOv[code] || '';
-    const isCurrentlyMale =
-      curAssigned.includes('NamMinh') ||
-      curAssigned.includes('Hải Đăng') ||
-      curAssigned.includes('Thiện Minh') ||
-      curAssigned.includes('Quang Sơn') ||
-      curAssigned.includes('Thái Sơn') ||
-      (!curAssigned && code.startsWith('M:'));
-    nextOv[code] = isCurrentlyMale
-      ? eng === 'edge'
-        ? 'vi-VN-HoaiMyNeural'
-        : subStyle.dubFemaleVoice || 'vieneu:Ngọc Huyền'
-      : eng === 'edge'
-        ? 'vi-VN-NamMinhNeural'
-        : subStyle.dubMaleVoice || 'vieneu:Hải Đăng';
-    persistActiveCastUpdate(null, nextOv);
+
+function openCastPopoutWindow() {
+  const q = activeEpisodeId ? `?videoId=${encodeURIComponent(activeEpisodeId)}` : '';
+  const url = chrome.runtime.getURL(`cast.html${q}`);
+  if (chrome.windows?.create) {
+    chrome.windows.create({ url, type: 'popup', width: 580, height: 700 });
+  } else {
+    window.open(url, '_blank', 'width=580,height=700');
   }
+}
+
+expandCastBtn?.addEventListener('click', () => {
+  renderCastSection();
+  castModal?.classList.remove('hidden');
+});
+closeCastModalBtn?.addEventListener('click', () => {
+  castModal?.classList.add('hidden');
+});
+popoutCastBtn?.addEventListener('click', openCastPopoutWindow);
+modalPopoutCastBtn?.addEventListener('click', openCastPopoutWindow);
+
+[castListEl, castModalList].forEach((el) => {
+  window.YTCSCastUI.bindCastListEvents(el, {
+    getBundle: () => activeEpisodeBundle,
+    getSubStyle: () => subStyle,
+    onUpdateCast: (nextCast) => persistActiveCastUpdate(nextCast, null),
+    onUpdateOverrides: (nextOv) => persistActiveCastUpdate(null, nextOv),
+  });
 });
 dubFemaleSelect?.addEventListener('change', () => {
   subStyle.dubFemaleVoice = dubFemaleSelect.value;

@@ -415,7 +415,24 @@ pub fn merge_roi_frames_into_cues(
         }
     }
 
-    cues
+    // Bridge short 1–3 frame OCR dropouts (e.g. 500–850ms) so one subtitle is not split into two identical cues.
+    let mut merged: Vec<SubtitleCue> = Vec::with_capacity(cues.len());
+    for cue in cues {
+        if let Some(prev) = merged.last_mut() {
+            if cue.start_ms <= prev.end_ms + 850
+                && char_similarity(&prev.original, &cue.original) >= 0.85
+            {
+                prev.end_ms = prev.end_ms.max(cue.end_ms);
+                if cue.original.chars().count() > prev.original.chars().count() {
+                    prev.original = cue.original;
+                }
+                continue;
+            }
+        }
+        merged.push(cue);
+    }
+
+    merged
 }
 
 async fn download_lowres_video_for_ocr<F>(
