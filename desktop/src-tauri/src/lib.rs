@@ -470,9 +470,24 @@ fn hide_main_window(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(all(debug_assertions, feature = "mcp-bridge"))]
+    let builder = builder.plugin(
+        tauri_plugin_mcp_bridge::Builder::new()
+            .bind_address("127.0.0.1")
+            .build(),
+    );
+
+    builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            #[cfg(all(debug_assertions, feature = "mcp-bridge"))]
+            app.add_capability(
+                tauri::ipc::CapabilityBuilder::new("mcp-bridge-debug")
+                    .window("main")
+                    .permission("mcp-bridge:default"),
+            )?;
+
             let data_dir = app
                 .path()
                 .app_data_dir()
