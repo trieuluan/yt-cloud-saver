@@ -277,7 +277,15 @@ pub fn merge_roi_frames_into_cues(
             let anchor_h = primary.height.max(0.05);
             valid.retain(|b| {
                 std::ptr::eq(*b, primary)
-                    || ((b.center_y() - anchor_y).abs() <= anchor_h * 2.0
+                    || (!(primary.confidence >= 0.74
+                        && b.height <= primary.height * 0.8
+                        && b.width <= primary.width * 0.5
+                        && b.y + b.height > primary.y + primary.height + primary.height * 0.3
+                        && (b.x + b.width).min(primary.x + primary.width) - b.x.max(primary.x)
+                            >= b.width * 0.5
+                        && (b.y + b.height).min(primary.y + primary.height) - b.y.max(primary.y)
+                            >= b.height * 0.1)
+                        && (b.center_y() - anchor_y).abs() <= anchor_h * 2.0
                         && b.height >= anchor_h * 0.55
                         && ((b.center_y() - anchor_y).abs() <= anchor_h
                             || b.height >= anchor_h * 0.75))
@@ -1018,6 +1026,46 @@ pub async fn scan_video_ocr_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_noise_overlapping_small_box() {
+        let frames: Vec<(u64, Vec<OcrTextBox>)> =
+            serde_json::from_str(include_str!("fixtures/vision-noise.json")).unwrap();
+        let cues = merge_roi_frames_into_cues(&frames, 250);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].original, "所以暂时不打算找男朋友");
+    }
+
+    #[test]
+    fn test_noise_preserves_short_and_multiline() {
+        let frames: Vec<(u64, Vec<OcrTextBox>)> =
+            serde_json::from_str(include_str!("fixtures/vision-short-answer.json")).unwrap();
+        assert!(merge_roi_frames_into_cues(&frames, 250)
+            .iter()
+            .any(|cue| cue.original == "去"));
+
+        let mut top = mk_box("Hello world", 1.0, 0.5);
+        top.y = 0.15;
+        top.height = 0.18;
+        top.width = 0.4;
+        top.x = 0.3;
+        let mut bottom = top.clone();
+        bottom.text = "Second line".into();
+        bottom.y = 0.38;
+        let frames = vec![
+            (0, vec![top.clone(), bottom.clone()]),
+            (250, vec![top, bottom]),
+        ];
+        assert_eq!(
+            merge_roi_frames_into_cues(&frames, 250)[0].original,
+            "Hello world Second line"
+        );
+
+        let mut shifted = mk_box("Yes", 1.0, 0.7);
+        shifted.y = 0.75;
+        let frames = vec![(0, vec![shifted.clone()]), (250, vec![shifted])];
+        assert_eq!(merge_roi_frames_into_cues(&frames, 250)[0].original, "Yes");
+    }
 
     #[test]
     fn test_merge_real_vision_frames() {
