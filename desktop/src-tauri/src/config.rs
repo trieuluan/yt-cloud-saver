@@ -75,6 +75,8 @@ pub struct AppConfig {
     pub gemini_thinking_budget: i32,
     #[serde(default = "default_target_lang")]
     pub target_lang: String,
+    #[serde(skip)]
+    pub retry_target_lang: Option<String>,
     #[serde(default = "default_true")]
     pub use_whisper_fallback: bool,
     #[serde(default = "default_whisper_model")]
@@ -197,6 +199,7 @@ impl Default for AppConfig {
             ai_profiles: default_ai_profiles(),
             gemini_thinking_budget: 0,
             target_lang: default_target_lang(),
+            retry_target_lang: None,
             use_whisper_fallback: true,
             whisper_model: default_whisper_model(),
             whisper_language: default_whisper_language(),

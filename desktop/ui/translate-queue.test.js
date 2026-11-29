@@ -44,6 +44,10 @@ assert.equal(TranslateQueue.relativeTime('2026-11-29T05:00:00Z', Date.parse('202
 assert.equal(TranslateQueue.targetLangCode('Vietnamese'), 'vi-VN');
 assert.equal(TranslateQueue.targetLangCode('English'), 'en-US');
 assert.deepEqual(TranslateQueue.langPair(job()), { source: 'auto', target: 'vi-VN' });
+assert.equal(TranslateQueue.retryReason(job()), '');
+for (const field of ['url', 'videoId', 'quality']) assert.ok(TranslateQueue.retryReason(job({ [field]: ' ' })));
+assert.ok(TranslateQueue.retryReason(job(), [job({ id: 'other', status: 'queued' })]));
+assert.equal(TranslateQueue.retryReason(job(), [job({ id: 'other', status: 'done' })]), '');
 assert.deepEqual(TranslateQueue.parseStep('Translating batch 2/5 (60%)'), { step: 2, total: 5 });
 assert.equal(TranslateQueue.parseStep('Starting translation...'), null);
 assert.deepEqual(TranslateQueue.progressInfo(job({ progress: 0 })), { hasPct: false, pct: 0 });

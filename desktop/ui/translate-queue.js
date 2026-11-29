@@ -115,6 +115,12 @@ const TranslateQueue = (() => {
     target: targetLangCode(job && (job.targetLang || job.quality)),
   });
 
+  const retryReason = (job, jobs = []) => {
+    if (!job.url?.trim() || !job.videoId?.trim() || !job.quality?.trim()) return 'Thiếu URL, mã video hoặc ngôn ngữ đích';
+    if (jobs.some((other) => other.id !== job.id && other.kind === 'translate' && other.videoId === job.videoId && ['queued', 'downloading', 'uploading'].includes(other.status))) return 'Video này đang được dịch';
+    return '';
+  };
+
   const parseStep = (text) => {
     const match = String(text || '').match(/(?:batch|đoạn|segment|cue|bước)\s*(\d+)\s*\/\s*(\d+)/i);
     if (!match) return null;
@@ -145,6 +151,7 @@ const TranslateQueue = (() => {
     relativeTime,
     targetLangCode,
     langPair,
+    retryReason,
     parseStep,
     progressInfo,
     sortLabel,

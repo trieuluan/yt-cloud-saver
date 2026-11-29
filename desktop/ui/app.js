@@ -164,6 +164,8 @@ let activityFilter = 'all';
 let activitySort = 'newest';
 let latestJobs = [];
 let latestTranslations = [];
+const retryPending = new Set();
+const retryErrors = new Map();
 
 const WHISPER_SIZES = {
   tiny: '75 MB',
@@ -745,7 +747,9 @@ function renderTranslateCard(job, cachedItems = [], allJobs = []) {
   } else if (key === 'queued') {
     action = `<button class="icon-btn" type="button" data-delete="${escapeHtml(job.id)}" title="Bỏ khỏi hàng chờ"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`;
   } else if (key === 'error' || key === 'cancelled') {
-    action = `<button class="icon-btn" type="button" data-retry="${escapeHtml(job.id)}" title="Resume"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5 3v10l8-5Z"/></svg></button>`;
+    const reason = TranslateQueue.retryReason(job, allJobs);
+    const pending = retryPending.has(job.id);
+    action = `<button class="icon-btn" type="button" data-retry="${escapeHtml(job.id)}" title="${escapeHtml(reason || (pending ? 'Đang thử lại' : 'Thử lại'))}" ${reason || pending ? 'disabled' : ''}><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5 3v10l8-5Z"/></svg></button>`;
   } else if (key === 'done' && exportSub) {
     action = `<button class="icon-btn" type="button" data-export-sub="${escapeHtml(exportSub.fileName)}" data-export-mode="translated" title="Export .srt"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3v6M5.5 7 8 9.5 10.5 7M4 12.5h8"/></svg></button>`;
   }
@@ -753,8 +757,9 @@ function renderTranslateCard(job, cachedItems = [], allJobs = []) {
   const progressHtml = key === 'running'
     ? `<div class="tq-progress">${prog.hasPct ? `<span style="width:${prog.pct}%"></span>` : '<span class="indeterminate"></span>'}</div>`
     : '';
-  const errorHtml = (key === 'error' || key === 'cancelled') && job.error
-    ? `<div class="tq-error">${escapeHtml(job.error)}</div>`
+  const error = retryErrors.get(job.id) || job.error;
+  const errorHtml = (key === 'error' || key === 'cancelled') && error
+    ? `<div class="tq-error">${escapeHtml(error)}</div>`
     : '';
 
   return `
@@ -1688,11 +1693,12 @@ jobsList.addEventListener('click', async (e) => {
     return;
   }
 
-  const cancelId = target.getAttribute('data-cancel');
-  const retryId = target.getAttribute('data-retry');
-  const deleteId = target.getAttribute('data-delete');
-  const exportSub = target.getAttribute('data-export-sub');
-  const exportMode = target.getAttribute('data-export-mode') || 'translated';
+  const actionButton = target.closest('[data-cancel], [data-retry], [data-delete], [data-export-sub]');
+  const cancelId = actionButton?.getAttribute('data-cancel');
+  const retryId = actionButton?.getAttribute('data-retry');
+  const deleteId = actionButton?.getAttribute('data-delete');
+  const exportSub = actionButton?.getAttribute('data-export-sub');
+  const exportMode = actionButton?.getAttribute('data-export-mode') || 'translated';
   const retranslateBtn = target.closest('[data-retranslate-sub]');
   const reocrBtn = target.closest('[data-reocr-sub]');
   const rewhisperBtn = target.closest('[data-rewhisper-sub]');
@@ -1704,8 +1710,21 @@ jobsList.addEventListener('click', async (e) => {
     await invoke('cancel_job', { id: cancelId });
     await loadState();
   } else if (retryId) {
-    await invoke('retry_job', { id: retryId });
-    await loadState();
+    if (retryPending.has(retryId) || actionButton.disabled) return;
+    retryPending.add(retryId);
+    retryErrors.delete(retryId);
+    actionButton.disabled = true;
+    try {
+      const job = await invoke('retry_job', { id: retryId });
+      if (!job) throw new Error('Không tìm thấy job');
+      renderJobs(latestJobs.map((item) => item.id === retryId ? job : item), latestTranslations);
+      await loadState();
+    } catch (err) {
+      retryErrors.set(retryId, `Thử lại thất bại: ${err}`);
+    } finally {
+      retryPending.delete(retryId);
+      renderJobs(latestJobs, latestTranslations);
+    }
   } else if (deleteId) {
     await invoke('delete_job', { id: deleteId });
     await loadState();

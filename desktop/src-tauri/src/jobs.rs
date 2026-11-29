@@ -45,6 +45,41 @@ fn default_job_kind() -> String {
     "cloud".to_string()
 }
 
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retry_translation_preserves_job_and_target() {
+        let dir = std::env::temp_dir().join(format!("ytcs-retry-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let manager = JobManager::new(dir.clone(), dir.join("bin"));
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "id": "retry", "kind": "translate", "url": "https://example.invalid/video",
+            "videoId": "fixture", "title": "Fixture", "channelName": "", "timestamp": 0,
+            "quality": "Japanese", "remote": "", "status": "error", "progress": 1,
+            "stageText": "Failed", "fileName": null, "error": "failed",
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
+        })).unwrap();
+        manager.inner.lock().await.jobs.push(job.clone());
+        let result = manager.retry("retry").await.unwrap().unwrap();
+        assert_eq!(result.id, job.id);
+        assert_eq!(result.quality, "Japanese");
+        assert_eq!(result.status, "downloading");
+        assert_eq!(manager.list().await.len(), 1);
+        assert!(manager.retry("retry").await.is_err());
+        let mut invalid = job;
+        invalid.id = "invalid".into();
+        invalid.video_id = None;
+        manager.inner.lock().await.jobs.push(invalid);
+        assert!(manager.retry("invalid").await.is_err());
+        let saved = manager.get("invalid").await.unwrap();
+        assert_eq!(saved.status, "error");
+        assert_eq!(saved.error.as_deref(), Some("failed"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnqueueRequest {
@@ -460,6 +495,13 @@ impl JobManager {
         self.persist_locked(&state.jobs);
         drop(state);
 
+        self.start_translation(job.clone(), config, title);
+        job
+    }
+
+    fn start_translation(self: &Arc<Self>, job: Job, config: AppConfig, title: String) {
+        let url = job.url.clone();
+        let video_id = job.video_id.clone().unwrap_or_default();
         let mgr = Arc::clone(self);
         let job_id = job.id.clone();
         tokio::spawn(async move {
@@ -534,7 +576,6 @@ impl JobManager {
             }
         });
 
-        job
     }
 
     pub async fn cancel(self: &Arc<Self>, id: &str) -> Option<Job> {
@@ -570,14 +611,40 @@ impl JobManager {
         removed
     }
 
-    pub async fn retry(self: &Arc<Self>, id: &str) -> Option<Job> {
-        let old = self.get(id).await?;
-        self.remove(id).await;
+    pub async fn retry(self: &Arc<Self>, id: &str) -> Result<Option<Job>, String> {
+        let mut state = self.inner.lock().await;
+        let Some(index) = state.jobs.iter().position(|job| job.id == id) else {
+            return Err("Job not found".into());
+        };
+        let old = state.jobs[index].clone();
         if old.kind == "translate" {
-            let vid = old.video_id.unwrap_or_default();
-            return Some(self.enqueue_translate(old.url, vid, old.title).await);
+            if !matches!(old.status.as_str(), "error" | "cancelled") {
+                return Err("Job is not available for retry".into());
+            }
+            if old.url.trim().is_empty() || old.video_id.as_deref().unwrap_or("").trim().is_empty() || old.quality.trim().is_empty() {
+                return Err("Missing video URL, video ID or target language".into());
+            }
+            if state.jobs.iter().any(|job| job.id != id && job.kind == "translate" && job.video_id == old.video_id && is_active(&job.status)) {
+                return Err("Translation for this video is already active".into());
+            }
+            let mut config = load_config(&self.data_dir);
+            config.target_lang = old.quality.clone();
+            config.retry_target_lang = Some(old.quality.clone());
+            let job = &mut state.jobs[index];
+            job.status = "downloading".into();
+            job.progress = 5;
+            job.stage_text = "Starting translation...".into();
+            job.error = None;
+            job.updated_at = Utc::now().to_rfc3339();
+            let job = job.clone();
+            self.persist_locked(&state.jobs);
+            drop(state);
+            self.start_translation(job.clone(), config, job.title.clone());
+            return Ok(Some(job));
         }
-        Some(
+        drop(state);
+        self.remove(id).await;
+        Ok(Some(
             self.enqueue(EnqueueRequest {
                 url: old.url,
                 video_id: old.video_id,
@@ -591,7 +658,7 @@ impl JobManager {
                 quality: Some(old.quality),
             })
             .await,
-        )
+        ))
     }
 
     async fn update_job(&self, id: &str, status: Option<&str>, progress: Option<u8>, stage: Option<String>, file_name: Option<String>, error: Option<String>) {

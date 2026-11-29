@@ -323,7 +323,7 @@ async fn delete_job(state: State<'_, AppState>, id: String) -> Result<bool, Stri
 
 #[tauri::command]
 async fn retry_job(state: State<'_, AppState>, id: String) -> Result<Option<Job>, String> {
-    Ok(state.jobs.retry(&id).await)
+    state.jobs.retry(&id).await
 }
 
 #[tauri::command]
