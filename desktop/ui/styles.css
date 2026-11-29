@@ -551,6 +551,44 @@ select:focus {
 .ocr-review button:disabled, .ocr-review select:disabled { opacity: .65; cursor: not-allowed; }
 [data-ocr-review] { color: #f1f5f9; }
 [data-ocr-review]:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
+.ocr-review-open .quick-save, .ocr-review-open .sync-bar, .ocr-review-open .filter-bar, .ocr-review-open .jobs-list { display: none; }
+.ocr-back { border: 0; background: none; color: #a9c6ff; padding: 0; font-size: 12px; cursor: pointer; }
+.ocr-review-heading { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; margin: 10px 0; }
+.ocr-review-heading h2 { font-size: 19px; letter-spacing: -.4px; margin: 0 0 4px; }
+.ocr-review-title { max-width: min(65vw, 390px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #aeb8c8; font-size: 12px; }
+.ocr-review-summary { display: flex; gap: 8px; align-items: center; border-bottom: 1px solid #2a303c; padding-bottom: 10px; color: #aeb9ca; font-size: 11px; margin-bottom: 10px; }
+.ocr-review-summary strong { color: #e9eef7; font-size: 12px; }
+.ocr-review-push { margin-left: auto; }
+.ocr-review-smallcopy { font-size: 11px; line-height: 1.5; color: #b5c0d0; margin-top: 12px; }
+.ocr-review-smallcopy b { color: #e0e7f1; }
+.ocr-review-warning { margin: 10px 11px 0; border: 1px solid #6a5936; background: #2a251a; color: #f0d9a9; border-radius: 6px; padding: 8px; font-size: 11px; line-height: 1.4; }
+.ocr-cue-panel { background: #171b24; border: 1px solid #303846; border-radius: 10px; margin-top: 10px; overflow: hidden; }
+.ocr-evidence { display: flex; gap: 11px; padding: 10px 11px; }
+.ocr-thumb { width: 136px; height: 77px; flex: none; padding: 0; border: 1px solid #526176; border-radius: 6px; overflow: hidden; position: relative; background: #111; cursor: zoom-in; }
+.ocr-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ocr-zoom-icon { position: absolute; right: 4px; top: 4px; background: #0a0d12cc; border-radius: 4px; padding: 2px 5px; font-size: 12px; }
+.ocr-missing { display: grid; place-content: center; width: 136px; height: 77px; flex: none; border: 1px dashed #5d697b; border-radius: 6px; text-align: center; color: #bec8d6; font-size: 11px; }
+.ocr-detail { font-size: 12px; line-height: 1.4; color: #c2cad7; }
+.ocr-detail strong { display: block; color: #edf1f8; margin-bottom: 4px; }
+.ocr-link { border: 0; background: none; color: #a9c6ff; padding: 0; font-size: 11px; cursor: pointer; }
+.ocr-diff { padding: 0 11px 9px; display: grid; gap: 6px; }
+.ocr-line { display: grid; grid-template-columns: 58px 1fr; gap: 8px; font-size: 12px; line-height: 1.45; }
+.ocr-label { color: #aab6c8; font-size: 11px; }
+.ocr-removed { color: #f0b7aa; text-decoration: line-through; text-decoration-color: #d88277; }
+.ocr-added { color: #ace5c4; background: #234332; border-radius: 3px; padding: 1px 3px; }
+.ocr-actions { display: flex; gap: 6px; align-items: center; padding: 9px 11px; border-top: 1px solid #303846; flex-wrap: wrap; }
+.ocr-time { font-size: 11px; color: #bdc8d7; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ocr-signs { margin-top: 10px; border: 1px solid #303846; border-radius: 8px; background: #171b24; }
+.ocr-signs summary { padding: 10px 11px; cursor: pointer; font-weight: 650; font-size: 12px; color: #edf0f7; }
+.ocr-signs p { color: #b8c4d3; font-size: 11px; line-height: 1.5; padding: 0 11px 11px; margin: 0; }
+.ocr-review-footer { display: flex; gap: 8px; align-items: center; border-top: 1px solid #2d3441; background: #151a23; padding: 9px 12px; margin-top: 12px; }
+.ocr-review-footer .hint { color: #bdc8d8; font-size: 11px; line-height: 1.35; margin-right: auto; }
+.ocr-review-footbuttons { display: flex; gap: 6px; }
+.ocr-zoom-overlay { position: fixed; inset: 0; background: #05070be8; display: grid; place-items: center; padding: 16px; z-index: 100; }
+.ocr-zoom-modal { width: min(100%, 720px); background: #1a202a; border: 1px solid #46536a; border-radius: 10px; padding: 12px; }
+.ocr-zoom-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; font-size: 12px; color: #edf0f7; }
+.ocr-zoom-modal img { display: block; width: 100%; max-height: 65vh; object-fit: contain; border-radius: 5px; background: #080b10; }
+.ocr-zoom-modal p { font-size: 11px; line-height: 1.5; color: #c4cfde; margin: 9px 0 0; }
 
 .account-row {
   display: flex;

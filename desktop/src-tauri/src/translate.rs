@@ -95,6 +95,29 @@ pub fn get_cached_ocr_review(data_dir: &Path, file_name: &str) -> Result<Subtitl
     serde_json::from_slice(&raw).map_err(|error| error.to_string())
 }
 
+pub fn get_ocr_evidence_image(
+    data_dir: &Path,
+    file_name: &str,
+    video_id: &str,
+    evidence_file: &str,
+) -> Result<String, String> {
+    let bundle = get_cached_ocr_review(data_dir, file_name)?;
+    if bundle.video_id != video_id {
+        return Err("Evidence video id does not match cache".to_string());
+    }
+    let registered = bundle.cues.iter().any(|cue| {
+        cue.ocr_review
+            .as_ref()
+            .and_then(|review| review.suggestion.evidence.as_ref())
+            .map(|evidence| evidence.images.iter().any(|image| image.file == evidence_file))
+            .unwrap_or(false)
+    });
+    if !registered {
+        return Err("Evidence image is not registered for this cue".to_string());
+    }
+    crate::ocr::evidence::read_image_as_data_uri(data_dir, video_id, evidence_file)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubtitleBundle {
@@ -1822,6 +1845,9 @@ where
     let total_segs = session.segments.len().max(1);
     let engine_name = session.engine_name.clone();
     let hardsub_box = Some(session.locked_roi.hardsub_box);
+    if config.ocr_suggestions {
+        let _ = crate::ocr::evidence::delete_ocr_evidence(data_dir, &session.video_id);
+    }
     let mut speaker_tracker = crate::diarize::SpeakerTracker::new();
     let yamnet_session: std::sync::Arc<std::sync::Mutex<Option<ort::session::Session>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -3143,8 +3169,14 @@ pub fn delete_cached_subtitle(data_dir: &Path, file_name: &str) -> Result<(), St
         return Err("Invalid file name".to_string());
     }
     let path = data_dir.join("subtitles").join(file_name);
+    let bundle = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SubtitleBundle>(&raw).ok());
     if path.is_file() {
         fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    if let Some(bundle) = bundle {
+        let _ = crate::ocr::evidence::delete_ocr_evidence(data_dir, &bundle.video_id);
     }
     Ok(())
 }
@@ -3542,6 +3574,7 @@ mod tests {
                 locked: false,
                 stable_frames: 2,
                 reason: "Exact substring".to_string(),
+                evidence: None,
             },
             decision: None,
         });
@@ -3597,6 +3630,7 @@ mod tests {
             cue.ocr_review = Some(OcrReview { suggestion: crate::ocr::suggestion::Suggestion {
                 kind: crate::ocr::suggestion::SuggestionKind::Trim, keep: Some(text.into()),
                 locked: false, stable_frames: 2, reason: String::new(),
+                evidence: None,
             }, decision: None });
             assert!(cue.set_ocr_decision(Some(OcrDecision::Accepted)).is_err());
         }
@@ -3605,7 +3639,7 @@ mod tests {
     #[test]
     fn ocr_review_export_routes_signs_and_omits_background() {
         use crate::ocr::suggestion::{Suggestion, SuggestionKind};
-        let review = |kind| Some(OcrReview { suggestion: Suggestion { kind, keep: None, locked: false, stable_frames: 0, reason: String::new() }, decision: Some(OcrDecision::Accepted) });
+        let review = |kind| Some(OcrReview { suggestion: Suggestion { kind, keep: None, locked: false, stable_frames: 0, reason: String::new(), evidence: None }, decision: Some(OcrDecision::Accepted) });
         let mut dialogue = mk_cue(0, 500, "正常对话文本");
         let mut sign = mk_cue(500, 1000, "屏幕上的文字");
         sign.ocr_review = review(SuggestionKind::Sign);

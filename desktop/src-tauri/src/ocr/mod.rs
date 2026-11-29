@@ -1,5 +1,6 @@
 #[cfg(target_os = "macos")]
 pub mod macos_vision;
+pub mod evidence;
 pub mod pipeline;
 pub mod ppocr_onnx;
 pub mod signs;

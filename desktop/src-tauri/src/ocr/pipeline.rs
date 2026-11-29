@@ -11,6 +11,7 @@ use tokio::process::Command;
 
 pub struct OcrVideoSession {
     pub video_path: PathBuf,
+    pub video_id: String,
     pub engine_name: String,
     pub locked_roi: LockedRoiInfo,
     /// `(start_sec, len_sec)` — Segment 0 is a fast 180s (3-min) opening chunk on long videos!
@@ -828,6 +829,7 @@ where
 
     Ok(Some(OcrVideoSession {
         video_path,
+        video_id: video_id.to_string(),
         engine_name,
         locked_roi,
         segments: build_segment_plan(dur_sec),
@@ -919,6 +921,20 @@ pub async fn scan_video_ocr_segment(
         let _ = fs::remove_dir_all(&seg_dir);
         return Err("Failed to extract video frames with ffmpeg".to_string());
     }
+
+    let full_files = if config.ocr_suggestions {
+        crate::ocr::evidence::extract_full_evidence_frames(
+            ffmpeg,
+            &session.video_path,
+            seg_start_sec,
+            seg_len_sec,
+            &seg_dir,
+        )
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     let roi_files = list_sorted_jpegs(&seg_dir, "roi_");
     let sign_files = if scan_signs {
@@ -1014,10 +1030,22 @@ pub async fn scan_video_ocr_segment(
     .await
     .map_err(|e| format!("OCR segment worker failed: {e}"))??;
 
-    let _ = fs::remove_dir_all(&seg_dir);
-
     let mut cues = merge_roi_frames_into_cues(&seg_roi_frames, 250);
     add_roi_suggestions(&mut cues, &seg_roi_frames, session.locked_roi, config.ocr_suggestions);
+    if config.ocr_suggestions && !full_files.is_empty() {
+        let _ = crate::ocr::evidence::persist_segment_evidence(
+            data_dir,
+            &session.video_id,
+            "hardsub-ocr",
+            &seg_dir,
+            &full_files,
+            &seg_roi_frames,
+            seg_offset_ms,
+            &mut cues,
+        );
+    }
+    let _ = fs::remove_dir_all(&seg_dir);
+
     let signs = if scan_signs {
         merge_sign_frames(&seg_sign_frames, 1000)
     } else {

@@ -26,12 +26,31 @@ pub enum SuggestionKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OcrEvidenceImage {
+    pub file: String,
+    pub at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrEvidence {
+    pub video_id: String,
+    pub source: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub images: Vec<OcrEvidenceImage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Suggestion {
     pub kind: SuggestionKind,
     pub keep: Option<String>,
     pub locked: bool,
     pub stable_frames: usize,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<OcrEvidence>,
 }
 
 fn is_han(character: char) -> bool {
@@ -65,6 +84,7 @@ fn similarity(left: &str, right: &str) -> f32 {
 pub fn suggest(original: &str, frames: &[Vec<OcrTextBox>]) -> Suggestion {
     let make = |kind, keep, locked, stable_frames, reason: &str| Suggestion {
         kind, keep, locked, stable_frames, reason: reason.to_string(),
+        evidence: None,
     };
     let han = han_count(original);
     if han > 0 && han <= SHORT_HAN && original.chars().all(|ch| is_han(ch) || ch.is_whitespace()) {

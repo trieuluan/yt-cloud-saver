@@ -1,0 +1,409 @@
+use crate::ocr::suggestion::{OcrEvidence, OcrEvidenceImage};
+use crate::translate::SubtitleCue;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tokio::process::Command;
+
+const EVIDENCE_DIR: &str = "ocr_evidence";
+const MAX_EVIDENCE_FILES: usize = 400;
+const MAX_EVIDENCE_BYTES: u64 = 40 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 1_500_000;
+const FULL_FRAME_STEP_MS: u64 = 250;
+
+fn valid_video_id(video_id: &str) -> bool {
+    !video_id.is_empty()
+        && video_id.len() <= 64
+        && video_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn evidence_parent(data_dir: &Path) -> PathBuf {
+    data_dir.join(EVIDENCE_DIR)
+}
+
+pub fn evidence_root(data_dir: &Path, video_id: &str) -> PathBuf {
+    evidence_parent(data_dir).join(video_id)
+}
+
+pub async fn extract_full_evidence_frames(
+    ffmpeg: &Path,
+    video_path: &Path,
+    seg_start_sec: f64,
+    seg_len_sec: f64,
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let pattern = out_dir.join("full_%05d.jpg");
+    let start = format!("{seg_start_sec:.2}");
+    let len = format!("{seg_len_sec:.2}");
+    let video_arg = video_path.to_string_lossy().to_string();
+    let pattern_arg = pattern.to_string_lossy().to_string();
+    let status = Command::new(ffmpeg)
+        .args([
+            "-y",
+            "-ss",
+            &start,
+            "-t",
+            &len,
+            "-i",
+            &video_arg,
+            "-an",
+            "-vf",
+            "fps=4,scale='min(640,iw)':-2",
+            "-q:v",
+            "6",
+            &pattern_arg,
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("ffmpeg full-frame extract failed: {e}"))?
+        .status;
+    if !status.success() {
+        return Err("Failed to extract full-frame evidence with ffmpeg".to_string());
+    }
+    let mut files: Vec<PathBuf> = fs::read_dir(out_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("full_") && n.ends_with(".jpg"))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+pub fn persist_segment_evidence(
+    data_dir: &Path,
+    video_id: &str,
+    source: &str,
+    _seg_dir: &Path,
+    full_files: &[PathBuf],
+    timed_boxes: &[(u64, Vec<crate::ocr::OcrTextBox>)],
+    seg_offset_ms: u64,
+    cues: &mut [SubtitleCue],
+) -> Result<(), String> {
+    if full_files.is_empty() || !valid_video_id(video_id) {
+        return Ok(());
+    }
+    let root = evidence_root(data_dir, video_id);
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+
+    for cue in cues.iter_mut() {
+        let Some(review) = cue.ocr_review.as_mut() else {
+            continue;
+        };
+        let matching: Vec<u64> = timed_boxes
+            .iter()
+            .filter(|(time, _)| *time >= cue.start_ms && *time < cue.end_ms)
+            .map(|(time, _)| *time)
+            .collect();
+        let mut selected: Vec<u64> = Vec::with_capacity(2);
+        if let Some(first) = matching.first().copied() {
+            selected.push(first);
+        }
+        if let Some(last) = matching.last().copied() {
+            if selected.first() != Some(&last) {
+                selected.push(last);
+            }
+        }
+        let mut images = Vec::with_capacity(selected.len());
+        for at_ms in selected {
+            let Some(delta) = at_ms.checked_sub(seg_offset_ms) else {
+                continue;
+            };
+            let index = (delta / FULL_FRAME_STEP_MS) as usize;
+            let Some(source_file) = full_files.get(index) else {
+                continue;
+            };
+            if !source_file.is_file() {
+                continue;
+            }
+            let dest_name = format!("{seg_offset_ms}_{at_ms}_{index:05}.jpg");
+            let dest = root.join(&dest_name);
+            if fs::copy(source_file, &dest).is_ok() {
+                images.push(OcrEvidenceImage {
+                    file: dest_name,
+                    at_ms,
+                });
+            }
+        }
+        if images.is_empty() {
+            continue;
+        }
+        review.suggestion.evidence = Some(OcrEvidence {
+            video_id: video_id.to_string(),
+            source: source.to_string(),
+            start_ms: cue.start_ms,
+            end_ms: cue.end_ms,
+            images,
+        });
+    }
+
+    enforce_budget(&root, MAX_EVIDENCE_FILES, MAX_EVIDENCE_BYTES);
+    Ok(())
+}
+
+fn enforce_budget(root: &Path, max_files: usize, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .map(|entry| entry.path())
+        .collect();
+    files.sort();
+    let mut total_bytes: u64 = files
+        .iter()
+        .filter_map(|file| fs::metadata(file).ok().map(|meta| meta.len()))
+        .sum();
+    let mut count = files.len();
+    for file in files {
+        if count <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if let Ok(meta) = fs::metadata(&file) {
+            total_bytes = total_bytes.saturating_sub(meta.len());
+        }
+        let _ = fs::remove_file(&file);
+        count = count.saturating_sub(1);
+    }
+}
+
+pub fn delete_ocr_evidence(data_dir: &Path, video_id: &str) -> Result<(), String> {
+    if !valid_video_id(video_id) {
+        return Err("Invalid video id".to_string());
+    }
+    let parent = evidence_parent(data_dir);
+    if !parent.exists() {
+        return Ok(());
+    }
+    let real_parent = fs::canonicalize(&parent).map_err(|e| e.to_string())?;
+    let root = evidence_root(data_dir, video_id);
+    let real_root = match fs::canonicalize(&root) {
+        Ok(path) => path,
+        Err(_) if root.is_symlink() => return Err("Evidence path must not be a symlink".to_string()),
+        Err(_) => return Ok(()),
+    };
+    if !real_root.starts_with(&real_parent) {
+        return Err("Evidence path escapes its root".to_string());
+    }
+    fs::remove_dir_all(&root).map_err(|e| e.to_string())
+}
+
+fn detect_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else {
+        None
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(CHARS[((n >> 18) & 63) as usize] as char);
+        out.push(CHARS[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            CHARS[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 { CHARS[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+pub fn read_image_as_data_uri(
+    data_dir: &Path,
+    video_id: &str,
+    evidence_file: &str,
+) -> Result<String, String> {
+    if !valid_video_id(video_id) {
+        return Err("Invalid video id".to_string());
+    }
+    if evidence_file.is_empty()
+        || evidence_file.len() > 255
+        || evidence_file.contains('/')
+        || evidence_file.contains('\\')
+        || evidence_file.contains("..")
+    {
+        return Err("Invalid evidence file".to_string());
+    }
+    let parent = evidence_parent(data_dir);
+    let _real_parent = fs::canonicalize(&parent).map_err(|e| e.to_string())?;
+    let root = evidence_root(data_dir, video_id);
+    let real_root = fs::canonicalize(&root).map_err(|e| e.to_string())?;
+    let path = root.join(evidence_file);
+    let real_path = fs::canonicalize(&path).map_err(|e| e.to_string())?;
+    if !real_path.starts_with(&real_root) {
+        return Err("Evidence file escapes its root".to_string());
+    }
+    let meta = fs::metadata(&real_path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_IMAGE_BYTES {
+        return Err("Evidence image is too large".to_string());
+    }
+    let bytes = fs::read(&real_path).map_err(|e| e.to_string())?;
+    let mime = detect_mime(&bytes).ok_or_else(|| "Unsupported evidence image type".to_string())?;
+    Ok(format!("data:{mime};base64,{}", base64_encode(&bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ocr::OcrTextBox;
+    use crate::ocr::suggestion::{SuggestionKind, Suggestion};
+    use crate::translate::OcrReview;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("ytcs-{label}-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn fake_cue(start_ms: u64, end_ms: u64, original: &str) -> SubtitleCue {
+        let suggestion = Suggestion {
+            kind: SuggestionKind::Trim,
+            keep: Some(original.to_string()),
+            locked: false,
+            stable_frames: 2,
+            reason: "test".to_string(),
+            evidence: None,
+        };
+        SubtitleCue {
+            start_ms,
+            end_ms,
+            original: original.to_string(),
+            translated: String::new(),
+            speaker: None,
+            ocr_review: Some(OcrReview { suggestion, decision: None }),
+        }
+    }
+
+    fn write_jpeg(path: &Path) {
+        fs::write(path, [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]).unwrap();
+    }
+
+    #[test]
+    fn persist_evidence_attaches_provenance_and_preserves_original() {
+        let data = temp_dir("evidence-persist");
+        let seg = data.join("seg");
+        fs::create_dir_all(&seg).unwrap();
+        let full = vec![
+            seg.join("full_00000.jpg"),
+            seg.join("full_00001.jpg"),
+            seg.join("full_00002.jpg"),
+        ];
+        for file in &full {
+            write_jpeg(file);
+        }
+        let boxes: Vec<OcrTextBox> = Vec::new();
+        let timed = vec![(0u64, boxes.clone()), (250, boxes.clone()), (500, boxes.clone())];
+        let mut cues = vec![fake_cue(0, 600, "完整字幕内容")];
+        persist_segment_evidence(
+            &data,
+            "video_id_1",
+            "hardsub-ocr",
+            &seg,
+            &full,
+            &timed,
+            0,
+            &mut cues,
+        )
+        .unwrap();
+        assert_eq!(cues[0].original, "完整字幕内容");
+        let evidence = cues[0].ocr_review.as_ref().unwrap().suggestion.evidence.as_ref().unwrap();
+        assert_eq!(evidence.video_id, "video_id_1");
+        assert_eq!(evidence.source, "hardsub-ocr");
+        assert_eq!(evidence.start_ms, 0);
+        assert_eq!(evidence.end_ms, 600);
+        assert_eq!(evidence.images.len(), 2);
+        assert_eq!(evidence.images[0].at_ms, 0);
+        assert_eq!(evidence.images[1].at_ms, 500);
+        let root = evidence_root(&data, "video_id_1");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn evidence_cleanup_rejects_path_traversal() {
+        let data = temp_dir("evidence-traversal");
+        let outside = data.join("outside.txt");
+        fs::write(&outside, "sentinel").unwrap();
+        assert!(delete_ocr_evidence(&data, "../outside").is_err());
+        assert!(read_image_as_data_uri(&data, "../outside", "x.jpg").is_err());
+        assert!(outside.is_file());
+    }
+
+    #[test]
+    fn evidence_image_validation_rejects_bad_mime_and_large_files() {
+        let data = temp_dir("evidence-mime");
+        let root = evidence_root(&data, "video_id_1");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("bad.jpg");
+        fs::write(&file, "not-an-image").unwrap();
+        assert!(read_image_as_data_uri(&data, "video_id_1", "bad.jpg").is_err());
+        let large = root.join("large.jpg");
+        fs::write(&large, vec![0xFF; MAX_IMAGE_BYTES as usize + 1]).unwrap();
+        assert!(read_image_as_data_uri(&data, "video_id_1", "large.jpg").is_err());
+    }
+
+    #[tokio::test]
+    async fn full_frame_extraction_from_small_video_yields_timestamped_jpegs() {
+        let Ok(probe) = Command::new("ffmpeg").arg("-version").output().await else {
+            return;
+        };
+        if !probe.status.success() {
+            return;
+        }
+        let data = temp_dir("evidence-ffmpeg");
+        let src = data.join("tiny.mkv");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=4",
+                "-t",
+                "1",
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                "5",
+            ])
+            .arg(&src)
+            .output()
+            .await
+            .unwrap()
+            .status;
+        if !status.success() {
+            return;
+        }
+        let out = data.join("frames");
+        let files = extract_full_evidence_frames(Path::new("ffmpeg"), &src, 0.0, 1.0, &out)
+            .await
+            .unwrap();
+        assert!(!files.is_empty());
+        for file in &files {
+            assert!(file.file_name().unwrap().to_string_lossy().starts_with("full_"));
+            assert!(fs::metadata(file).unwrap().len() > 0);
+        }
+    }
+}

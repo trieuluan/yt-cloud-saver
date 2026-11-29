@@ -341,6 +341,16 @@ async fn get_ocr_review(state: State<'_, AppState>, file_name: String) -> Result
 }
 
 #[tauri::command]
+async fn get_ocr_evidence_image(
+    state: State<'_, AppState>,
+    file_name: String,
+    video_id: String,
+    evidence_file: String,
+) -> Result<String, String> {
+    translate::get_ocr_evidence_image(&state.data_dir, &file_name, &video_id, &evidence_file)
+}
+
+#[tauri::command]
 async fn set_ocr_review_decision(
     state: State<'_, AppState>, file_name: String, cue_index: usize, expected_start_ms: u64,
     expected_original: String, decision: Option<translate::OcrDecision>,
@@ -578,6 +588,7 @@ pub fn run() {
             retry_job,
             export_subtitle_srt,
             get_ocr_review,
+            get_ocr_evidence_image,
             set_ocr_review_decision,
             delete_subtitle_cache,
             retranslate_subtitle_cache,
