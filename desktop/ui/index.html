@@ -235,9 +235,11 @@
               <span class="sub-title">Đề xuất lọc nhiễu OCR · Mặc định tắt</span>
               <input id="ocrSuggestionsInput" type="checkbox" aria-describedby="ocrSuggestionsHint" />
             </label>
-            <div id="ocrSuggestionsHint" class="muted">Chỉ tạo đề xuất trên máy; không sửa phụ đề. Duyệt trong Activity → Thư viện phụ đề.</div>
-            <label><input type="radio" name="ocrSuggestionMethod" checked disabled /> Chỉ code</label>
-            <label><input type="radio" name="ocrSuggestionMethod" disabled /> Code + LLM · Sắp có</label>
+            <div id="ocrSuggestionsHint" class="muted">Tạo đề xuất cục bộ, không sửa phụ đề. Duyệt tại Activity → Thư viện phụ đề.</div>
+            <div class="ocr-suggestion-methods" aria-label="Phương thức lọc nhiễu OCR">
+              <label><input type="radio" name="ocrSuggestionMethod" checked disabled /> Chỉ code</label>
+              <label class="coming-soon"><input type="radio" name="ocrSuggestionMethod" disabled /> Code + LLM · Sắp có</label>
+            </div>
           </div>
 
           <div id="ppocrInstallBox" class="sub-box hidden">
