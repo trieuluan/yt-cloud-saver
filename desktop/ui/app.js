@@ -549,6 +549,10 @@ function renderJobs(jobs = [], translations = []) {
       const pulseDot = isActive
         ? `<span class="pulse-dot${kind === 'translate' ? ' translate' : ''}"></span>`
         : '';
+      const reviewCaches = OcrReview.jobCaches(job, translations);
+      const reviewAction = kind === 'translate' ? (reviewCaches.length
+        ? reviewCaches.map((sub) => `<button type="button" class="btn-ghost btn-xs" data-ocr-review="${escapeHtml(sub.fileName)}">Duyệt OCR · ${escapeHtml(sub.targetLang)}</button>`).join('')
+        : '<span class="ocr-job-unavailable"><button type="button" class="btn-ghost btn-xs" disabled>Duyệt OCR</button> Chưa có cache phụ đề OCR cho job này.</span>') : '';
 
       return `
         <div class="job-item">
@@ -557,6 +561,7 @@ function renderJobs(jobs = [], translations = []) {
             ${actionBtn}
           </div>
           <div class="job-meta">${pulseDot}${escapeHtml(job.stageText || job.status)} · ${escapeHtml(job.remote || '')}</div>
+          ${reviewAction}
           ${job.error ? `<div class="job-error">${escapeHtml(job.error)}</div>` : ''}
           <div class="bar"><div class="bar-fill ${barCls}" style="width:${visualPct}%"></div></div>
           ${
@@ -593,7 +598,7 @@ function renderJobs(jobs = [], translations = []) {
         <div class="sub-footer">
           <div class="job-meta">${escapeHtml(sub.targetLang)} · ${escapeHtml(srcText)} · ${sub.lineCount} lines${signsBadge}</div>
           <div class="btn-group">
-            ${ocrSuggestionsInput?.checked && String(sub.source || '').startsWith('hardsub-ocr') ? `<button type="button" class="btn-ghost btn-xs" data-ocr-review="${escapeHtml(sub.fileName)}">Duyệt OCR</button>` : ''}
+            ${OcrReview.isOcrSource(sub.source) ? `<button type="button" class="btn-ghost btn-xs" data-ocr-review="${escapeHtml(sub.fileName)}">Duyệt OCR</button>` : ''}
             <div class="export-dropdown${isRerunOpen}" data-kind="rerun" data-file="${escapeHtml(sub.fileName)}">
               <button type="button" class="btn-accent-ghost btn-xs" data-rerun-toggle="${escapeHtml(sub.fileName)}" title="Re-translate, Re-OCR video frames, or Force Whisper audio">↻ Re-run ▾</button>
               <div class="export-menu rerun-menu">
@@ -864,7 +869,6 @@ provBtns.forEach((btn) => {
   persistSettings();
 }));
 ocrSuggestionsInput?.addEventListener('change', () => {
-  if (!ocrSuggestionsInput.checked) closeOcrReview();
   renderJobs(latestJobs, latestTranslations);
 });
 

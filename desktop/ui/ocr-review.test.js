@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { safeTrim, matches, bulk, undoEntries, previousDecision } = require('./ocr-review.js');
+const { safeTrim, matches, bulk, undoEntries, previousDecision, isOcrSource, jobCaches, hasReview } = require('./ocr-review.js');
 
 const cue = { original: '背景这是对话内容噪声', ocrReview: { suggestion: { kind: 'trim', keep: '这是对话内容', stableFrames: 2, locked: false } } };
 assert.equal(safeTrim(cue), true);
@@ -12,4 +12,14 @@ assert.equal(matches(cue, 'sign'), false);
 assert.deepEqual(bulk([cue, { ...cue, ocrReview: { ...cue.ocrReview, decision: 'kept' } }]).map((entry) => entry.index), [0]);
 assert.deepEqual(undoEntries([{ index: 1, decision: null }, { index: 2, decision: 'kept' }]), [{ index: 2, decision: 'kept' }, { index: 1, decision: null }]);
 assert.equal(previousDecision([[{ index: 1, decision: null }], [{ index: 1, decision: 'kept' }]], 1).decision, 'kept');
+assert.equal(isOcrSource('hardsub-ocr'), true);
+assert.equal(isOcrSource('hardsub-ocr+whisper'), true);
+assert.equal(isOcrSource('youtube-cc'), false);
+assert.equal(isOcrSource(undefined), false);
+const caches = [{ videoId: 'one', source: 'hardsub-ocr', fileName: 'one.json' }, { videoId: 'two', source: 'hardsub-ocr', fileName: 'two.json' }, { videoId: 'one', source: 'whisper', fileName: 'whisper.json' }];
+assert.deepEqual(jobCaches({ videoId: 'one' }, caches).map((item) => item.fileName), ['one.json']);
+assert.deepEqual(jobCaches({}, caches), []);
+assert.equal(hasReview({ cues: [{ original: 'cache cũ' }] }), false);
+assert.equal(hasReview({ cues: [cue] }), true);
+assert.equal(hasReview(null), false);
 console.log('OCR review helper tests passed');
