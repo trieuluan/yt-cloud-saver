@@ -161,6 +161,7 @@ let downloadingVieneuModel = '';
 let customVoices = [];
 let lastValidVieneuVoice = 'Ngọc Huyền';
 let activityFilter = 'all';
+let activitySort = 'newest';
 let latestJobs = [];
 let latestTranslations = [];
 
@@ -524,7 +525,10 @@ function renderJobs(jobs = [], translations = []) {
     return;
   }
 
-  const jobHtml = filteredJobs
+  const cloudJobs = filteredJobs.filter((j) => (j.kind || 'cloud') !== 'translate');
+  const translateJobs = filteredJobs.filter((j) => (j.kind || 'cloud') === 'translate');
+
+  const jobHtml = cloudJobs
     .map((job) => {
       const kind = job.kind || 'cloud';
       const isActive = ACTIVE_STATUSES.has(job.status);
@@ -629,10 +633,150 @@ function renderJobs(jobs = [], translations = []) {
     )
     .join('');
 
-  jobsList.innerHTML = jobHtml + subHtml;
+  jobsList.innerHTML = jobHtml + renderTranslateSectionHtml(translateJobs, cachedItems) + subHtml;
   const reopened = jobsList.querySelector('.export-dropdown.open');
   if (reopened) positionDropdownMenu(reopened);
 }
+
+const TQ_ICONS = {
+  running: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 10a7 7 0 1 0 14 0 7 7 0 0 0-14 0Z" stroke-dasharray="34 10" stroke-linecap="round"/></svg>',
+  queued: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="7"/><path d="M10 7v3.5l2 1.5"/></svg>',
+  done: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="7"/><path d="m7 10 2 2 4-4.5"/></svg>',
+  error: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M10 4 17 17H3Z"/><path d="M10 9v3.5M10 15h.01"/></svg>',
+  cancelled: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l8 8M12 4l-8 8"/></svg>',
+};
+
+function renderTranslateSectionHtml(translateJobs = [], cachedItems = []) {
+  if (!translateJobs.length) return '';
+  const sorted = TranslateQueue.sortJobs(translateJobs, activitySort);
+  const active = TranslateQueue.activeJob(sorted);
+  const queued = TranslateQueue.queuedItems(translateJobs);
+  const label = active ? 'Hàng chờ dịch' : 'Thư viện phụ đề';
+  const hint = active
+    ? `${queued.length} tệp đang chờ · job hiện tại chạy xong sẽ tự chuyển sang hàng chờ.`
+    : `${sorted.length} phụ đề · sắp xếp hiển thị: ${TranslateQueue.sortLabel(activitySort)}`;
+  const runningHtml = active ? renderTranslateBanner(active) : '';
+  const sortMenu = TranslateQueue.SORTS.map((option) => {
+    const selected = option.id === activitySort ? ' selected' : '';
+    return `<button class="sort-option${selected}" type="button" data-sort="${option.id}"><span>${escapeHtml(option.label)}</span><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="m3.5 8.5 3 3 6-7"/></svg></button>`;
+  }).join('');
+
+  let cardsHtml;
+  if (activitySort === 'status') {
+    cardsHtml = TranslateQueue.groupByStatus(sorted)
+      .map((group) => `
+        <div class="tq-group">
+          <div class="tq-group-head"><span class="tq-group-title">${escapeHtml(group.label)}</span><span class="tq-group-count">${group.count}</span></div>
+          ${group.items.map((job) => renderTranslateCard(job, cachedItems, translateJobs)).join('')}
+        </div>`)
+      .join('');
+  } else {
+    cardsHtml = sorted.map((job) => renderTranslateCard(job, cachedItems, translateJobs)).join('');
+  }
+
+  return `
+    <section class="translate-section">
+      ${runningHtml}
+      <div class="tq-topline">
+        <span class="tq-label">${escapeHtml(label)}</span>
+        <div class="sort-wrap" data-sort-wrap>
+          <button class="sort-btn" type="button" data-sort-toggle>
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5 3v10M5 13 2.5 10.5M5 3 7.5 5.5M11 13V3M11 3 13.5 5.5M11 13 8.5 10.5"/></svg>
+            Sắp xếp: ${escapeHtml(TranslateQueue.sortLabel(activitySort))}
+          </button>
+          <div class="sort-menu">${sortMenu}</div>
+        </div>
+      </div>
+      <p class="tq-hint">${escapeHtml(hint)}</p>
+      <div class="tq-cards">${cardsHtml}</div>
+    </section>
+  `;
+}
+
+function renderTranslateBanner(job) {
+  const lang = TranslateQueue.langPair(job);
+  const prog = TranslateQueue.progressInfo(job);
+  const step = TranslateQueue.parseStep(job.stageText || '');
+  const stepText = step ? `Đang dịch batch ${step.step}/${step.total}` : escapeHtml(job.stageText || 'Đang dịch…');
+  const left = step ? `Bước ${step.step}/${step.total}` : (prog.hasPct ? `${prog.pct}%` : 'Đang xử lý…');
+  const remaining = step && step.total > step.step ? `Còn ${step.total - step.step} batch` : '';
+  const barInner = prog.hasPct
+    ? `<span style="width:${prog.pct}%"></span>`
+    : '<span class="indeterminate"></span>';
+  return `
+    <div class="running-banner" aria-live="polite">
+      <div class="banner-top">
+        <div class="spinner" aria-hidden="true"></div>
+        <div class="banner-body">
+          <div class="banner-eyebrow"><span class="live-dot"></span>Đang dịch</div>
+          <p class="banner-file" title="${escapeHtml(job.title || job.url || '')}">${escapeHtml(job.title || job.url || '')}</p>
+          <div class="banner-step"><span class="lang-chip">${escapeHtml(lang.source)} → ${escapeHtml(lang.target)}</span><span>${stepText}</span></div>
+        </div>
+        <button class="btn-ghost" type="button" data-cancel="${escapeHtml(job.id)}">Huỷ</button>
+      </div>
+      <div class="banner-progress">${barInner}</div>
+      <div class="banner-foot"><span>${left}${prog.hasPct && step ? ` · ${prog.pct}%` : ''}</span><span>${remaining}</span></div>
+    </div>
+  `;
+}
+
+function renderTranslateCard(job, cachedItems = [], allJobs = []) {
+  const key = TranslateQueue.statusKey(job);
+  const meta = TranslateQueue.statusMeta(job);
+  const lang = TranslateQueue.langPair(job);
+  const prog = TranslateQueue.progressInfo(job);
+  const step = TranslateQueue.parseStep(job.stageText || '');
+  const title = job.title || job.url || '';
+  const exportSub = cachedItems.find((sub) => sub.videoId === job.videoId);
+
+  const time = key === 'queued'
+    ? TranslateQueue.relativeTime(job.createdAt || job.updatedAt).replace(/ trước$/, '')
+    : TranslateQueue.relativeTime(job.updatedAt || job.createdAt);
+
+  const detail = key === 'queued'
+    ? `#${TranslateQueue.queuePosition(job, allJobs)} · đã chờ ${time}`
+    : key === 'running'
+      ? (step ? `Bước ${step.step}/${step.total}` : escapeHtml(job.stageText || 'Đang dịch…'))
+      : time;
+
+  let action = '';
+  if (key === 'running') {
+    action = `<button class="icon-btn" type="button" data-cancel="${escapeHtml(job.id)}" title="Huỷ"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`;
+  } else if (key === 'queued') {
+    action = `<button class="icon-btn" type="button" data-delete="${escapeHtml(job.id)}" title="Bỏ khỏi hàng chờ"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`;
+  } else if (key === 'error' || key === 'cancelled') {
+    action = `<button class="icon-btn" type="button" data-retry="${escapeHtml(job.id)}" title="Resume"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5 3v10l8-5Z"/></svg></button>`;
+  } else if (key === 'done' && exportSub) {
+    action = `<button class="icon-btn" type="button" data-export-sub="${escapeHtml(exportSub.fileName)}" data-export-mode="translated" title="Export .srt"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3v6M5.5 7 8 9.5 10.5 7M4 12.5h8"/></svg></button>`;
+  }
+
+  const progressHtml = key === 'running'
+    ? `<div class="tq-progress">${prog.hasPct ? `<span style="width:${prog.pct}%"></span>` : '<span class="indeterminate"></span>'}</div>`
+    : '';
+  const errorHtml = (key === 'error' || key === 'cancelled') && job.error
+    ? `<div class="tq-error">${escapeHtml(job.error)}</div>`
+    : '';
+
+  return `
+    <div class="tq-card${key === 'running' ? ' is-running' : ''}">
+      <div class="tq-head">
+        <span class="tq-icon ${key}">${TQ_ICONS[key] || TQ_ICONS.error}</span>
+        <div class="tq-main">
+          <p class="tq-title" title="${escapeHtml(title)}">${escapeHtml(title)}</p>
+          <div class="tq-meta">
+            <span class="tq-badge ${meta.cls}">${escapeHtml(meta.label)}</span>
+            <span class="tq-lang">${escapeHtml(lang.source)} → ${escapeHtml(lang.target)}</span>
+            <span>${detail}</span>
+          </div>
+          ${progressHtml}
+          ${errorHtml}
+        </div>
+        ${action}
+      </div>
+    </div>
+  `;
+}
+
 
 function positionDropdownMenu(dropdownEl) {
   const menu = dropdownEl?.querySelector('.export-menu');
@@ -1511,6 +1655,21 @@ fltBtns.forEach((btn) => {
 
 jobsList.addEventListener('click', async (e) => {
   const target = e.target;
+  const sortToggle = target.closest('[data-sort-toggle]');
+  if (sortToggle) {
+    e.stopPropagation();
+    const wrap = sortToggle.closest('[data-sort-wrap]');
+    const wasOpen = wrap?.classList.contains('open');
+    jobsList.querySelectorAll('[data-sort-wrap].open').forEach((el) => el.classList.remove('open'));
+    if (wrap && !wasOpen) wrap.classList.add('open');
+    return;
+  }
+  const sortOption = target.closest('[data-sort]');
+  if (sortOption) {
+    activitySort = sortOption.getAttribute('data-sort');
+    renderJobs(latestJobs, latestTranslations);
+    return;
+  }
   const reviewButton = target.closest('[data-ocr-review]');
   if (reviewButton) {
     await openOcrReview(reviewButton.dataset.ocrReview);
@@ -1596,6 +1755,9 @@ jobsList.addEventListener('click', async (e) => {
 document.addEventListener('click', (e) => {
   if (!e.target.closest('.export-dropdown')) {
     jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
+  }
+  if (!e.target.closest('[data-sort-wrap]')) {
+    jobsList.querySelectorAll('[data-sort-wrap].open').forEach((el) => el.classList.remove('open'));
   }
 });
 

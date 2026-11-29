@@ -1,0 +1,154 @@
+const TranslateQueue = (() => {
+  const SORTS = [
+    { id: 'newest', label: 'Mới nhất trước' },
+    { id: 'oldest', label: 'Cũ nhất trước' },
+    { id: 'name-asc', label: 'Tên A–Z' },
+    { id: 'name-desc', label: 'Tên Z–A' },
+    { id: 'status', label: 'Trạng thái' },
+  ];
+
+  const STATUS_META = {
+    running: { label: 'Đang dịch', cls: 'running', rank: 0 },
+    queued: { label: 'Chờ dịch', cls: 'queued', rank: 1 },
+    done: { label: 'Hoàn tất', cls: 'done', rank: 2 },
+    error: { label: 'Thất bại', cls: 'error', rank: 3 },
+    cancelled: { label: 'Đã huỷ', cls: 'cancelled', rank: 4 },
+  };
+
+  const TARGET_CODES = {
+    vietnamese: 'vi-VN',
+    english: 'en-US',
+    japanese: 'ja-JP',
+    korean: 'ko-KR',
+    chinese: 'zh-CN',
+  };
+
+  const statusKey = (job) => {
+    const s = String(job && job.status ? job.status : '').toLowerCase();
+    if (s === 'downloading' || s === 'uploading') return 'running';
+    if (s === 'queued') return 'queued';
+    if (s === 'done') return 'done';
+    if (s === 'cancelled') return 'cancelled';
+    return 'error';
+  };
+
+  const statusMeta = (job) => STATUS_META[statusKey(job)] || STATUS_META.error;
+
+  const timeMs = (value) => {
+    const t = Date.parse(String(value || ''));
+    return Number.isFinite(t) ? t : 0;
+  };
+
+  const updatedMs = (job) => timeMs(job && (job.updatedAt || job.createdAt));
+  const createdMs = (job) => timeMs(job && (job.createdAt || job.updatedAt));
+
+  const sortJobs = (jobs, sort = 'newest') => {
+    const arr = [...(jobs || [])];
+    const byNewest = (a, b) => updatedMs(b) - updatedMs(a);
+    const byOldest = (a, b) => updatedMs(a) - updatedMs(b);
+    const title = (job) => String(job && (job.title || job.url) || '');
+    const byName = (a, b) => title(a).localeCompare(title(b), 'vi', { sensitivity: 'base' });
+    const byNameDesc = (a, b) => byName(b, a);
+
+    if (sort === 'oldest') arr.sort(byOldest);
+    else if (sort === 'name-asc') arr.sort(byName);
+    else if (sort === 'name-desc') arr.sort(byNameDesc);
+    else if (sort === 'status') {
+      arr.sort((a, b) => {
+        const rankDelta = statusMeta(a).rank - statusMeta(b).rank;
+        if (rankDelta !== 0) return rankDelta;
+        if (statusKey(a) === 'queued') return createdMs(a) - createdMs(b);
+        return byNewest(a, b);
+      });
+    } else arr.sort(byNewest);
+    return arr;
+  };
+
+  const groupByStatus = (jobs) => {
+    const order = ['running', 'queued', 'done', 'error', 'cancelled'];
+    return order
+      .map((key) => {
+        const items = (jobs || []).filter((job) => statusKey(job) === key);
+        return {
+          key,
+          label: STATUS_META[key].label,
+          cls: STATUS_META[key].cls,
+          count: items.length,
+          items: sortJobs(items, key === 'queued' ? 'oldest' : 'newest'),
+        };
+      })
+      .filter((group) => group.count > 0);
+  };
+
+  const activeJob = (jobs) => (jobs || []).find((job) => statusKey(job) === 'running') || null;
+  const queuedItems = (jobs) => (jobs || []).filter((job) => statusKey(job) === 'queued');
+  const queuedCount = (jobs) => queuedItems(jobs).length;
+
+  const queuePosition = (job, jobs) => {
+    const hasRunning = (jobs || []).some((item) => statusKey(item) === 'running');
+    const queued = queuedItems(jobs).sort((a, b) => createdMs(a) - createdMs(b));
+    const idx = queued.findIndex((item) => item.id === job.id);
+    return (hasRunning ? 2 : 1) + Math.max(0, idx);
+  };
+
+  const relativeTime = (iso, now = Date.now()) => {
+    const t = timeMs(iso);
+    if (!t) return '';
+    const diff = Math.max(0, now - t);
+    const sec = Math.floor(diff / 1000);
+    if (sec < 10) return 'vừa xong';
+    if (sec < 60) return `${sec} giây trước`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min} phút trước`;
+    const hour = Math.floor(min / 60);
+    if (hour < 24) return `${hour} giờ trước`;
+    return `${Math.floor(hour / 24)} ngày trước`;
+  };
+
+  const targetLangCode = (lang) => {
+    const clean = String(lang || '').trim().toLowerCase();
+    return TARGET_CODES[clean] || String(lang || '').trim();
+  };
+
+  const langPair = (job) => ({
+    source: String((job && job.sourceLang) || 'auto'),
+    target: targetLangCode(job && (job.targetLang || job.quality)),
+  });
+
+  const parseStep = (text) => {
+    const match = String(text || '').match(/(?:batch|đoạn|segment|cue|bước)\s*(\d+)\s*\/\s*(\d+)/i);
+    if (!match) return null;
+    return { step: Number(match[1]), total: Number(match[2]) };
+  };
+
+  const progressInfo = (job) => {
+    const pct = Number(job && job.progress);
+    if (Number.isFinite(pct) && pct > 0 && pct <= 100) return { hasPct: true, pct: Math.round(pct) };
+    return { hasPct: false, pct: 0 };
+  };
+
+  const sortLabel = (sort) => {
+    const found = SORTS.find((option) => option.id === sort);
+    return found ? found.label : SORTS[0].label;
+  };
+
+  return {
+    SORTS,
+    statusKey,
+    statusMeta,
+    sortJobs,
+    groupByStatus,
+    activeJob,
+    queuedItems,
+    queuedCount,
+    queuePosition,
+    relativeTime,
+    targetLangCode,
+    langPair,
+    parseStep,
+    progressInfo,
+    sortLabel,
+  };
+})();
+
+if (typeof module !== 'undefined') module.exports = TranslateQueue;
