@@ -70,6 +70,7 @@ const ppocrDlBtn = document.getElementById('ppocrDlBtn');
 const ppocrRmBtn = document.getElementById('ppocrRmBtn');
 const ocrSubOpts = document.getElementById('ocrSubOpts');
 const ocrRegionSelect = document.getElementById('ocrRegionSelect');
+const ocrSuggestionsInput = document.getElementById('ocrSuggestionsInput');
 const ocrSignsInput = document.getElementById('ocrSignsInput');
 const ocrGapFillInput = document.getElementById('ocrGapFillInput');
 const preferOcrInput = document.getElementById('preferOcrInput');
@@ -592,6 +593,7 @@ function renderJobs(jobs = [], translations = []) {
         <div class="sub-footer">
           <div class="job-meta">${escapeHtml(sub.targetLang)} · ${escapeHtml(srcText)} · ${sub.lineCount} lines${signsBadge}</div>
           <div class="btn-group">
+            ${ocrSuggestionsInput?.checked && String(sub.source || '').startsWith('hardsub-ocr') ? `<button type="button" class="btn-ghost btn-xs" data-ocr-review="${escapeHtml(sub.fileName)}">Duyệt OCR</button>` : ''}
             <div class="export-dropdown${isRerunOpen}" data-kind="rerun" data-file="${escapeHtml(sub.fileName)}">
               <button type="button" class="btn-accent-ghost btn-xs" data-rerun-toggle="${escapeHtml(sub.fileName)}" title="Re-translate, Re-OCR video frames, or Force Whisper audio">↻ Re-run ▾</button>
               <div class="export-menu rerun-menu">
@@ -713,6 +715,7 @@ async function persistSettings() {
         preferWhisperOverAutoCc: preferWhisperInput.checked,
         ocrMode: currentOcrMode,
         ocrRegion: ocrRegionSelect ? ocrRegionSelect.value : 'auto',
+        ocrSuggestions: Boolean(ocrSuggestionsInput?.checked),
         ocrTranslateSigns: ocrSignsInput ? ocrSignsInput.checked : true,
         preferOcrOverAutoCc: preferOcrInput ? preferOcrInput.checked : true,
         ocrGapFillWhisper: ocrGapFillInput ? ocrGapFillInput.checked : true,
@@ -803,6 +806,7 @@ async function loadState() {
       preferWhisperInput.checked = Boolean(data.config.preferWhisperOverAutoCc);
       currentOcrMode = data.config.ocrMode || 'auto';
       if (ocrRegionSelect) ocrRegionSelect.value = data.config.ocrRegion || 'auto';
+      if (ocrSuggestionsInput) ocrSuggestionsInput.checked = Boolean(data.config.ocrSuggestions);
       if (ocrSignsInput) ocrSignsInput.checked = data.config.ocrTranslateSigns !== false;
       if (preferOcrInput) preferOcrInput.checked = data.config.preferOcrOverAutoCc !== false;
       if (ocrGapFillInput) ocrGapFillInput.checked = data.config.ocrGapFillWhisper !== false;
@@ -854,11 +858,15 @@ provBtns.forEach((btn) => {
 });
 
 [aiBaseUrlInput, aiApiKeyInput, aiModelInput].forEach((el) => el.addEventListener('change', persistSettings));
-[targetLangSelect, geminiThinkingSelect, whisperLangSelect, whisperFallbackInput, preferWhisperInput, ocrRegionSelect, ocrSignsInput, ocrGapFillInput, preferOcrInput, skipMusicWhisperInput, speakerDiarizeInput, embedSubtitlesInput].filter(Boolean).forEach((el) => el.addEventListener('change', () => {
+[targetLangSelect, geminiThinkingSelect, whisperLangSelect, whisperFallbackInput, preferWhisperInput, ocrRegionSelect, ocrSuggestionsInput, ocrSignsInput, ocrGapFillInput, preferOcrInput, skipMusicWhisperInput, speakerDiarizeInput, embedSubtitlesInput].filter(Boolean).forEach((el) => el.addEventListener('change', () => {
   renderYamnetSens(currentYamnetSens);
   renderOcrUI();
   persistSettings();
 }));
+ocrSuggestionsInput?.addEventListener('change', () => {
+  if (!ocrSuggestionsInput.checked) closeOcrReview();
+  renderJobs(latestJobs, latestTranslations);
+});
 
 ocrModeAutoBtn?.addEventListener('click', () => { currentOcrMode = 'auto'; renderOcrUI(); persistSettings(); });
 ocrModeOnlyBtn?.addEventListener('click', () => { currentOcrMode = 'ocr_only'; renderOcrUI(); persistSettings(); });
@@ -1499,6 +1507,11 @@ fltBtns.forEach((btn) => {
 
 jobsList.addEventListener('click', async (e) => {
   const target = e.target;
+  const reviewButton = target.closest('[data-ocr-review]');
+  if (reviewButton) {
+    await openOcrReview(reviewButton.dataset.ocrReview);
+    return;
+  }
   const toggleBtn = target.closest('[data-export-toggle], [data-rerun-toggle]');
   if (toggleBtn) {
     e.stopPropagation();

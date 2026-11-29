@@ -510,6 +510,26 @@ select:focus {
   padding: 12px;
 }
 
+.ocr-review { margin-top: 16px; color: #f1f5f9; font-size: 14px; overflow-wrap: anywhere; }
+.ocr-review h2 { font-size: 19px; margin: 0; }
+.ocr-review h3 { font-size: 16px; }
+.ocr-review p { margin: 8px 0; }
+.ocr-review-header, .ocr-review-actions, .ocr-review-row-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.ocr-review-header { justify-content: space-between; }
+.ocr-review-actions { margin: 12px 0; }
+.ocr-review-notice { color: #e2e8f0; }
+.ocr-review-table-wrap { overflow-x: auto; }
+.ocr-review table { border-collapse: collapse; width: 100%; min-width: 720px; text-align: left; }
+.ocr-review caption { text-align: left; font-weight: 700; padding: 8px 0; }
+.ocr-review th, .ocr-review td { border-bottom: 1px solid #475569; padding: 10px; vertical-align: top; min-width: 110px; }
+.ocr-review td p { line-height: 1.5; color: #e2e8f0; }
+.ocr-review del { color: #fda4af; }
+.ocr-review select, .ocr-review-row-actions button { background: #242b38; color: #fff; border: 1px solid #94a3b8; border-radius: 5px; padding: 7px; font-size: 14px; }
+.ocr-review button:focus-visible, .ocr-review select:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
+.ocr-review button:disabled, .ocr-review select:disabled { opacity: .65; }
+.ocr-review .btn-ghost, .ocr-review .btn-secondary, [data-ocr-review] { font-size: 14px; color: #f1f5f9; }
+[data-ocr-review]:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
+
 .account-row {
   display: flex;
   align-items: center;

@@ -791,6 +791,7 @@ mod tests {
                 original: "short".into(),
                 translated: String::new(),
                 speaker: None,
+                ocr_review: None,
             },
             SubtitleCue {
                 start_ms: 1600,
@@ -798,6 +799,7 @@ mod tests {
                 original: "world".into(),
                 translated: String::new(),
                 speaker: None,
+                ocr_review: None,
             },
         ];
         let cues_2 = vec![
@@ -807,6 +809,7 @@ mod tests {
                 original: "short".into(),
                 translated: String::new(),
                 speaker: None,
+                ocr_review: None,
             },
             SubtitleCue {
                 start_ms: 6600,
@@ -814,6 +817,7 @@ mod tests {
                 original: "world".into(),
                 translated: String::new(),
                 speaker: None,
+                ocr_review: None,
             },
         ];
         let mut tracker = SpeakerTracker::new();

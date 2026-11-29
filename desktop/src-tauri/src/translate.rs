@@ -17,6 +17,82 @@ pub struct SubtitleCue {
     pub translated: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_review: Option<OcrReview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrDecision {
+    Accepted,
+    Kept,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrReview {
+    pub suggestion: crate::ocr::suggestion::Suggestion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<OcrDecision>,
+}
+
+impl SubtitleCue {
+    fn set_ocr_decision(&mut self, decision: Option<OcrDecision>) -> Result<(), String> {
+        use crate::ocr::suggestion::SuggestionKind;
+        let review = self.ocr_review.as_mut().ok_or("Cue has no OCR suggestion")?;
+        if decision == Some(OcrDecision::Accepted) {
+            if review.suggestion.locked || crate::ocr::suggestion::suggest(&self.original, &[]).locked {
+                return Err("Locked cue cannot be changed".to_string());
+            }
+            match review.suggestion.kind {
+                SuggestionKind::Trim if review.suggestion.stable_frames >= 2 && review.suggestion.keep.as_ref().is_some_and(|text| crate::ocr::suggestion::han_count(text) > 3 && self.original.contains(text)) => {}
+                SuggestionKind::Background | SuggestionKind::Sign => {}
+                _ => return Err("Suggestion cannot be accepted".to_string()),
+            }
+        }
+        review.decision = decision;
+        Ok(())
+    }
+}
+
+pub fn set_cached_ocr_decision(
+    data_dir: &Path,
+    file_name: &str,
+    cue_index: usize,
+    expected_start_ms: u64,
+    expected_original: &str,
+    decision: Option<OcrDecision>,
+) -> Result<(), String> {
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return Err("Invalid file name".to_string());
+    }
+    let path = data_dir.join("subtitles").join(file_name);
+    let raw = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let mut bundle: SubtitleBundle = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if bundle.partial {
+        return Err("Cannot review a subtitle while it is being generated".to_string());
+    }
+    let cue = bundle.cues.get_mut(cue_index).ok_or("Cue not found")?;
+    if cue.start_ms != expected_start_ms || cue.original != expected_original {
+        return Err("Cue changed; reload the review".to_string());
+    }
+    cue.set_ocr_decision(decision)?;
+    let data = serde_json::to_vec_pretty(&bundle).map_err(|error| error.to_string())?;
+    let temp = path.with_extension(format!("review-{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&temp, data).map_err(|error| error.to_string())?;
+    if let Err(error) = fs::rename(&temp, &path) {
+        let _ = fs::remove_file(temp);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+pub fn get_cached_ocr_review(data_dir: &Path, file_name: &str) -> Result<SubtitleBundle, String> {
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return Err("Invalid file name".to_string());
+    }
+    let raw = fs::read(data_dir.join("subtitles").join(file_name)).map_err(|error| error.to_string())?;
+    serde_json::from_slice(&raw).map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -346,6 +422,7 @@ async fn transcribe_chunk_cloud(
                     original: text,
                     translated: String::new(),
                     speaker: None,
+                    ocr_review: None,
                 });
             }
             if cues.is_empty() && !parsed.text.trim().is_empty() {
@@ -355,6 +432,7 @@ async fn transcribe_chunk_cloud(
                     original: parsed.text.trim().to_string(),
                     translated: String::new(),
                     speaker: None,
+                    ocr_review: None,
                 });
             }
             return Ok(cues);
@@ -1142,6 +1220,7 @@ fn parse_vtt_or_srt(content: &str) -> Vec<SubtitleCue> {
             original: text,
             translated: String::new(),
             speaker: None,
+            ocr_review: None,
         });
     }
     cues
@@ -3089,6 +3168,7 @@ pub fn prepare_retranslate_from_cache(
             original: c.original.clone(),
             translated: String::new(),
             speaker: c.speaker.clone(),
+            ocr_review: c.ocr_review.clone(),
         })
         .collect();
     if bundle.source == "whisper" {
@@ -3189,6 +3269,8 @@ pub fn export_cached_srt(
     let export_mode = mode.unwrap_or("translated");
     let suffix = match export_mode {
         "original" => "original".to_string(),
+        "reviewed" => "ocr-reviewed".to_string(),
+        "signs" => "ocr-signs".to_string(),
         "bilingual" => format!("{}+orig", bundle.target_lang),
         _ => bundle.target_lang.clone(),
     };
@@ -3306,6 +3388,38 @@ pub fn write_srt_file_with_mode(
     mode: &str,
 ) -> Result<(), String> {
     let mut out = String::new();
+    if mode == "reviewed" || mode == "signs" {
+        use crate::ocr::suggestion::SuggestionKind;
+        let mut entries: Vec<(u64, u64, &str)> = Vec::new();
+        for cue in &bundle.cues {
+            let accepted = cue.ocr_review.as_ref().filter(|review| {
+                review.decision == Some(OcrDecision::Accepted)
+                    && !review.suggestion.locked
+                    && !crate::ocr::suggestion::suggest(&cue.original, &[]).locked
+            });
+            let kind = accepted.map(|review| &review.suggestion.kind);
+            if mode == "signs" {
+                if kind == Some(&SuggestionKind::Sign) {
+                    entries.push((cue.start_ms, cue.end_ms, &cue.original));
+                }
+            } else if !matches!(kind, Some(SuggestionKind::Background | SuggestionKind::Sign)) {
+                let text = accepted.and_then(|review| {
+                    (review.suggestion.kind == SuggestionKind::Trim)
+                        .then_some(review.suggestion.keep.as_deref()).flatten()
+                        .filter(|text| review.suggestion.stable_frames >= 2 && crate::ocr::suggestion::han_count(text) > 3 && cue.original.contains(text))
+                }).unwrap_or(&cue.original);
+                entries.push((cue.start_ms, cue.end_ms, text));
+            }
+        }
+        if mode == "signs" {
+            entries.extend(bundle.signs.iter().map(|sign| (sign.start_ms, sign.end_ms, sign.original.as_str())));
+        }
+        entries.sort_by_key(|entry| entry.0);
+        for (index, (start, end, text)) in entries.iter().enumerate() {
+            out.push_str(&format!("{}\n{} --> {}\n{}\n\n", index + 1, format_srt_time(*start), format_srt_time(*end), text));
+        }
+        return fs::write(dest, out).map_err(|error| error.to_string());
+    }
     for (i, cue) in bundle.cues.iter().enumerate() {
         let text = match mode {
             "original" => cue.original.clone(),
@@ -3414,6 +3528,106 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ocr_review_cache_is_backward_compatible_and_preserves_text() {
+        let legacy = r#"{"startMs":0,"endMs":1000,"original":"噪声完整字幕内容","translated":"Bản dịch"}"#;
+        let mut cue: SubtitleCue = serde_json::from_str(legacy).unwrap();
+        assert!(cue.ocr_review.is_none());
+        assert!(serde_json::to_value(&cue).unwrap().get("ocrReview").is_none());
+        let original = cue.original.clone();
+        let translated = cue.translated.clone();
+        cue.ocr_review = Some(OcrReview {
+            suggestion: crate::ocr::suggestion::Suggestion {
+                kind: crate::ocr::suggestion::SuggestionKind::Trim,
+                keep: Some("完整字幕内容".to_string()),
+                locked: false,
+                stable_frames: 2,
+                reason: "Exact substring".to_string(),
+            },
+            decision: None,
+        });
+        cue.set_ocr_decision(Some(OcrDecision::Accepted)).unwrap();
+        let roundtrip: SubtitleCue = serde_json::from_str(&serde_json::to_string(&cue).unwrap()).unwrap();
+        assert_eq!(roundtrip.original, original);
+        assert_eq!(roundtrip.translated, translated);
+        assert_eq!(roundtrip.ocr_review, cue.ocr_review);
+        cue.ocr_review.as_mut().unwrap().suggestion.locked = true;
+        assert!(cue.set_ocr_decision(Some(OcrDecision::Accepted)).is_err());
+        cue.set_ocr_decision(Some(OcrDecision::Kept)).unwrap();
+        assert_eq!(cue.original, original);
+        assert_eq!(cue.translated, translated);
+    }
+
+    #[test]
+    fn ocr_review_persists_decision_and_rejects_stale_cues() {
+        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+            .join(format!("ocr-review-test-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("subtitles");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.json");
+        let json = json!({"videoId":"test","targetLang":"vi","source":"hardsub-ocr","cues":[{
+            "startMs":0,"endMs":1000,"original":"噪声完整字幕内容","translated":"Bản dịch",
+            "ocrReview":{"suggestion":{"kind":"trim","keep":"完整字幕内容","locked":false,"stableFrames":2,"reason":"lặp"}}
+        }]});
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(set_cached_ocr_decision(&root, "fixture.json", 0, 1, "噪声完整字幕内容", Some(OcrDecision::Accepted)).is_err());
+        set_cached_ocr_decision(&root, "fixture.json", 0, 0, "噪声完整字幕内容", Some(OcrDecision::Accepted)).unwrap();
+        let bundle: SubtitleBundle = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(bundle.cues[0].original, "噪声完整字幕内容");
+        assert_eq!(bundle.cues[0].translated, "Bản dịch");
+        assert_eq!(bundle.cues[0].ocr_review.as_ref().unwrap().decision, Some(OcrDecision::Accepted));
+        let reviewed = root.join("reviewed.srt");
+        let original = root.join("original.srt");
+        write_srt_file_with_mode(&bundle, &reviewed, "reviewed").unwrap();
+        write_srt_file_with_mode(&bundle, &original, "original").unwrap();
+        assert!(fs::read_to_string(&reviewed).unwrap().contains("完整字幕内容"));
+        assert!(!fs::read_to_string(&reviewed).unwrap().contains("噪声"));
+        assert!(fs::read_to_string(&original).unwrap().contains("噪声完整字幕内容"));
+        set_cached_ocr_decision(&root, "fixture.json", 0, 0, "噪声完整字幕内容", None).unwrap();
+        let undone = get_cached_ocr_review(&root, "fixture.json").unwrap();
+        assert_eq!(undone.cues[0].ocr_review.as_ref().unwrap().decision, None);
+        write_srt_file_with_mode(&undone, &reviewed, "reviewed").unwrap();
+        assert!(fs::read_to_string(&reviewed).unwrap().contains("噪声完整字幕内容"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ocr_review_short_cue_cannot_be_accepted_even_if_lock_is_missing() {
+        for text in ["去", "没生气"] {
+            let mut cue = mk_cue(0, 500, text);
+            cue.ocr_review = Some(OcrReview { suggestion: crate::ocr::suggestion::Suggestion {
+                kind: crate::ocr::suggestion::SuggestionKind::Trim, keep: Some(text.into()),
+                locked: false, stable_frames: 2, reason: String::new(),
+            }, decision: None });
+            assert!(cue.set_ocr_decision(Some(OcrDecision::Accepted)).is_err());
+        }
+    }
+
+    #[test]
+    fn ocr_review_export_routes_signs_and_omits_background() {
+        use crate::ocr::suggestion::{Suggestion, SuggestionKind};
+        let review = |kind| Some(OcrReview { suggestion: Suggestion { kind, keep: None, locked: false, stable_frames: 0, reason: String::new() }, decision: Some(OcrDecision::Accepted) });
+        let mut dialogue = mk_cue(0, 500, "正常对话文本");
+        let mut sign = mk_cue(500, 1000, "屏幕上的文字");
+        sign.ocr_review = review(SuggestionKind::Sign);
+        let mut background = mk_cue(1000, 1500, "背景噪声文字");
+        background.ocr_review = review(SuggestionKind::Background);
+        dialogue.translated = "Bản dịch".into();
+        let bundle: SubtitleBundle = serde_json::from_value(json!({"videoId":"test", "targetLang":"vi", "source":"hardsub-ocr", "cues":[dialogue, sign, background]})).unwrap();
+        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let dialogue_path = root.join(format!("review-test-{}.srt", uuid::Uuid::new_v4()));
+        let signs_path = root.join(format!("sign-test-{}.srt", uuid::Uuid::new_v4()));
+        write_srt_file_with_mode(&bundle, &dialogue_path, "reviewed").unwrap();
+        write_srt_file_with_mode(&bundle, &signs_path, "signs").unwrap();
+        let dialogue_srt = fs::read_to_string(&dialogue_path).unwrap();
+        let signs_srt = fs::read_to_string(&signs_path).unwrap();
+        assert!(dialogue_srt.contains("正常对话文本"));
+        assert!(!dialogue_srt.contains("屏幕上的文字") && !dialogue_srt.contains("背景噪声文字"));
+        assert!(signs_srt.contains("屏幕上的文字"));
+        fs::remove_file(dialogue_path).unwrap();
+        fs::remove_file(signs_path).unwrap();
+    }
+
+    #[test]
     fn progressive_ocr_progress_never_decreases_and_finishes_at_100() {
         let mut last = 0;
         let events = [47, 44, 72, 70, 100].map(|next| monotonic_progress(&mut last, next));
@@ -3428,6 +3642,7 @@ mod tests {
             original: original.to_string(),
             translated: String::new(),
             speaker: None,
+            ocr_review: None,
         }
     }
 
@@ -3573,6 +3788,7 @@ mod tests {
             original: tr.to_string(),
             translated: tr.to_string(),
             speaker: None,
+            ocr_review: None,
         };
         let raw = vec![
             // Short 280ms cue with plenty of silence after -> extended to 580ms, start unchanged

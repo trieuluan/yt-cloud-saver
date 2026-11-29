@@ -365,6 +365,7 @@ pub fn merge_roi_frames_into_cues(
                         original: fin.best_text,
                         translated: String::new(),
                         speaker: None,
+                        ocr_review: None,
                     });
                 }
             }
@@ -400,6 +401,7 @@ pub fn merge_roi_frames_into_cues(
                     original: finished.best_text,
                     translated: String::new(),
                     speaker: None,
+                    ocr_review: None,
                 });
             }
         }
@@ -422,6 +424,7 @@ pub fn merge_roi_frames_into_cues(
                 original: fin.best_text,
                 translated: String::new(),
                 speaker: None,
+                ocr_review: None,
             });
         }
     }
@@ -1013,7 +1016,8 @@ pub async fn scan_video_ocr_segment(
 
     let _ = fs::remove_dir_all(&seg_dir);
 
-    let cues = merge_roi_frames_into_cues(&seg_roi_frames, 250);
+    let mut cues = merge_roi_frames_into_cues(&seg_roi_frames, 250);
+    add_roi_suggestions(&mut cues, &seg_roi_frames, session.locked_roi, config.ocr_suggestions);
     let signs = if scan_signs {
         merge_sign_frames(&seg_sign_frames, 1000)
     } else {
@@ -1023,9 +1027,48 @@ pub async fn scan_video_ocr_segment(
     Ok((cues, signs))
 }
 
+fn add_roi_suggestions(cues: &mut [SubtitleCue], frames: &[(u64, Vec<OcrTextBox>)], roi: LockedRoiInfo, enabled: bool) {
+    use crate::ocr::suggestion::{suggest, SuggestionKind};
+    if !enabled { return; }
+    for cue in cues {
+        let matching: Vec<_> = frames.iter().filter(|(time, _)| *time >= cue.start_ms && *time < cue.end_ms).collect();
+        let samples = if matching.len() >= 3 {
+            [0, matching.len() / 2, matching.len() - 1].iter().map(|index| {
+                matching[*index].1.iter().cloned().map(|mut item| {
+                    item.y = roi.y_top + item.y * roi.height;
+                    item.height *= roi.height;
+                    item
+                }).collect()
+            }).collect::<Vec<Vec<OcrTextBox>>>()
+        } else {
+            Vec::new()
+        };
+        let mut suggestion = suggest(&cue.original, &samples);
+        if matches!(suggestion.kind, SuggestionKind::Background | SuggestionKind::Sign) {
+            suggestion.kind = SuggestionKind::Uncertain;
+            suggestion.reason = "Chưa đủ bằng chứng toàn khung hình".to_string();
+        }
+        cue.ocr_review = Some(crate::translate::OcrReview { suggestion, decision: None });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ocr_review_roi_preserves_original_and_short_cue() {
+        let mut cues = merge_roi_frames_into_cues(&[], 250);
+        cues.push(SubtitleCue { start_ms: 0, end_ms: 500, original: "没生气".into(), translated: "Không giận".into(), speaker: None, ocr_review: None });
+        let before = serde_json::to_value(&cues[0]).unwrap();
+        let roi = LockedRoiInfo { y_top: 0.75, height: 0.25, hardsub_box: HardsubBox { bottom_pct: 0.0, height_pct: 25.0 } };
+        add_roi_suggestions(&mut cues, &[], roi, false);
+        assert_eq!(serde_json::to_value(&cues[0]).unwrap(), before);
+        add_roi_suggestions(&mut cues, &[], roi, true);
+        assert!(cues[0].ocr_review.as_ref().unwrap().suggestion.locked);
+        assert_eq!(cues[0].original, before["original"]);
+        assert_eq!(cues[0].translated, before["translated"]);
+    }
 
     #[test]
     fn test_noise_overlapping_small_box() {

@@ -3,6 +3,7 @@ pub mod macos_vision;
 pub mod pipeline;
 pub mod ppocr_onnx;
 pub mod signs;
+pub mod suggestion;
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;

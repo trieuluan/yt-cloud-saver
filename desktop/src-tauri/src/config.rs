@@ -97,6 +97,8 @@ pub struct AppConfig {
     pub ocr_mode: String,
     #[serde(default = "default_ocr_region")]
     pub ocr_region: String,
+    #[serde(default)]
+    pub ocr_suggestions: bool,
     #[serde(default = "default_true")]
     pub ocr_translate_signs: bool,
     #[serde(default = "default_true")]
@@ -206,6 +208,7 @@ impl Default for AppConfig {
             prefer_whisper_over_auto_cc: false,
             ocr_mode: default_ocr_mode(),
             ocr_region: default_ocr_region(),
+            ocr_suggestions: false,
             ocr_translate_signs: true,
             prefer_ocr_over_auto_cc: true,
             ocr_gap_fill_whisper: true,
@@ -250,6 +253,7 @@ pub struct ConfigPatch {
     pub prefer_whisper_over_auto_cc: Option<bool>,
     pub ocr_mode: Option<String>,
     pub ocr_region: Option<String>,
+    pub ocr_suggestions: Option<bool>,
     pub ocr_translate_signs: Option<bool>,
     pub prefer_ocr_over_auto_cc: Option<bool>,
     pub ocr_gap_fill_whisper: Option<bool>,
@@ -378,6 +382,9 @@ pub fn save_config(data_dir: &Path, patch: ConfigPatch) -> Result<AppConfig, Str
     if let Some(ts) = patch.ocr_translate_signs {
         cfg.ocr_translate_signs = ts;
     }
+    if let Some(enabled) = patch.ocr_suggestions {
+        cfg.ocr_suggestions = enabled;
+    }
     if let Some(po) = patch.prefer_ocr_over_auto_cc {
         cfg.prefer_ocr_over_auto_cc = po;
     }
@@ -441,4 +448,19 @@ pub fn save_config(data_dir: &Path, patch: ConfigPatch) -> Result<AppConfig, Str
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(config_path(data_dir), json).map_err(|e| e.to_string())?;
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod ocr_review_tests {
+    use super::*;
+
+    #[test]
+    fn ocr_review_defaults_off_for_old_config() {
+        let config = AppConfig::default();
+        assert!(!config.ocr_suggestions);
+        let mut old = serde_json::to_value(config).unwrap();
+        old.as_object_mut().unwrap().remove("ocrSuggestions");
+        let restored: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(!restored.ocr_suggestions);
+    }
 }

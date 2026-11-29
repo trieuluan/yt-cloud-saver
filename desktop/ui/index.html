@@ -84,6 +84,7 @@
         <div id="jobsList" class="jobs-list">
           <p class="empty">No jobs yet. Click "Save to Cloud" on YouTube or paste a link above.</p>
         </div>
+        <section id="ocrReviewPanel" class="card ocr-review hidden" aria-label="Duyệt OCR"></section>
       </section>
 
       <!-- SETTINGS VIEW -->
@@ -227,6 +228,16 @@
 
           <div id="ocrModeHint" class="preview-text" style="margin-top:0;">
             Quét thăm dò ~2s đầu: nếu có Hardsub sẽ chạy Video OCR + WeSpeaker; nếu không có chữ trên hình sẽ tự chuyển sang Whisper STT.
+          </div>
+
+          <div class="sub-box-col">
+            <label class="toggle-row" for="ocrSuggestionsInput">
+              <span class="sub-title">Đề xuất lọc nhiễu OCR · Mặc định tắt</span>
+              <input id="ocrSuggestionsInput" type="checkbox" aria-describedby="ocrSuggestionsHint" />
+            </label>
+            <div id="ocrSuggestionsHint" class="muted">Chỉ tạo đề xuất trên máy; không sửa phụ đề. Duyệt trong Activity → Thư viện phụ đề.</div>
+            <label><input type="radio" name="ocrSuggestionMethod" checked disabled /> Chỉ code</label>
+            <label><input type="radio" name="ocrSuggestionMethod" disabled /> Code + LLM · Sắp có</label>
           </div>
 
           <div id="ppocrInstallBox" class="sub-box hidden">
@@ -570,6 +581,7 @@
       </div>
     </div>
 
+    <script src="ocr-review.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

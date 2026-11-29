@@ -336,6 +336,19 @@ async fn export_subtitle_srt(
 }
 
 #[tauri::command]
+async fn get_ocr_review(state: State<'_, AppState>, file_name: String) -> Result<translate::SubtitleBundle, String> {
+    translate::get_cached_ocr_review(&state.data_dir, &file_name)
+}
+
+#[tauri::command]
+async fn set_ocr_review_decision(
+    state: State<'_, AppState>, file_name: String, cue_index: usize, expected_start_ms: u64,
+    expected_original: String, decision: Option<translate::OcrDecision>,
+) -> Result<(), String> {
+    translate::set_cached_ocr_decision(&state.data_dir, &file_name, cue_index, expected_start_ms, &expected_original, decision)
+}
+
+#[tauri::command]
 async fn delete_subtitle_cache(state: State<'_, AppState>, file_name: String) -> Result<(), String> {
     translate::delete_cached_subtitle(&state.data_dir, &file_name)
 }
@@ -549,6 +562,8 @@ pub fn run() {
             delete_job,
             retry_job,
             export_subtitle_srt,
+            get_ocr_review,
+            set_ocr_review_decision,
             delete_subtitle_cache,
             retranslate_subtitle_cache,
             rewhisper_subtitle_cache,
