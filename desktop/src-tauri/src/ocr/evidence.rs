@@ -1,4 +1,4 @@
-use crate::ocr::suggestion::{OcrEvidence, OcrEvidenceImage};
+use crate::ocr::suggestion::{OcrEvidence, OcrEvidenceImage, SuggestionKind};
 use crate::translate::SubtitleCue;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -159,6 +159,10 @@ pub fn persist_segment_evidence(
         let Some(review) = cue.ocr_review.as_mut() else {
             continue;
         };
+        if review.suggestion.kind == SuggestionKind::Keep {
+            review.suggestion.evidence = None;
+            continue;
+        }
         let matching: Vec<u64> = timed_boxes
             .iter()
             .filter(|(time, _)| *time >= cue.start_ms && *time < cue.end_ms)
@@ -218,8 +222,20 @@ fn enforce_budget(root: &Path, max_files: usize, max_bytes: u64, cues: &mut [Sub
         let Some(review) = cue.ocr_review.as_mut() else {
             continue;
         };
+        if review.suggestion.kind == SuggestionKind::Keep {
+            review.suggestion.evidence = None;
+            continue;
+        }
         let Some(evidence) = review.suggestion.evidence.as_mut() else {
             continue;
+        };
+        let priority = if matches!(
+            review.suggestion.kind,
+            SuggestionKind::Trim | SuggestionKind::Uncertain
+        ) {
+            0
+        } else {
+            1
         };
         let referenced_count = evidence
             .referenced_images
@@ -230,9 +246,15 @@ fn enforce_budget(root: &Path, max_files: usize, max_bytes: u64, cues: &mut [Sub
             .retain(|image| evidence_file_exists(root, &image.file));
         evidence.referenced_images = Some(referenced_count);
         for (image_index, image) in evidence.images.iter().enumerate() {
+            let candidate = (priority, cue_index, image_index);
             referenced
                 .entry(image.file.clone())
-                .or_insert((cue_index, image_index));
+                .and_modify(|current| {
+                    if candidate < *current {
+                        *current = candidate;
+                    }
+                })
+                .or_insert(candidate);
         }
     }
 
@@ -249,19 +271,28 @@ fn enforce_budget(root: &Path, max_files: usize, max_bytes: u64, cues: &mut [Sub
             Some((path, name, size))
         })
         .collect();
-    let mut referenced_files: Vec<(usize, usize, String, u64, PathBuf)> = files
+    let mut referenced_files: Vec<(usize, usize, usize, String, u64, PathBuf)> = files
         .iter()
         .filter_map(|(path, name, size)| {
-            referenced.get(name).map(|(cue_index, image_index)| {
-                (*cue_index, *image_index, name.clone(), *size, path.clone())
-            })
+            referenced
+                .get(name)
+                .map(|(priority, cue_index, image_index)| {
+                    (
+                        *priority,
+                        *cue_index,
+                        *image_index,
+                        name.clone(),
+                        *size,
+                        path.clone(),
+                    )
+                })
         })
         .collect();
     referenced_files.sort();
     let mut keep = BTreeSet::new();
     let mut count = 0;
     let mut total_bytes: u64 = 0;
-    for (_, _, name, size, _) in referenced_files {
+    for (_, _, _, name, size, _) in referenced_files {
         if count >= max_files || total_bytes.saturating_add(size) > max_bytes {
             continue;
         }
@@ -450,7 +481,11 @@ mod tests {
             (250, boxes.clone()),
             (500, boxes.clone()),
         ];
-        let mut cues = vec![fake_cue(0, 600, "完整字幕内容")];
+        let mut cues = vec![
+            fake_cue(0, 600, "完整字幕内容"),
+            fake_cue(0, 600, "无需审查"),
+        ];
+        cues[1].ocr_review.as_mut().unwrap().suggestion.kind = SuggestionKind::Keep;
         persist_segment_evidence(
             &data,
             "video_id_1",
@@ -478,6 +513,13 @@ mod tests {
         assert_eq!(evidence.images.len(), 2);
         assert_eq!(evidence.images[0].at_ms, 0);
         assert_eq!(evidence.images[1].at_ms, 500);
+        assert!(cues[1]
+            .ocr_review
+            .as_ref()
+            .unwrap()
+            .suggestion
+            .evidence
+            .is_none());
         let root = evidence_root(&data, "video_id_1");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
     }
@@ -529,6 +571,77 @@ mod tests {
                 .all(|image| root.join(&image.file).is_file()));
             fs::remove_dir_all(data).unwrap();
         }
+    }
+
+    #[test]
+    fn evidence_budget_prioritizes_review_cues_over_keep() {
+        let data = temp_dir("evidence-budget-priority");
+        let root = evidence_root(&data, "video_id_1");
+        fs::create_dir_all(&root).unwrap();
+        let names = ["keep.jpg", "uncertain.jpg", "trim.jpg"];
+        for name in names {
+            write_jpeg(&root.join(name));
+        }
+        let mut cues: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(index, _)| fake_cue(index as u64 * 600, index as u64 * 600 + 600, "字幕"))
+            .collect();
+        cues[0].ocr_review.as_mut().unwrap().suggestion.kind = SuggestionKind::Keep;
+        cues[1].ocr_review.as_mut().unwrap().suggestion.kind = SuggestionKind::Uncertain;
+        cues[2].ocr_review.as_mut().unwrap().suggestion.kind = SuggestionKind::Trim;
+        for (cue, name) in cues.iter_mut().zip(names) {
+            cue.ocr_review.as_mut().unwrap().suggestion.evidence = Some(OcrEvidence {
+                video_id: "video_id_1".to_string(),
+                source: "hardsub-ocr".to_string(),
+                start_ms: cue.start_ms,
+                end_ms: cue.end_ms,
+                images: vec![OcrEvidenceImage {
+                    file: name.to_string(),
+                    at_ms: cue.start_ms,
+                }],
+                referenced_images: Some(1),
+                available_images: Some(1),
+            });
+        }
+
+        enforce_budget(&root, 2, MAX_EVIDENCE_BYTES, &mut cues);
+
+        assert!(cues[0]
+            .ocr_review
+            .as_ref()
+            .unwrap()
+            .suggestion
+            .evidence
+            .is_none());
+        assert_eq!(
+            cues[1]
+                .ocr_review
+                .as_ref()
+                .unwrap()
+                .suggestion
+                .evidence
+                .as_ref()
+                .unwrap()
+                .images[0]
+                .file,
+            "uncertain.jpg"
+        );
+        assert_eq!(
+            cues[2]
+                .ocr_review
+                .as_ref()
+                .unwrap()
+                .suggestion
+                .evidence
+                .as_ref()
+                .unwrap()
+                .images[0]
+                .file,
+            "trim.jpg"
+        );
+        assert!(!root.join("keep.jpg").exists());
+        fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
