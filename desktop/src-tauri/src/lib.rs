@@ -341,6 +341,21 @@ async fn get_ocr_review(state: State<'_, AppState>, file_name: String) -> Result
 }
 
 #[tauri::command]
+async fn get_queue_decisions(state: State<'_, AppState>, file_name: String) -> Result<Vec<translate::QueueDecision>, String> {
+    translate::get_queue_decisions(&state.data_dir, &file_name)
+}
+
+#[tauri::command]
+async fn get_queue_snapshot(state: State<'_, AppState>, file_name: String) -> Result<serde_json::Value, String> {
+    translate::get_queue_snapshot(&state.data_dir, &file_name)
+}
+
+#[tauri::command]
+async fn set_queue_decision(state: State<'_, AppState>, file_name: String, item: translate::QueueDecision, expected_token: String) -> Result<String, String> {
+    translate::set_queue_decision(&state.data_dir, &file_name, item, &expected_token)
+}
+
+#[tauri::command]
 async fn get_ocr_evidence_image(
     state: State<'_, AppState>,
     file_name: String,
@@ -353,9 +368,9 @@ async fn get_ocr_evidence_image(
 #[tauri::command]
 async fn set_ocr_review_decision(
     state: State<'_, AppState>, file_name: String, cue_index: usize, expected_start_ms: u64,
-    expected_original: String, decision: Option<translate::OcrDecision>,
-) -> Result<(), String> {
-    translate::set_cached_ocr_decision(&state.data_dir, &file_name, cue_index, expected_start_ms, &expected_original, decision)
+    expected_original: String, expected_token: String, decision: Option<translate::OcrDecision>,
+) -> Result<String, String> {
+    translate::set_cached_ocr_decision(&state.data_dir, &file_name, cue_index, expected_start_ms, &expected_original, &expected_token, decision)
 }
 
 #[tauri::command]
@@ -588,6 +603,9 @@ pub fn run() {
             retry_job,
             export_subtitle_srt,
             get_ocr_review,
+            get_queue_decisions,
+            get_queue_snapshot,
+            set_queue_decision,
             get_ocr_evidence_image,
             set_ocr_review_decision,
             delete_subtitle_cache,

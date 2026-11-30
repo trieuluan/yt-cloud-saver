@@ -61,13 +61,16 @@ pub fn set_cached_ocr_decision(
     cue_index: usize,
     expected_start_ms: u64,
     expected_original: &str,
+    expected_token: &str,
     decision: Option<OcrDecision>,
-) -> Result<(), String> {
+) -> Result<String, String> {
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
     }
     let path = data_dir.join("subtitles").join(file_name);
     let raw = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    if cache_token(raw.as_bytes()) != expected_token { return Err("Item changed; reload the review".into()); }
     let mut bundle: SubtitleBundle = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
     if bundle.partial {
         return Err("Cannot review a subtitle while it is being generated".to_string());
@@ -76,15 +79,24 @@ pub fn set_cached_ocr_decision(
     if cue.start_ms != expected_start_ms || cue.original != expected_original {
         return Err("Cue changed; reload the review".to_string());
     }
-    cue.set_ocr_decision(decision)?;
-    let data = serde_json::to_vec_pretty(&bundle).map_err(|error| error.to_string())?;
+    cue.set_ocr_decision(decision.clone())?;
+    let mut document: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    let review = document.get_mut("cues").and_then(Value::as_array_mut)
+        .and_then(|cues| cues.get_mut(cue_index)).and_then(|cue| cue.get_mut("ocrReview"))
+        .and_then(Value::as_object_mut).ok_or("Cue has no OCR suggestion")?;
+    if let Some(decision) = decision {
+        review.insert("decision".into(), serde_json::to_value(decision).map_err(|error| error.to_string())?);
+    } else {
+        review.remove("decision");
+    }
+    let data = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
     let temp = path.with_extension(format!("review-{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&temp, data).map_err(|error| error.to_string())?;
+    fs::write(&temp, &data).map_err(|error| error.to_string())?;
     if let Err(error) = fs::rename(&temp, &path) {
         let _ = fs::remove_file(temp);
         return Err(error.to_string());
     }
-    Ok(())
+    Ok(cache_token(&data))
 }
 
 pub fn get_cached_ocr_review(data_dir: &Path, file_name: &str) -> Result<SubtitleBundle, String> {
@@ -93,6 +105,182 @@ pub fn get_cached_ocr_review(data_dir: &Path, file_name: &str) -> Result<Subtitl
     }
     let raw = fs::read(data_dir.join("subtitles").join(file_name)).map_err(|error| error.to_string())?;
     serde_json::from_slice(&raw).map_err(|error| error.to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueDecision {
+    pub source: String,
+    pub index: usize,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub original: String,
+    pub decision: String,
+}
+
+static QUEUE_DECISIONS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn cache_token(raw: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(raw))
+}
+
+fn atomic_cache_write(path: &Path, raw: &[u8]) -> Result<(), String> {
+    let temp = path.with_extension(format!("queue-{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&temp, raw).map_err(|error| error.to_string())?;
+    if let Err(error) = fs::rename(&temp, path) { let _ = fs::remove_file(temp); return Err(error.to_string()); }
+    Ok(())
+}
+
+fn queue_decisions_path(data_dir: &Path, file_name: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    data_dir.join("ocr-review").join(format!("{:x}.json", Sha256::digest(file_name.as_bytes())))
+}
+
+fn queue_item_matches(bundle: &SubtitleBundle, item: &QueueDecision) -> bool {
+    let actual = match item.source.as_str() {
+        "sign" => bundle.signs.get(item.index).map(|sign| (sign.start_ms, sign.end_ms, sign.original.as_str())),
+        "proposal" => bundle.cues.get(item.index).filter(|cue| cue.ocr_review.as_ref().is_some_and(|review| review.suggestion.kind == crate::ocr::suggestion::SuggestionKind::Sign)).map(|cue| (cue.start_ms, cue.end_ms, cue.original.as_str())),
+        "ocr" => bundle.cues.get(item.index).filter(|cue| cue.ocr_review.as_ref().is_some_and(|review| review.suggestion.kind != crate::ocr::suggestion::SuggestionKind::Sign)).map(|cue| (cue.start_ms, cue.end_ms, cue.original.as_str())),
+        _ => None,
+    };
+    actual == Some((item.start_ms, item.end_ms, item.original.as_str()))
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredQueueDecision {
+    #[serde(flatten)]
+    item: QueueDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle_source: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+fn queue_array<'a>(document: &'a Value, source: &str) -> Option<&'a Vec<Value>> {
+    document.get(if source == "sign" { "signs" } else { "cues" })?.as_array()
+}
+
+fn queue_id(document: &Value, item: &QueueDecision) -> Option<String> {
+    queue_array(document, &item.source)?.get(item.index)?.get("queueIdentity")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+}
+
+fn read_queue_decisions(data_dir: &Path, file_name: &str) -> Result<Vec<StoredQueueDecision>, String> {
+    match fs::read(queue_decisions_path(data_dir, file_name)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub fn get_queue_decisions(data_dir: &Path, file_name: &str) -> Result<Vec<QueueDecision>, String> {
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") { return Err("Invalid file name".into()); }
+    let raw = fs::read(data_dir.join("subtitles").join(file_name)).map_err(|error| error.to_string())?;
+    queue_decisions_for_raw(data_dir, file_name, &raw)
+}
+
+fn queue_decisions_for_raw(data_dir: &Path, file_name: &str, raw: &[u8]) -> Result<Vec<QueueDecision>, String> {
+    let bundle: SubtitleBundle = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
+    let document: Value = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
+    let entries = read_queue_decisions(data_dir, file_name)?;
+    Ok(entries.iter().filter_map(|entry| {
+        let identity = entry.identity.as_ref().filter(|id| uuid::Uuid::parse_str(id).is_ok())?;
+        if entry.bundle_source.as_deref() != Some(bundle.source.as_str()) { return None; }
+        if entries.iter().filter(|other| other.item.source == entry.item.source && other.identity.as_ref() == Some(identity)).count() != 1 { return None; }
+        let mut item = entry.item.clone();
+        let array = queue_array(&document, &item.source)?;
+        let indices: Vec<_> = array.iter().enumerate().filter(|(_, cue)| cue.get("queueIdentity").and_then(Value::as_str) == Some(identity.as_str())).map(|(index, _)| index).collect();
+        if indices.len() != 1 { return None; }
+        item.index = indices[0];
+        if !queue_item_matches(&bundle, &item) { return None; }
+        Some(item)
+    }).collect())
+}
+
+pub fn get_queue_snapshot(data_dir: &Path, file_name: &str) -> Result<Value, String> {
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") { return Err("Invalid file name".into()); }
+    let path = data_dir.join("subtitles").join(file_name);
+    let raw = fs::read(&path).map_err(|error| error.to_string())?;
+    let mut document: Value = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
+    let _: SubtitleBundle = serde_json::from_value(document.clone()).map_err(|error| error.to_string())?;
+    let mut changed = false;
+    for field in ["cues", "signs"] {
+        if let Some(cues) = document.get_mut(field).and_then(Value::as_array_mut) {
+            for cue in cues {
+                let object = cue.as_object_mut().ok_or("Invalid cue")?;
+                match object.get("queueIdentity") {
+                    None => { object.insert("queueIdentity".into(), json!(uuid::Uuid::new_v4().to_string())); changed = true; }
+                    Some(value) if value.as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()).is_some() => {}
+                    _ => return Err("Invalid queue identity".into()),
+                }
+            }
+        }
+    }
+    let bytes = if changed { serde_json::to_vec(&document).map_err(|error| error.to_string())? } else { raw };
+    let decisions = queue_decisions_for_raw(data_dir, file_name, &bytes)?;
+    let unresolved = read_queue_decisions(data_dir, file_name)?.iter().filter(|entry| entry.identity.is_none() || entry.bundle_source.is_none()).count();
+    if changed { atomic_cache_write(&path, &bytes)?; }
+    Ok(json!({"bundle": document, "decisions": decisions, "unresolved": unresolved, "token": cache_token(&bytes)}))
+}
+
+pub fn set_queue_decision(data_dir: &Path, file_name: &str, item: QueueDecision, expected_token: &str) -> Result<String, String> {
+    set_queue_decision_with(data_dir, file_name, item, expected_token, |from, to| fs::rename(from, to))
+}
+
+fn set_queue_decision_with(data_dir: &Path, file_name: &str, item: QueueDecision, expected_token: &str, rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Result<String, String> {
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") { return Err("Invalid file name".into()); }
+    let cache_path = data_dir.join("subtitles").join(file_name);
+    let raw = fs::read(&cache_path).map_err(|error| error.to_string())?;
+    if cache_token(&raw) != expected_token { return Err("Item changed; reload the review".into()); }
+    let bundle: SubtitleBundle = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
+    if bundle.partial || !queue_item_matches(&bundle, &item) {
+        return Err("Item changed; reload the review".into());
+    }
+    if !(item.decision.is_empty() || item.decision == "deferred" || (item.source != "ocr" && matches!(item.decision.as_str(), "accepted" | "kept"))) {
+        return Err("Invalid queue decision".into());
+    }
+    let mut document: Value = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
+    let array = queue_array(&document, &item.source).ok_or("Item changed; reload the review")?;
+    let mut items = read_queue_decisions(data_dir, file_name)?;
+    let existing = queue_id(&document, &item);
+    if array[item.index].get("queueIdentity").is_some() && existing.as_ref().and_then(|id| uuid::Uuid::parse_str(id).ok()).is_none() {
+        return Err("Invalid queue identity".into());
+    }
+    if existing.is_none() && (0..array.len()).filter(|index| { let mut candidate = item.clone(); candidate.index = *index; queue_item_matches(&bundle, &candidate) }).count() != 1 {
+        return Err("Ambiguous item; reload the review".into());
+    }
+    let valid_id = existing.as_ref().filter(|id| {
+        array.iter().filter(|cue| cue.get("queueIdentity").and_then(Value::as_str) == Some(id.as_str())).count() == 1
+            && items.iter().filter(|entry| entry.item.source == item.source && entry.identity.as_ref() == Some(*id)).count() <= 1
+            && !items.iter().any(|entry| entry.identity.as_ref() == Some(*id) && entry.item.source == item.source && (entry.bundle_source.as_deref() != Some(bundle.source.as_str()) || entry.item.start_ms != item.start_ms || entry.item.end_ms != item.end_ms || entry.item.original != item.original))
+    });
+    if existing.is_some() && valid_id.is_none() { return Err("Ambiguous item; reload the review".into()); }
+    let identity = valid_id.cloned().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut updated_raw = raw.clone();
+    if existing.as_ref() != Some(&identity) {
+        let field = if item.source == "sign" { "signs" } else { "cues" };
+        document[field][item.index].as_object_mut().ok_or("Invalid cue")?.insert("queueIdentity".into(), json!(identity));
+        updated_raw = serde_json::to_vec(&document).map_err(|error| error.to_string())?;
+    }
+    items.retain(|entry| !(entry.item.source == item.source && entry.identity.as_deref() == Some(identity.as_str())));
+    if !item.decision.is_empty() { items.push(StoredQueueDecision { item, identity: Some(identity), bundle_source: Some(bundle.source), extra: BTreeMap::new() }); }
+    let path = queue_decisions_path(data_dir, file_name);
+    fs::create_dir_all(path.parent().ok_or("Invalid review directory")?).map_err(|error| error.to_string())?;
+    let sidecar = serde_json::to_vec(&items).map_err(|error| error.to_string())?;
+    if updated_raw != raw { atomic_cache_write(&cache_path, &updated_raw)?; }
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = fs::write(&temp, sidecar).and_then(|_| rename(&temp, &path));
+    if let Err(error) = result {
+        let _ = fs::remove_file(temp);
+        if updated_raw != raw { atomic_cache_write(&cache_path, &raw).map_err(|rollback| format!("{error}; cache rollback failed: {rollback}"))?; }
+        return Err(error.to_string());
+    }
+    Ok(cache_token(&updated_raw))
 }
 
 pub fn get_ocr_evidence_image(
@@ -1115,8 +1303,11 @@ pub fn update_cached_subtitle_cast(
     cast: Option<BTreeMap<String, String>>,
     speaker_overrides: Option<BTreeMap<String, String>>,
 ) -> Result<SubtitleBundle, String> {
-    let mut bundle = load_cached_subtitles(data_dir, video_id, target_lang)
-        .ok_or_else(|| "No cached subtitles found for this video".to_string())?;
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
+    let path = cache_path(data_dir, video_id, target_lang);
+    let raw = fs::read(&path).map_err(|error| error.to_string())?;
+    let mut document: Value = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
+    let mut bundle: SubtitleBundle = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
     if let Some(new_cast) = cast {
         bundle.cast = new_cast
             .into_iter()
@@ -1145,7 +1336,11 @@ pub fn update_cached_subtitle_cast(
             })
             .collect();
     }
-    save_cached_subtitles(data_dir, &bundle);
+    for (field, value) in [("cast", &bundle.cast), ("speakerOverrides", &bundle.speaker_overrides)] {
+        if value.is_empty() { document.as_object_mut().ok_or("Invalid cache")?.remove(field); }
+        else { document[field] = serde_json::to_value(value).map_err(|error| error.to_string())?; }
+    }
+    atomic_cache_write(&path, &serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?)?;
     Ok(bundle)
 }
 
@@ -1159,6 +1354,7 @@ pub fn load_cached_subtitles(
 }
 
 fn save_cached_subtitles(data_dir: &Path, bundle: &SubtitleBundle) {
+    let Ok(_guard) = QUEUE_DECISIONS_LOCK.lock() else { return; };
     let path = cache_path(data_dir, &bundle.video_id, &bundle.target_lang);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -3010,6 +3206,7 @@ where
                         )
                     }
                     Err(err) => {
+                        let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
                         if !target_cache.is_file() && bak_path.is_file() {
                             let _ = fs::rename(&bak_path, &target_cache);
                         }
@@ -3174,6 +3371,7 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
 }
 
 pub fn delete_cached_subtitle(data_dir: &Path, file_name: &str) -> Result<(), String> {
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
     }
@@ -3194,6 +3392,7 @@ pub fn prepare_retranslate_from_cache(
     data_dir: &Path,
     file_name: &str,
 ) -> Result<(String, String), String> {
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
     }
@@ -3245,6 +3444,7 @@ pub fn prepare_rewhisper_from_cache(
     data_dir: &Path,
     file_name: &str,
 ) -> Result<(String, String), String> {
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
     }
@@ -3265,6 +3465,7 @@ pub fn prepare_reocr_from_cache(
     data_dir: &Path,
     file_name: &str,
 ) -> Result<(String, String), String> {
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
     }
@@ -3568,6 +3769,186 @@ pub async fn restore_subtitles_from_cloud(
 mod tests {
     use super::*;
 
+    fn set_queue_decision(data_dir: &Path, file_name: &str, item: QueueDecision) -> Result<String, String> {
+        let raw = fs::read(data_dir.join("subtitles").join(file_name)).map_err(|error| error.to_string())?;
+        super::set_queue_decision(data_dir, file_name, item, &cache_token(&raw))
+    }
+
+    fn set_cached_ocr_decision(data_dir: &Path, file_name: &str, cue_index: usize, start: u64, original: &str, decision: Option<OcrDecision>) -> Result<String, String> {
+        let raw = fs::read(data_dir.join("subtitles").join(file_name)).map_err(|error| error.to_string())?;
+        super::set_cached_ocr_decision(data_dir, file_name, cue_index, start, original, &cache_token(&raw), decision)
+    }
+
+    #[test]
+    fn queue_snapshot_stale_writer_and_rollback() {
+        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(format!("queue-snapshot-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("subtitles")).unwrap();
+        let path = cache_path(&root, "fixture", "vi");
+        let file_name = path.file_name().unwrap().to_str().unwrap();
+        let cue = |text: &str| json!({"startMs":1,"endMs":2,"original":text,"translated":"","unknown":true,"ocrReview":{"suggestion":{"kind":"sign","keep":null,"locked":false,"stableFrames":0,"reason":""}}});
+        fs::write(&path, serde_json::to_vec(&json!({"videoId":"fixture","targetLang":"vi","source":"hardsub-ocr","unknown":7,"cues":[cue("one"),cue("two")]})).unwrap()).unwrap();
+        let snap = get_queue_snapshot(&root, file_name).unwrap();
+        let token = snap["token"].as_str().unwrap();
+        let identity = snap["bundle"]["cues"][0]["queueIdentity"].clone();
+        let item = QueueDecision { source:"proposal".into(), index:0, start_ms:1, end_ms:2, original:"one".into(), decision:"deferred".into() };
+        let new_token = super::set_queue_decision(&root, file_name, item.clone(), token).unwrap();
+        update_cached_subtitle_cast(&root, "fixture", "vi", Some(BTreeMap::from([("name".into(), "value".into())])), None).unwrap();
+        let document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(document["cues"][0]["queueIdentity"], identity);
+        assert_eq!(document["cues"][0]["unknown"], true);
+        assert_eq!(document["unknown"], 7);
+        assert_eq!(get_queue_snapshot(&root, file_name).unwrap()["decisions"].as_array().unwrap().len(), 1);
+        assert!(super::set_queue_decision(&root, file_name, item.clone(), &new_token).is_err());
+        let snap = get_queue_snapshot(&root, file_name).unwrap();
+        let stale = snap["token"].as_str().unwrap();
+        let mut reordered = document.clone(); reordered["cues"].as_array_mut().unwrap().swap(0, 1);
+        fs::write(&path, serde_json::to_vec(&reordered).unwrap()).unwrap();
+        assert!(super::set_queue_decision(&root, file_name, item.clone(), stale).is_err());
+        assert!(super::set_cached_ocr_decision(&root, file_name, 0, 1, "one", stale, Some(OcrDecision::Kept)).is_err());
+        reordered["cues"][0] = cue("one");
+        reordered["cues"][1] = cue("two");
+        fs::write(&path, serde_json::to_vec(&reordered).unwrap()).unwrap();
+        assert!(super::set_queue_decision(&root, file_name, item.clone(), stale).is_err());
+        let before = fs::read(&path).unwrap();
+        let sidecar = fs::read(queue_decisions_path(&root, file_name)).unwrap();
+        let injected = std::cell::Cell::new(false);
+        let result = set_queue_decision_with(&root, file_name, item, &cache_token(&before), |_, _| { injected.set(true); Err(std::io::Error::other("injected rename failure")) });
+        assert!(result.is_err());
+        assert!(injected.get());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(queue_decisions_path(&root, file_name)).unwrap(), sidecar);
+        let old = get_queue_snapshot(&root, file_name).unwrap();
+        let mut rerun = old["bundle"].clone();
+        for cue in rerun["cues"].as_array_mut().unwrap() { cue.as_object_mut().unwrap().remove("queueIdentity"); }
+        fs::write(&path, serde_json::to_vec(&rerun).unwrap()).unwrap();
+        let old_item = QueueDecision { source:"proposal".into(), index:0, start_ms:1, end_ms:2, original:"one".into(), decision:"deferred".into() };
+        assert!(super::set_queue_decision(&root, file_name, old_item, old["token"].as_str().unwrap()).is_err());
+        assert!(get_queue_snapshot(&root, file_name).unwrap()["decisions"].as_array().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn queue_decisions_preserve_cache_and_export() {
+        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(format!("queue-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("subtitles")).unwrap();
+        let path = root.join("subtitles/fixture.json");
+        let source = json!({"videoId":"fixture","targetLang":"vi","source":"hardsub-ocr","signs":[{"startMs":1,"endMs":2,"original":"same","translated":"","xPct":0.0,"yPct":0.0,"wPct":1.0,"hPct":1.0,"fgHex":"#fff","bgHex":"#000","solidPlate":false,"fontStyle":""}],"cues":[{"startMs":1,"endMs":2,"original":"same","translated":"","ocrReview":{"suggestion":{"kind":"sign","keep":null,"locked":false,"stableFrames":0,"reason":""}}}]}).to_string();
+        fs::write(&path, &source).unwrap();
+        let bundle = get_cached_ocr_review(&root, "fixture.json").unwrap();
+        let before = root.join("before.srt"); let after = root.join("after.srt");
+        write_srt_file_with_mode(&bundle, &before, "signs").unwrap();
+        assert!(get_queue_decisions(&root, "fixture.json").unwrap().is_empty());
+        let mut item = QueueDecision { source: "sign".into(), index: 0, start_ms: 1, end_ms: 2, original: "same".into(), decision: "kept".into() };
+        set_queue_decision(&root, "fixture.json", item.clone()).unwrap();
+        item.source = "proposal".into(); item.decision = "deferred".into();
+        set_queue_decision(&root, "fixture.json", item.clone()).unwrap();
+        assert_eq!(get_queue_decisions(&root, "fixture.json").unwrap().len(), 2);
+        item.original = "changed".into();
+        assert!(set_queue_decision(&root, "fixture.json", item).is_err());
+        let saved = fs::read(&path).unwrap();
+        let mut altered: Value = serde_json::from_slice(&saved).unwrap();
+        altered["signs"][0]["original"] = json!("changed");
+        fs::write(&path, serde_json::to_vec(&altered).unwrap()).unwrap();
+        assert!(set_queue_decision(&root, "fixture.json", QueueDecision { source: "sign".into(), index: 0, start_ms: 1, end_ms: 2, original: "changed".into(), decision: "accepted".into() }).is_err());
+        fs::write(&path, &saved).unwrap();
+        assert!(get_queue_decisions(&root, "fixture.json").unwrap().iter().any(|entry| entry.source == "sign" && entry.decision == "kept"));
+        let mut restored: Value = serde_json::from_slice(&saved).unwrap();
+        restored["signs"][0].as_object_mut().unwrap().remove("queueIdentity");
+        restored["cues"][0].as_object_mut().unwrap().remove("queueIdentity");
+        assert_eq!(restored, serde_json::from_str::<Value>(&source).unwrap());
+        write_srt_file_with_mode(&get_cached_ocr_review(&root, "fixture.json").unwrap(), &after, "signs").unwrap();
+        assert_eq!(fs::read(before).unwrap(), fs::read(after).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn queue_identity_reorder_reuse_duplicate_legacy_reload_failure() {
+        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(format!("queue-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("subtitles")).unwrap();
+        let path = root.join("subtitles/fixture.json");
+        let cue = |text: &str| json!({"startMs":1,"endMs":2,"original":text,"translated":"","unknown":{"keep":true},"ocrReview":{"suggestion":{"kind":"sign","keep":null,"locked":false,"stableFrames":0,"reason":""}}});
+        let mut document = json!({"videoId":"fixture","targetLang":"vi","source":"hardsub-ocr","unknown":42,"cues":[cue("one"),cue("two")]});
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let item = QueueDecision { source: "proposal".into(), index: 0, start_ms: 1, end_ms: 2, original: "one".into(), decision: "deferred".into() };
+        let sidecar = queue_decisions_path(&root, "fixture.json");
+        fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        fs::write(&sidecar, serde_json::to_vec(&vec![item.clone()]).unwrap()).unwrap();
+        assert!(get_queue_decisions(&root, "fixture.json").unwrap().is_empty());
+        let snapshot = get_queue_snapshot(&root, "fixture.json").unwrap();
+        assert_eq!(snapshot["unresolved"], 1);
+        assert!(snapshot["decisions"].as_array().unwrap().is_empty());
+        set_queue_decision(&root, "fixture.json", item.clone()).unwrap();
+        assert_eq!(read_queue_decisions(&root, "fixture.json").unwrap().len(), 2);
+        document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        document["source"] = json!("hardsub-ocr+whisper");
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert!(get_queue_decisions(&root, "fixture.json").unwrap().is_empty());
+        document["source"] = json!("hardsub-ocr");
+        document["cues"].as_array_mut().unwrap().swap(0, 1);
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert_eq!(get_queue_decisions(&root, "fixture.json").unwrap()[0].index, 1);
+        document["cues"][1]["original"] = json!("changed");
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert!(get_queue_decisions(&root, "fixture.json").unwrap().is_empty());
+        document["cues"][1]["original"] = json!("one");
+        document["cues"].as_array_mut().unwrap().push(cue("one"));
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert_eq!(get_queue_decisions(&root, "fixture.json").unwrap().len(), 1);
+        let mut moved = item.clone(); moved.index = 1;
+        set_queue_decision(&root, "fixture.json", moved).unwrap();
+        document["cues"].as_array_mut().unwrap().pop();
+        document["cues"][1] = cue("new");
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert!(get_queue_decisions(&root, "fixture.json").unwrap().is_empty());
+        let records = fs::read(&sidecar).unwrap();
+        let failure_root = root.join("failure");
+        fs::create_dir_all(failure_root.join("subtitles")).unwrap();
+        fs::write(failure_root.join("subtitles/fixture.json"), serde_json::to_vec(&json!({"videoId":"fixture","targetLang":"vi","source":"hardsub-ocr","cues":[cue("one")]})).unwrap()).unwrap();
+        fs::write(failure_root.join("ocr-review"), b"not a directory").unwrap();
+        assert!(set_queue_decision(&failure_root, "fixture.json", item).is_err());
+        assert_eq!(fs::read(&sidecar).unwrap(), records);
+        assert_eq!(document["unknown"], 42);
+        assert_eq!(document["cues"][1]["unknown"]["keep"], true);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn queue_duplicate_identity_and_legacy_are_isolated() {
+        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(format!("queue-duplicates-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("subtitles")).unwrap();
+        let path = root.join("subtitles/fixture.json");
+        let cue = |text: &str| json!({"startMs":1,"endMs":2,"original":text,"translated":"","ocrReview":{"suggestion":{"kind":"sign","keep":null,"locked":false,"stableFrames":0,"reason":""}}});
+        fs::write(&path, serde_json::to_vec(&json!({"videoId":"fixture","targetLang":"vi","source":"hardsub-ocr","cues":[cue("same"),cue("same"),cue("other")]})).unwrap()).unwrap();
+        let legacy = json!({"source":"proposal","index":0,"startMs":1,"endMs":2,"original":"same","decision":"kept","extra":"preserved"});
+        let sidecar = queue_decisions_path(&root, "fixture.json");
+        fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        fs::write(&sidecar, serde_json::to_vec(&json!([legacy])).unwrap()).unwrap();
+        let snapshot = get_queue_snapshot(&root, "fixture.json").unwrap();
+        assert_eq!(snapshot["unresolved"], 1);
+        assert!(snapshot["decisions"].as_array().unwrap().is_empty());
+        assert_ne!(snapshot["bundle"]["cues"][0]["queueIdentity"], snapshot["bundle"]["cues"][1]["queueIdentity"]);
+        let mut item = QueueDecision { source:"proposal".into(), index:0, start_ms:1, end_ms:2, original:"same".into(), decision:"accepted".into() };
+        let token = snapshot["token"].as_str().unwrap();
+        let token = super::set_queue_decision(&root, "fixture.json", item.clone(), token).unwrap();
+        item.index = 1; item.decision = "kept".into();
+        let token = super::set_queue_decision(&root, "fixture.json", item.clone(), &token).unwrap();
+        item.index = 2; item.original = "other".into(); item.decision = "deferred".into();
+        super::set_queue_decision(&root, "fixture.json", item.clone(), &token).unwrap();
+        let reload = get_queue_snapshot(&root, "fixture.json").unwrap();
+        assert_eq!(reload["unresolved"], 1);
+        assert_eq!(reload["decisions"].as_array().unwrap().iter().map(|entry| entry["decision"].as_str().unwrap()).collect::<Vec<_>>(), vec!["accepted", "kept", "deferred"]);
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&sidecar).unwrap()).unwrap()[0], legacy);
+        let mut document = reload["bundle"].clone();
+        document["cues"][1]["queueIdentity"] = document["cues"][0]["queueIdentity"].clone();
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert!(super::set_queue_decision(&root, "fixture.json", item.clone(), reload["token"].as_str().unwrap()).is_err());
+        let duplicate = get_queue_snapshot(&root, "fixture.json").unwrap();
+        assert_eq!(duplicate["decisions"].as_array().unwrap().len(), 1);
+        item.index = 0; item.original = "same".into();
+        assert!(super::set_queue_decision(&root, "fixture.json", item, duplicate["token"].as_str().unwrap()).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn retry_target_survives_config_reload() {
         let dir = std::env::temp_dir().join(format!("ytcs-retry-config-{}", uuid::Uuid::new_v4()));
@@ -3616,13 +3997,15 @@ mod tests {
         let dir = root.join("subtitles");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fixture.json");
-        let json = json!({"videoId":"test","targetLang":"vi","source":"hardsub-ocr","cues":[{
+        let json = json!({"videoId":"test","targetLang":"vi","source":"hardsub-ocr","futureField":{"keep":true},"cues":[{
             "startMs":0,"endMs":1000,"original":"噪声完整字幕内容","translated":"Bản dịch",
             "ocrReview":{"suggestion":{"kind":"trim","keep":"完整字幕内容","locked":false,"stableFrames":2,"reason":"lặp"}}
         }]});
         fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
         assert!(set_cached_ocr_decision(&root, "fixture.json", 0, 1, "噪声完整字幕内容", Some(OcrDecision::Accepted)).is_err());
         set_cached_ocr_decision(&root, "fixture.json", 0, 0, "噪声完整字幕内容", Some(OcrDecision::Accepted)).unwrap();
+        let preserved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(preserved["futureField"]["keep"], true);
         let bundle: SubtitleBundle = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(bundle.cues[0].original, "噪声完整字幕内容");
         assert_eq!(bundle.cues[0].translated, "Bản dịch");
