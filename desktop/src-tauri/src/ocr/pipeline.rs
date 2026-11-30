@@ -1055,10 +1055,12 @@ pub async fn scan_video_ocr_segment(
     Ok((cues, signs))
 }
 
+const ADJACENT_DUPLICATE_GAP_MS: u64 = 1000;
+
 fn add_roi_suggestions(cues: &mut [SubtitleCue], frames: &[(u64, Vec<OcrTextBox>)], roi: LockedRoiInfo, enabled: bool) {
     use crate::ocr::suggestion::suggest;
     if !enabled { return; }
-    for cue in cues {
+    for cue in cues.iter_mut() {
         let matching: Vec<_> = frames.iter().filter(|(time, _)| *time >= cue.start_ms && *time < cue.end_ms).collect();
         let sample_indexes = if matching.len() >= 3 {
             vec![0, matching.len() / 2, matching.len() - 1]
@@ -1074,6 +1076,20 @@ fn add_roi_suggestions(cues: &mut [SubtitleCue], frames: &[(u64, Vec<OcrTextBox>
         }).collect::<Vec<Vec<OcrTextBox>>>();
         let suggestion = suggest(&cue.original, &samples);
         cue.ocr_review = Some(crate::translate::OcrReview { suggestion, decision: None });
+    }
+    for index in 1..cues.len() {
+        let duplicate = cues[index].original == cues[index - 1].original
+            && cues[index]
+                .start_ms
+                .saturating_sub(cues[index - 1].end_ms)
+                <= ADJACENT_DUPLICATE_GAP_MS;
+        if duplicate {
+            if let Some(review) = cues[index].ocr_review.as_mut() {
+                review.suggestion.kind = crate::ocr::suggestion::SuggestionKind::Keep;
+                review.suggestion.keep = None;
+                review.suggestion.reason = "Cue trùng với cue liền trước".to_string();
+            }
+        }
     }
 }
 
@@ -1117,6 +1133,49 @@ mod tests {
         add_roi_suggestions(&mut cues, &frames, roi, true);
         assert_eq!(cues[0].ocr_review.as_ref().unwrap().suggestion.kind, crate::ocr::suggestion::SuggestionKind::Background);
         assert_eq!(cues[1].ocr_review.as_ref().unwrap().suggestion.kind, crate::ocr::suggestion::SuggestionKind::Sign);
+    }
+
+    #[test]
+    fn ocr_review_marks_adjacent_duplicate_cue_at_1000ms_gap() {
+        let mut cues = vec![
+            SubtitleCue { start_ms: 0, end_ms: 500, original: "不见不散".into(), translated: String::new(), speaker: None, ocr_review: None },
+            SubtitleCue { start_ms: 1500, end_ms: 2000, original: "不见不散".into(), translated: String::new(), speaker: None, ocr_review: None },
+            SubtitleCue { start_ms: 3001, end_ms: 3501, original: "不见不散".into(), translated: String::new(), speaker: None, ocr_review: None },
+        ];
+        let roi = LockedRoiInfo { y_top: 0.75, height: 0.25, hardsub_box: HardsubBox { bottom_pct: 0.0, height_pct: 25.0 } };
+
+        add_roi_suggestions(&mut cues, &[], roi, true);
+
+        let duplicate_reason = "Cue trùng với cue liền trước";
+        // gap = 1500 - 500 = 1000ms → within threshold, second cue of the pair is marked.
+        assert_eq!(cues[1].ocr_review.as_ref().unwrap().suggestion.reason, duplicate_reason);
+        assert_eq!(cues[1].ocr_review.as_ref().unwrap().suggestion.kind, crate::ocr::suggestion::SuggestionKind::Keep);
+        assert!(cues[1].ocr_review.as_ref().unwrap().suggestion.keep.is_none());
+        // First cue of the pair keeps its own suggestion.
+        assert_ne!(cues[0].ocr_review.as_ref().unwrap().suggestion.reason, duplicate_reason);
+        // gap = 3001 - 2000 = 1001ms → beyond threshold, not a duplicate pair.
+        assert_ne!(cues[2].ocr_review.as_ref().unwrap().suggestion.reason, duplicate_reason);
+    }
+
+    #[test]
+    fn ocr_review_ignores_adjacent_cues_with_different_text() {
+        let mut cues = vec![
+            SubtitleCue { start_ms: 0, end_ms: 500, original: "不见不散".into(), translated: String::new(), speaker: None, ocr_review: None },
+            SubtitleCue { start_ms: 600, end_ms: 1100, original: "让项目组明天对接".into(), translated: String::new(), speaker: None, ocr_review: None },
+            SubtitleCue { start_ms: 1200, end_ms: 1700, original: "你刚才不是说她不在乎物质吗".into(), translated: String::new(), speaker: None, ocr_review: None },
+        ];
+        let roi = LockedRoiInfo { y_top: 0.75, height: 0.25, hardsub_box: HardsubBox { bottom_pct: 0.0, height_pct: 25.0 } };
+
+        add_roi_suggestions(&mut cues, &[], roi, true);
+
+        let duplicate_reason = "Cue trùng với cue liền trước";
+        for (index, cue) in cues.iter().enumerate() {
+            assert_ne!(
+                cue.ocr_review.as_ref().unwrap().suggestion.reason,
+                duplicate_reason,
+                "cue {index} must not be marked as duplicate"
+            );
+        }
     }
 
     #[test]
