@@ -39,13 +39,23 @@ pub struct OcrReview {
 impl SubtitleCue {
     fn set_ocr_decision(&mut self, decision: Option<OcrDecision>) -> Result<(), String> {
         use crate::ocr::suggestion::SuggestionKind;
-        let review = self.ocr_review.as_mut().ok_or("Cue has no OCR suggestion")?;
+        let review = self
+            .ocr_review
+            .as_mut()
+            .ok_or("Cue has no OCR suggestion")?;
         if decision == Some(OcrDecision::Accepted) {
-            if review.suggestion.locked || crate::ocr::suggestion::suggest(&self.original, &[]).locked {
+            if review.suggestion.locked
+                || crate::ocr::suggestion::suggest(&self.original, &[]).locked
+            {
                 return Err("Locked cue cannot be changed".to_string());
             }
             match review.suggestion.kind {
-                SuggestionKind::Trim if review.suggestion.stable_frames >= 2 && review.suggestion.keep.as_ref().is_some_and(|text| crate::ocr::suggestion::han_count(text) > 3 && self.original.contains(text)) => {}
+                SuggestionKind::Trim
+                    if review.suggestion.stable_frames >= 2
+                        && review.suggestion.keep.as_ref().is_some_and(|text| {
+                            crate::ocr::suggestion::han_count(text) > 3
+                                && self.original.contains(text)
+                        }) => {}
                 SuggestionKind::Background | SuggestionKind::Sign => {}
                 _ => return Err("Suggestion cannot be accepted".to_string()),
             }
@@ -64,14 +74,19 @@ pub fn set_cached_ocr_decision(
     expected_token: &str,
     decision: Option<OcrDecision>,
 ) -> Result<String, String> {
-    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
+    let _guard = QUEUE_DECISIONS_LOCK
+        .lock()
+        .map_err(|error| error.to_string())?;
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
     }
     let path = data_dir.join("subtitles").join(file_name);
     let raw = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-    if cache_token(raw.as_bytes()) != expected_token { return Err("Item changed; reload the review".into()); }
-    let mut bundle: SubtitleBundle = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if cache_token(raw.as_bytes()) != expected_token {
+        return Err("Item changed; reload the review".into());
+    }
+    let mut bundle: SubtitleBundle =
+        serde_json::from_str(&raw).map_err(|error| error.to_string())?;
     if bundle.partial {
         return Err("Cannot review a subtitle while it is being generated".to_string());
     }
@@ -79,13 +94,30 @@ pub fn set_cached_ocr_decision(
     if cue.start_ms != expected_start_ms || cue.original != expected_original {
         return Err("Cue changed; reload the review".to_string());
     }
+    let actionable = matches!(
+        cue.ocr_review.as_ref().map(|review| review.suggestion.kind),
+        Some(
+            crate::ocr::suggestion::SuggestionKind::Trim
+                | crate::ocr::suggestion::SuggestionKind::Uncertain
+        )
+    );
+    if !actionable {
+        return Err("OCR queue item is not actionable".to_string());
+    }
     cue.set_ocr_decision(decision.clone())?;
     let mut document: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-    let review = document.get_mut("cues").and_then(Value::as_array_mut)
-        .and_then(|cues| cues.get_mut(cue_index)).and_then(|cue| cue.get_mut("ocrReview"))
-        .and_then(Value::as_object_mut).ok_or("Cue has no OCR suggestion")?;
+    let review = document
+        .get_mut("cues")
+        .and_then(Value::as_array_mut)
+        .and_then(|cues| cues.get_mut(cue_index))
+        .and_then(|cue| cue.get_mut("ocrReview"))
+        .and_then(Value::as_object_mut)
+        .ok_or("Cue has no OCR suggestion")?;
     if let Some(decision) = decision {
-        review.insert("decision".into(), serde_json::to_value(decision).map_err(|error| error.to_string())?);
+        review.insert(
+            "decision".into(),
+            serde_json::to_value(decision).map_err(|error| error.to_string())?,
+        );
     } else {
         review.remove("decision");
     }
@@ -103,7 +135,8 @@ pub fn get_cached_ocr_review(data_dir: &Path, file_name: &str) -> Result<Subtitl
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
     }
-    let raw = fs::read(data_dir.join("subtitles").join(file_name)).map_err(|error| error.to_string())?;
+    let raw =
+        fs::read(data_dir.join("subtitles").join(file_name)).map_err(|error| error.to_string())?;
     serde_json::from_slice(&raw).map_err(|error| error.to_string())
 }
 
@@ -128,20 +161,48 @@ fn cache_token(raw: &[u8]) -> String {
 fn atomic_cache_write(path: &Path, raw: &[u8]) -> Result<(), String> {
     let temp = path.with_extension(format!("queue-{}.tmp", uuid::Uuid::new_v4()));
     fs::write(&temp, raw).map_err(|error| error.to_string())?;
-    if let Err(error) = fs::rename(&temp, path) { let _ = fs::remove_file(temp); return Err(error.to_string()); }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(temp);
+        return Err(error.to_string());
+    }
     Ok(())
 }
 
 fn queue_decisions_path(data_dir: &Path, file_name: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
-    data_dir.join("ocr-review").join(format!("{:x}.json", Sha256::digest(file_name.as_bytes())))
+    data_dir
+        .join("ocr-review")
+        .join(format!("{:x}.json", Sha256::digest(file_name.as_bytes())))
 }
 
 fn queue_item_matches(bundle: &SubtitleBundle, item: &QueueDecision) -> bool {
     let actual = match item.source.as_str() {
-        "sign" => bundle.signs.get(item.index).map(|sign| (sign.start_ms, sign.end_ms, sign.original.as_str())),
-        "proposal" => bundle.cues.get(item.index).filter(|cue| cue.ocr_review.as_ref().is_some_and(|review| review.suggestion.kind == crate::ocr::suggestion::SuggestionKind::Sign)).map(|cue| (cue.start_ms, cue.end_ms, cue.original.as_str())),
-        "ocr" => bundle.cues.get(item.index).filter(|cue| cue.ocr_review.as_ref().is_some_and(|review| review.suggestion.kind != crate::ocr::suggestion::SuggestionKind::Sign)).map(|cue| (cue.start_ms, cue.end_ms, cue.original.as_str())),
+        "sign" => bundle
+            .signs
+            .get(item.index)
+            .map(|sign| (sign.start_ms, sign.end_ms, sign.original.as_str())),
+        "proposal" => bundle
+            .cues
+            .get(item.index)
+            .filter(|cue| {
+                cue.ocr_review.as_ref().is_some_and(|review| {
+                    review.suggestion.kind == crate::ocr::suggestion::SuggestionKind::Sign
+                })
+            })
+            .map(|cue| (cue.start_ms, cue.end_ms, cue.original.as_str())),
+        "ocr" => bundle
+            .cues
+            .get(item.index)
+            .filter(|cue| {
+                cue.ocr_review.as_ref().is_some_and(|review| {
+                    matches!(
+                        review.suggestion.kind,
+                        crate::ocr::suggestion::SuggestionKind::Trim
+                            | crate::ocr::suggestion::SuggestionKind::Uncertain
+                    )
+                })
+            })
+            .map(|cue| (cue.start_ms, cue.end_ms, cue.original.as_str())),
         _ => None,
     };
     actual == Some((item.start_ms, item.end_ms, item.original.as_str()))
@@ -160,14 +221,24 @@ struct StoredQueueDecision {
 }
 
 fn queue_array<'a>(document: &'a Value, source: &str) -> Option<&'a Vec<Value>> {
-    document.get(if source == "sign" { "signs" } else { "cues" })?.as_array()
+    document
+        .get(if source == "sign" { "signs" } else { "cues" })?
+        .as_array()
 }
 
 fn queue_id(document: &Value, item: &QueueDecision) -> Option<String> {
-    queue_array(document, &item.source)?.get(item.index)?.get("queueIdentity")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+    queue_array(document, &item.source)?
+        .get(item.index)?
+        .get("queueIdentity")?
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
 }
 
-fn read_queue_decisions(data_dir: &Path, file_name: &str) -> Result<Vec<StoredQueueDecision>, String> {
+fn read_queue_decisions(
+    data_dir: &Path,
+    file_name: &str,
+) -> Result<Vec<StoredQueueDecision>, String> {
     match fs::read(queue_decisions_path(data_dir, file_name)) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -176,108 +247,254 @@ fn read_queue_decisions(data_dir: &Path, file_name: &str) -> Result<Vec<StoredQu
 }
 
 pub fn get_queue_decisions(data_dir: &Path, file_name: &str) -> Result<Vec<QueueDecision>, String> {
-    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
-    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") { return Err("Invalid file name".into()); }
-    let raw = fs::read(data_dir.join("subtitles").join(file_name)).map_err(|error| error.to_string())?;
+    let _guard = QUEUE_DECISIONS_LOCK
+        .lock()
+        .map_err(|error| error.to_string())?;
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return Err("Invalid file name".into());
+    }
+    let raw =
+        fs::read(data_dir.join("subtitles").join(file_name)).map_err(|error| error.to_string())?;
     queue_decisions_for_raw(data_dir, file_name, &raw)
 }
 
-fn queue_decisions_for_raw(data_dir: &Path, file_name: &str, raw: &[u8]) -> Result<Vec<QueueDecision>, String> {
+fn queue_decisions_for_raw(
+    data_dir: &Path,
+    file_name: &str,
+    raw: &[u8],
+) -> Result<Vec<QueueDecision>, String> {
     let bundle: SubtitleBundle = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
     let document: Value = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
     let entries = read_queue_decisions(data_dir, file_name)?;
-    Ok(entries.iter().filter_map(|entry| {
-        let identity = entry.identity.as_ref().filter(|id| uuid::Uuid::parse_str(id).is_ok())?;
-        if entry.bundle_source.as_deref() != Some(bundle.source.as_str()) { return None; }
-        if entries.iter().filter(|other| other.item.source == entry.item.source && other.identity.as_ref() == Some(identity)).count() != 1 { return None; }
-        let mut item = entry.item.clone();
-        let array = queue_array(&document, &item.source)?;
-        let indices: Vec<_> = array.iter().enumerate().filter(|(_, cue)| cue.get("queueIdentity").and_then(Value::as_str) == Some(identity.as_str())).map(|(index, _)| index).collect();
-        if indices.len() != 1 { return None; }
-        item.index = indices[0];
-        if !queue_item_matches(&bundle, &item) { return None; }
-        Some(item)
-    }).collect())
+    Ok(entries
+        .iter()
+        .filter_map(|entry| {
+            let identity = entry
+                .identity
+                .as_ref()
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok())?;
+            if entry.bundle_source.as_deref() != Some(bundle.source.as_str()) {
+                return None;
+            }
+            if entries
+                .iter()
+                .filter(|other| {
+                    other.item.source == entry.item.source
+                        && other.identity.as_ref() == Some(identity)
+                })
+                .count()
+                != 1
+            {
+                return None;
+            }
+            let mut item = entry.item.clone();
+            let array = queue_array(&document, &item.source)?;
+            let indices: Vec<_> = array
+                .iter()
+                .enumerate()
+                .filter(|(_, cue)| {
+                    cue.get("queueIdentity").and_then(Value::as_str) == Some(identity.as_str())
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if indices.len() != 1 {
+                return None;
+            }
+            item.index = indices[0];
+            if !queue_item_matches(&bundle, &item) {
+                return None;
+            }
+            Some(item)
+        })
+        .collect())
 }
 
 pub fn get_queue_snapshot(data_dir: &Path, file_name: &str) -> Result<Value, String> {
-    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
-    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") { return Err("Invalid file name".into()); }
+    let _guard = QUEUE_DECISIONS_LOCK
+        .lock()
+        .map_err(|error| error.to_string())?;
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return Err("Invalid file name".into());
+    }
     let path = data_dir.join("subtitles").join(file_name);
     let raw = fs::read(&path).map_err(|error| error.to_string())?;
     let mut document: Value = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
-    let _: SubtitleBundle = serde_json::from_value(document.clone()).map_err(|error| error.to_string())?;
+    let bundle: SubtitleBundle =
+        serde_json::from_value(document.clone()).map_err(|error| error.to_string())?;
     let mut changed = false;
     for field in ["cues", "signs"] {
         if let Some(cues) = document.get_mut(field).and_then(Value::as_array_mut) {
             for cue in cues {
                 let object = cue.as_object_mut().ok_or("Invalid cue")?;
                 match object.get("queueIdentity") {
-                    None => { object.insert("queueIdentity".into(), json!(uuid::Uuid::new_v4().to_string())); changed = true; }
-                    Some(value) if value.as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()).is_some() => {}
+                    None => {
+                        object.insert(
+                            "queueIdentity".into(),
+                            json!(uuid::Uuid::new_v4().to_string()),
+                        );
+                        changed = true;
+                    }
+                    Some(value)
+                        if value
+                            .as_str()
+                            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                            .is_some() => {}
                     _ => return Err("Invalid queue identity".into()),
                 }
             }
         }
     }
-    let bytes = if changed { serde_json::to_vec(&document).map_err(|error| error.to_string())? } else { raw };
+    let evidence_changed =
+        crate::ocr::evidence::sync_evidence_document(data_dir, &bundle.video_id, &mut document);
+    changed = changed || evidence_changed;
+    let bytes = if changed {
+        serde_json::to_vec(&document).map_err(|error| error.to_string())?
+    } else {
+        raw
+    };
     let decisions = queue_decisions_for_raw(data_dir, file_name, &bytes)?;
-    let unresolved = read_queue_decisions(data_dir, file_name)?.iter().filter(|entry| entry.identity.is_none() || entry.bundle_source.is_none()).count();
-    if changed { atomic_cache_write(&path, &bytes)?; }
-    Ok(json!({"bundle": document, "decisions": decisions, "unresolved": unresolved, "token": cache_token(&bytes)}))
+    let unresolved = read_queue_decisions(data_dir, file_name)?
+        .iter()
+        .filter(|entry| entry.identity.is_none() || entry.bundle_source.is_none())
+        .count();
+    if changed {
+        atomic_cache_write(&path, &bytes)?;
+    }
+    Ok(
+        json!({"bundle": document, "decisions": decisions, "unresolved": unresolved, "token": cache_token(&bytes)}),
+    )
 }
 
-pub fn set_queue_decision(data_dir: &Path, file_name: &str, item: QueueDecision, expected_token: &str) -> Result<String, String> {
-    set_queue_decision_with(data_dir, file_name, item, expected_token, |from, to| fs::rename(from, to))
+pub fn set_queue_decision(
+    data_dir: &Path,
+    file_name: &str,
+    item: QueueDecision,
+    expected_token: &str,
+) -> Result<String, String> {
+    set_queue_decision_with(data_dir, file_name, item, expected_token, |from, to| {
+        fs::rename(from, to)
+    })
 }
 
-fn set_queue_decision_with(data_dir: &Path, file_name: &str, item: QueueDecision, expected_token: &str, rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Result<String, String> {
-    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
-    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") { return Err("Invalid file name".into()); }
+fn set_queue_decision_with(
+    data_dir: &Path,
+    file_name: &str,
+    item: QueueDecision,
+    expected_token: &str,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<String, String> {
+    let _guard = QUEUE_DECISIONS_LOCK
+        .lock()
+        .map_err(|error| error.to_string())?;
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return Err("Invalid file name".into());
+    }
     let cache_path = data_dir.join("subtitles").join(file_name);
     let raw = fs::read(&cache_path).map_err(|error| error.to_string())?;
-    if cache_token(&raw) != expected_token { return Err("Item changed; reload the review".into()); }
+    if cache_token(&raw) != expected_token {
+        return Err("Item changed; reload the review".into());
+    }
     let bundle: SubtitleBundle = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
     if bundle.partial || !queue_item_matches(&bundle, &item) {
         return Err("Item changed; reload the review".into());
     }
-    if !(item.decision.is_empty() || item.decision == "deferred" || (item.source != "ocr" && matches!(item.decision.as_str(), "accepted" | "kept"))) {
+    if !(item.decision.is_empty()
+        || item.decision == "deferred"
+        || (item.source != "ocr" && matches!(item.decision.as_str(), "accepted" | "kept")))
+    {
         return Err("Invalid queue decision".into());
     }
     let mut document: Value = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
     let array = queue_array(&document, &item.source).ok_or("Item changed; reload the review")?;
     let mut items = read_queue_decisions(data_dir, file_name)?;
     let existing = queue_id(&document, &item);
-    if array[item.index].get("queueIdentity").is_some() && existing.as_ref().and_then(|id| uuid::Uuid::parse_str(id).ok()).is_none() {
+    if array[item.index].get("queueIdentity").is_some()
+        && existing
+            .as_ref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .is_none()
+    {
         return Err("Invalid queue identity".into());
     }
-    if existing.is_none() && (0..array.len()).filter(|index| { let mut candidate = item.clone(); candidate.index = *index; queue_item_matches(&bundle, &candidate) }).count() != 1 {
+    if existing.is_none()
+        && (0..array.len())
+            .filter(|index| {
+                let mut candidate = item.clone();
+                candidate.index = *index;
+                queue_item_matches(&bundle, &candidate)
+            })
+            .count()
+            != 1
+    {
         return Err("Ambiguous item; reload the review".into());
     }
     let valid_id = existing.as_ref().filter(|id| {
-        array.iter().filter(|cue| cue.get("queueIdentity").and_then(Value::as_str) == Some(id.as_str())).count() == 1
-            && items.iter().filter(|entry| entry.item.source == item.source && entry.identity.as_ref() == Some(*id)).count() <= 1
-            && !items.iter().any(|entry| entry.identity.as_ref() == Some(*id) && entry.item.source == item.source && (entry.bundle_source.as_deref() != Some(bundle.source.as_str()) || entry.item.start_ms != item.start_ms || entry.item.end_ms != item.end_ms || entry.item.original != item.original))
+        array
+            .iter()
+            .filter(|cue| cue.get("queueIdentity").and_then(Value::as_str) == Some(id.as_str()))
+            .count()
+            == 1
+            && items
+                .iter()
+                .filter(|entry| {
+                    entry.item.source == item.source && entry.identity.as_ref() == Some(*id)
+                })
+                .count()
+                <= 1
+            && !items.iter().any(|entry| {
+                entry.identity.as_ref() == Some(*id)
+                    && entry.item.source == item.source
+                    && (entry.bundle_source.as_deref() != Some(bundle.source.as_str())
+                        || entry.item.start_ms != item.start_ms
+                        || entry.item.end_ms != item.end_ms
+                        || entry.item.original != item.original)
+            })
     });
-    if existing.is_some() && valid_id.is_none() { return Err("Ambiguous item; reload the review".into()); }
-    let identity = valid_id.cloned().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if existing.is_some() && valid_id.is_none() {
+        return Err("Ambiguous item; reload the review".into());
+    }
+    let identity = valid_id
+        .cloned()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut updated_raw = raw.clone();
     if existing.as_ref() != Some(&identity) {
-        let field = if item.source == "sign" { "signs" } else { "cues" };
-        document[field][item.index].as_object_mut().ok_or("Invalid cue")?.insert("queueIdentity".into(), json!(identity));
+        let field = if item.source == "sign" {
+            "signs"
+        } else {
+            "cues"
+        };
+        document[field][item.index]
+            .as_object_mut()
+            .ok_or("Invalid cue")?
+            .insert("queueIdentity".into(), json!(identity));
         updated_raw = serde_json::to_vec(&document).map_err(|error| error.to_string())?;
     }
-    items.retain(|entry| !(entry.item.source == item.source && entry.identity.as_deref() == Some(identity.as_str())));
-    if !item.decision.is_empty() { items.push(StoredQueueDecision { item, identity: Some(identity), bundle_source: Some(bundle.source), extra: BTreeMap::new() }); }
+    items.retain(|entry| {
+        !(entry.item.source == item.source && entry.identity.as_deref() == Some(identity.as_str()))
+    });
+    if !item.decision.is_empty() {
+        items.push(StoredQueueDecision {
+            item,
+            identity: Some(identity),
+            bundle_source: Some(bundle.source),
+            extra: BTreeMap::new(),
+        });
+    }
     let path = queue_decisions_path(data_dir, file_name);
-    fs::create_dir_all(path.parent().ok_or("Invalid review directory")?).map_err(|error| error.to_string())?;
+    fs::create_dir_all(path.parent().ok_or("Invalid review directory")?)
+        .map_err(|error| error.to_string())?;
     let sidecar = serde_json::to_vec(&items).map_err(|error| error.to_string())?;
-    if updated_raw != raw { atomic_cache_write(&cache_path, &updated_raw)?; }
+    if updated_raw != raw {
+        atomic_cache_write(&cache_path, &updated_raw)?;
+    }
     let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = fs::write(&temp, sidecar).and_then(|_| rename(&temp, &path));
     if let Err(error) = result {
         let _ = fs::remove_file(temp);
-        if updated_raw != raw { atomic_cache_write(&cache_path, &raw).map_err(|rollback| format!("{error}; cache rollback failed: {rollback}"))?; }
+        if updated_raw != raw {
+            atomic_cache_write(&cache_path, &raw)
+                .map_err(|rollback| format!("{error}; cache rollback failed: {rollback}"))?;
+        }
         return Err(error.to_string());
     }
     Ok(cache_token(&updated_raw))
@@ -297,7 +514,12 @@ pub fn get_ocr_evidence_image(
         cue.ocr_review
             .as_ref()
             .and_then(|review| review.suggestion.evidence.as_ref())
-            .map(|evidence| evidence.images.iter().any(|image| image.file == evidence_file))
+            .map(|evidence| {
+                evidence
+                    .images
+                    .iter()
+                    .any(|image| image.file == evidence_file)
+            })
             .unwrap_or(false)
     });
     if !registered {
@@ -358,7 +580,9 @@ fn cache_path(data_dir: &Path, video_id: &str, target_lang: &str) -> PathBuf {
 }
 
 fn raw_cache_path(data_dir: &Path, video_id: &str) -> PathBuf {
-    data_dir.join("subtitles").join(format!("{video_id}_raw.json"))
+    data_dir
+        .join("subtitles")
+        .join(format!("{video_id}_raw.json"))
 }
 
 fn source_override_path(data_dir: &Path, video_id: &str) -> PathBuf {
@@ -900,7 +1124,8 @@ fn cleanup_whisper_cues(cues: &mut Vec<SubtitleCue>) {
             let mut j = i + 1;
             while j < cleaned.len() && is_hallucination_token(&cleaned[j].original) {
                 let core_j = strip_hallucination_punct(&cleaned[j].original);
-                let both_digits = i_digits && !core_j.is_empty() && core_j.chars().all(|c| c.is_ascii_digit());
+                let both_digits =
+                    i_digits && !core_j.is_empty() && core_j.chars().all(|c| c.is_ascii_digit());
                 if core_j == core_i || both_digits {
                     j += 1;
                 } else {
@@ -1044,7 +1269,14 @@ async fn translate_indexed_subset(
     strict_retry: bool,
     memory: Option<&mut TranslationMemory>,
 ) -> Result<Vec<(usize, String)>, String> {
-    let prompt = build_translation_prompt(cfg, items, prev_context, title, strict_retry, memory.is_some());
+    let prompt = build_translation_prompt(
+        cfg,
+        items,
+        prev_context,
+        title,
+        strict_retry,
+        memory.is_some(),
+    );
     let reply = call_llm(cfg, &prompt).await?;
     let trimmed = reply.trim();
     if let (Some(obj_start), Some(obj_end)) = (trimmed.find('{'), trimmed.rfind('}')) {
@@ -1061,7 +1293,11 @@ async fn translate_indexed_subset(
                         .into_iter()
                         .filter_map(|it| {
                             let t = strip_speaker_hint_prefix(&it.t);
-                            if t.is_empty() { None } else { Some((it.i, t)) }
+                            if t.is_empty() {
+                                None
+                            } else {
+                                Some((it.i, t))
+                            }
                         })
                         .collect());
                 }
@@ -1075,7 +1311,11 @@ async fn translate_indexed_subset(
                 .into_iter()
                 .filter_map(|it| {
                     let t = it.t.trim().to_string();
-                    if t.is_empty() { None } else { Some((it.i, t)) }
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some((it.i, t))
+                    }
                 })
                 .collect());
         }
@@ -1086,7 +1326,11 @@ async fn translate_indexed_subset(
                     .zip(arr.into_iter())
                     .filter_map(|(it, s)| {
                         let t = s.trim().to_string();
-                        if t.is_empty() { None } else { Some((it.i, t)) }
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some((it.i, t))
+                        }
                     })
                     .collect());
             }
@@ -1125,7 +1369,11 @@ async fn translate_batch_exact(
             let hint = match speaker_hints.and_then(|h| h.get(i)).map(|s| s.as_str()) {
                 Some(h) if !h.is_empty() => h,
                 _ => {
-                    fallback_hint = c.speaker.as_deref().map(speaker_code_to_hint).unwrap_or_default();
+                    fallback_hint = c
+                        .speaker
+                        .as_deref()
+                        .map(speaker_code_to_hint)
+                        .unwrap_or_default();
                     fallback_hint.as_str()
                 }
             };
@@ -1138,7 +1386,9 @@ async fn translate_batch_exact(
         })
         .collect();
 
-    if let Ok(pairs) = translate_indexed_subset(cfg, &items, prev_context, title, false, Some(memory)).await {
+    if let Ok(pairs) =
+        translate_indexed_subset(cfg, &items, prev_context, title, false, Some(memory)).await
+    {
         for (idx, tr) in pairs {
             if idx < batch.len() {
                 batch[idx].translated = tr;
@@ -1146,7 +1396,8 @@ async fn translate_batch_exact(
         }
     } else {
         // Propagate hard API errors (e.g. 429 / auth)
-        let _ = translate_indexed_subset(cfg, &items, prev_context, title, false, Some(memory)).await?;
+        let _ =
+            translate_indexed_subset(cfg, &items, prev_context, title, false, Some(memory)).await?;
     }
 
     for round in 0..2 {
@@ -1166,7 +1417,9 @@ async fn translate_batch_exact(
         let max_chunk = if round == 0 { 15 } else { 8 };
         let chunk_size = missing.len().min(max_chunk).max(1);
         for sub in missing.chunks(chunk_size) {
-            if let Ok(pairs) = translate_indexed_subset(cfg, sub, prev_context, title, true, None).await {
+            if let Ok(pairs) =
+                translate_indexed_subset(cfg, sub, prev_context, title, true, None).await
+            {
                 for (idx, tr) in pairs {
                     if idx < batch.len() && !tr.trim().is_empty() {
                         batch[idx].translated = tr;
@@ -1196,14 +1449,22 @@ async fn translate_cue_batches(
             let end = (start + batch.len()).min(all.len());
             &all[start.min(all.len())..end]
         });
-        translate_batch_exact(latest_cfg, batch, &prev_context, title_opt, memory, hint_slice).await?;
+        translate_batch_exact(
+            latest_cfg,
+            batch,
+            &prev_context,
+            title_opt,
+            memory,
+            hint_slice,
+        )
+        .await?;
         for cue in batch.iter_mut() {
             if cue.translated.is_empty() {
                 cue.translated = cue.original.clone();
             }
             translated_all.push(cue.clone());
         }
-        let partial_bundle = SubtitleBundle {
+        let mut partial_bundle = SubtitleBundle {
             video_id: video_id.to_string(),
             title: if title.trim().is_empty() {
                 video_id.to_string()
@@ -1222,7 +1483,7 @@ async fn translate_cue_batches(
             signs: Vec::new(),
             cues: translated_all.clone(),
         };
-        save_cached_subtitles(data_dir, &partial_bundle);
+        save_cached_subtitles(data_dir, &mut partial_bundle);
     }
     Ok(())
 }
@@ -1303,11 +1564,14 @@ pub fn update_cached_subtitle_cast(
     cast: Option<BTreeMap<String, String>>,
     speaker_overrides: Option<BTreeMap<String, String>>,
 ) -> Result<SubtitleBundle, String> {
-    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
+    let _guard = QUEUE_DECISIONS_LOCK
+        .lock()
+        .map_err(|error| error.to_string())?;
     let path = cache_path(data_dir, video_id, target_lang);
     let raw = fs::read(&path).map_err(|error| error.to_string())?;
     let mut document: Value = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
-    let mut bundle: SubtitleBundle = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
+    let mut bundle: SubtitleBundle =
+        serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
     if let Some(new_cast) = cast {
         bundle.cast = new_cast
             .into_iter()
@@ -1336,11 +1600,23 @@ pub fn update_cached_subtitle_cast(
             })
             .collect();
     }
-    for (field, value) in [("cast", &bundle.cast), ("speakerOverrides", &bundle.speaker_overrides)] {
-        if value.is_empty() { document.as_object_mut().ok_or("Invalid cache")?.remove(field); }
-        else { document[field] = serde_json::to_value(value).map_err(|error| error.to_string())?; }
+    for (field, value) in [
+        ("cast", &bundle.cast),
+        ("speakerOverrides", &bundle.speaker_overrides),
+    ] {
+        if value.is_empty() {
+            document
+                .as_object_mut()
+                .ok_or("Invalid cache")?
+                .remove(field);
+        } else {
+            document[field] = serde_json::to_value(value).map_err(|error| error.to_string())?;
+        }
     }
-    atomic_cache_write(&path, &serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?)?;
+    atomic_cache_write(
+        &path,
+        &serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?,
+    )?;
     Ok(bundle)
 }
 
@@ -1353,8 +1629,11 @@ pub fn load_cached_subtitles(
     serde_json::from_str(&raw).ok()
 }
 
-fn save_cached_subtitles(data_dir: &Path, bundle: &SubtitleBundle) {
-    let Ok(_guard) = QUEUE_DECISIONS_LOCK.lock() else { return; };
+fn save_cached_subtitles(data_dir: &Path, bundle: &mut SubtitleBundle) {
+    let Ok(_guard) = QUEUE_DECISIONS_LOCK.lock() else {
+        return;
+    };
+    crate::ocr::evidence::enforce_budget_for_cues(data_dir, &bundle.video_id, &mut bundle.cues);
     let path = cache_path(data_dir, &bundle.video_id, &bundle.target_lang);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -1406,7 +1685,11 @@ fn parse_vtt_or_srt(content: &str) -> Vec<SubtitleCue> {
     let mut cues: Vec<SubtitleCue> = Vec::new();
     let normalized = content.replace("\r\n", "\n");
     for block in normalized.split("\n\n") {
-        let lines: Vec<&str> = block.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+        let lines: Vec<&str> = block
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
         let Some(arrow_idx) = lines.iter().position(|l| l.contains("-->")) else {
             continue;
         };
@@ -1414,7 +1697,8 @@ fn parse_vtt_or_srt(content: &str) -> Vec<SubtitleCue> {
         let Some((lhs, rhs)) = timing.split_once("-->") else {
             continue;
         };
-        let (Some(start_ms), Some(end_ms)) = (parse_timestamp_ms(lhs), parse_timestamp_ms(rhs)) else {
+        let (Some(start_ms), Some(end_ms)) = (parse_timestamp_ms(lhs), parse_timestamp_ms(rhs))
+        else {
             continue;
         };
         let text = lines[arrow_idx + 1..]
@@ -1698,15 +1982,28 @@ fn select_audio_gaps(
         let has_audio = if let Some(frames) = scores.filter(|frames| !frames.is_empty()) {
             let first = (rel_start / 480).min(frames.len());
             let last = (rel_end / 480).min(frames.len());
-            first == last || frames[first..last].iter()
-                .filter(|frame| frame.male + frame.female >= 0.22).count() >= 5
+            first == last
+                || frames[first..last]
+                    .iter()
+                    .filter(|frame| frame.male + frame.female >= 0.22)
+                    .count()
+                    >= 5
         } else if let Some(samples) = pcm {
             let first = (rel_start * 16).min(samples.len());
             let last = (rel_end * 16).min(samples.len());
-            first == last || samples[first..last].chunks(1600).filter(|frame| {
-                frame.iter().map(|sample| (*sample as f64).powi(2)).sum::<f64>()
-                    / frame.len() as f64 >= 164.0_f64.powi(2)
-            }).count() >= 5
+            first == last
+                || samples[first..last]
+                    .chunks(1600)
+                    .filter(|frame| {
+                        frame
+                            .iter()
+                            .map(|sample| (*sample as f64).powi(2))
+                            .sum::<f64>()
+                            / frame.len() as f64
+                            >= 164.0_f64.powi(2)
+                    })
+                    .count()
+                    >= 5
         } else {
             true
         };
@@ -1720,16 +2017,31 @@ fn select_audio_gaps(
 }
 
 fn filter_gap_cues(cues: &mut Vec<SubtitleCue>, ocr: &[SubtitleCue]) {
-    let han = ocr.iter().flat_map(|c| c.original.chars())
-        .filter(|c| matches!(*c as u32, 0x3400..=0x9fff)).count();
-    let is_hangul = |c: char| matches!(c as u32, 0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7af);
-    let hangul = ocr.iter().flat_map(|c| c.original.chars()).filter(|c| is_hangul(*c)).count();
-    let normalize = |text: &str| text.chars().filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase).collect::<String>();
+    let han = ocr
+        .iter()
+        .flat_map(|c| c.original.chars())
+        .filter(|c| matches!(*c as u32, 0x3400..=0x9fff))
+        .count();
+    let is_hangul =
+        |c: char| matches!(c as u32, 0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7af);
+    let hangul = ocr
+        .iter()
+        .flat_map(|c| c.original.chars())
+        .filter(|c| is_hangul(*c))
+        .count();
+    let normalize = |text: &str| {
+        text.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
     cues.retain(|cue| {
         let text = normalize(&cue.original);
-        let foreign_hangul = han >= 20 && hangul == 0 && !text.is_empty() && text.chars().all(is_hangul);
-        !text.is_empty() && !foreign_hangul && !(han >= 20 && matches!(text.as_str(), "thanksforwatching" | "thankyouforwatching"))
+        let foreign_hangul =
+            han >= 20 && hangul == 0 && !text.is_empty() && text.chars().all(is_hangul);
+        !text.is_empty()
+            && !foreign_hangul
+            && !(han >= 20 && matches!(text.as_str(), "thanksforwatching" | "thankyouforwatching"))
     });
     for ocr_cue in ocr {
         let target: Vec<char> = normalize(&ocr_cue.original).chars().collect();
@@ -1744,11 +2056,18 @@ fn filter_gap_cues(cues: &mut Vec<SubtitleCue>, ocr: &[SubtitleCue]) {
             while start > 0 && cues[start].start_ms.saturating_sub(cues[start - 1].end_ms) <= 500 {
                 start -= 1;
             }
-            let candidate: Vec<char> = cues[start..=end].iter()
-                .flat_map(|c| normalize(&c.original).chars().collect::<Vec<_>>()).collect();
-            if candidate.len() >= 4 && candidate.len() <= target.len()
+            let candidate: Vec<char> = cues[start..=end]
+                .iter()
+                .flat_map(|c| normalize(&c.original).chars().collect::<Vec<_>>())
+                .collect();
+            if candidate.len() >= 4
+                && candidate.len() <= target.len()
                 && target.windows(candidate.len()).any(|window| {
-                    window.iter().zip(&candidate).filter(|(a, b)| a != b).count()
+                    window
+                        .iter()
+                        .zip(&candidate)
+                        .filter(|(a, b)| a != b)
+                        .count()
                         <= usize::from(candidate.len() >= 6)
                 })
             {
@@ -1840,18 +2159,29 @@ async fn postprocess_ocr_segment_audio(
         None
     };
 
-    let pcm = if yamnet_scores.as_ref().map_or(true, |scores| scores.is_empty()) && !gaps.is_empty() {
-        hound::WavReader::open(&seg_wav).ok().and_then(|mut reader| {
-            reader.samples::<i16>().collect::<Result<Vec<_>, _>>().ok()
-        })
+    let pcm = if yamnet_scores
+        .as_ref()
+        .map_or(true, |scores| scores.is_empty())
+        && !gaps.is_empty()
+    {
+        hound::WavReader::open(&seg_wav)
+            .ok()
+            .and_then(|mut reader| reader.samples::<i16>().collect::<Result<Vec<_>, _>>().ok())
     } else {
         None
     };
     let budget_ms = std::env::var("YTCS_GAP_FILL_MAX_SECONDS_PER_SEGMENT")
-        .ok().and_then(|value| value.parse::<u64>().ok())
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
         .map(|seconds| seconds.saturating_mul(1000))
         .unwrap_or(seg_end_ms.saturating_sub(seg_offset_ms));
-    let selected_gaps = select_audio_gaps(&gaps, seg_offset_ms, yamnet_scores.as_deref(), pcm.as_deref(), budget_ms);
+    let selected_gaps = select_audio_gaps(
+        &gaps,
+        seg_offset_ms,
+        yamnet_scores.as_deref(),
+        pcm.as_deref(),
+        budget_ms,
+    );
     if !gaps.is_empty() {
         let duration_ms: u64 = selected_gaps.iter().map(|(start, end)| end - start).sum();
         eprintln!("[gap-fill] segment {seg_idx}: {} candidates, {} selected, {:.1}s audio; cloud billing and latency depend on provider", gaps.len(), selected_gaps.len(), duration_ms as f64 / 1000.0);
@@ -1953,7 +2283,10 @@ async fn postprocess_ocr_segment_audio(
                 let _ = fs::remove_file(&slice_path);
                 cleanup_whisper_cues(&mut gap_cues);
                 filter_gap_cues(&mut gap_cues, seg_cues);
-                eprintln!("[gap-fill] segment {seg_idx} gap {g_idx}: {} cues added", gap_cues.len());
+                eprintln!(
+                    "[gap-fill] segment {seg_idx} gap {g_idx}: {} cues added",
+                    gap_cues.len()
+                );
                 if !gap_cues.is_empty() {
                     used_gap_fill = true;
                     seg_cues.extend(gap_cues);
@@ -1967,7 +2300,9 @@ async fn postprocess_ocr_segment_audio(
 
     let speaker_hints = if want_diarize
         && !seg_cues.is_empty()
-        && crate::diarize::ensure_wespeaker_model(data_dir).await.is_ok()
+        && crate::diarize::ensure_wespeaker_model(data_dir)
+            .await
+            .is_ok()
     {
         match speaker_tracker.diarize_chunk_with_yamnet(
             data_dir,
@@ -2133,8 +2468,13 @@ where
         );
 
         if !seg_signs.is_empty() {
-            translate_signs_and_enrich_glossary(&latest_cfg, &mut seg_signs, title_opt, &mut memory)
-                .await?;
+            translate_signs_and_enrich_glossary(
+                &latest_cfg,
+                &mut seg_signs,
+                title_opt,
+                &mut memory,
+            )
+            .await?;
             signs_all.extend(seg_signs);
         }
 
@@ -2170,7 +2510,7 @@ where
 
             let is_final_seg_and_batch =
                 seg_idx + 1 >= total_segs && (b_idx + 1) * TRANSLATE_BATCH_SIZE >= seg_cues_len;
-            let partial_bundle = SubtitleBundle {
+            let mut partial_bundle = SubtitleBundle {
                 video_id: video_id.to_string(),
                 title: safe_title.clone(),
                 target_lang: latest_cfg.target_lang.clone(),
@@ -2185,12 +2525,12 @@ where
                 signs: signs_all.clone(),
                 cues: translated_all.clone(),
             };
-            save_cached_subtitles(data_dir, &partial_bundle);
+            save_cached_subtitles(data_dir, &mut partial_bundle);
         }
 
         // Even if a segment had only signs and 0 dialogue cues, persist partial bundle
         if seg_cues.is_empty() && !signs_all.is_empty() {
-            let partial_bundle = SubtitleBundle {
+            let mut partial_bundle = SubtitleBundle {
                 video_id: video_id.to_string(),
                 title: safe_title.clone(),
                 target_lang: latest_cfg.target_lang.clone(),
@@ -2205,7 +2545,7 @@ where
                 signs: signs_all.clone(),
                 cues: translated_all.clone(),
             };
-            save_cached_subtitles(data_dir, &partial_bundle);
+            save_cached_subtitles(data_dir, &mut partial_bundle);
         }
 
         // Ensure progress jumps >= 22% right after Segment 0 so Extension immediately renders live!
@@ -2238,6 +2578,7 @@ where
         "hardsub-ocr".to_string()
     };
 
+    crate::ocr::evidence::enforce_budget_for_cues(data_dir, video_id, &mut translated_all);
     Ok(Some(ExtractedRawBundle {
         source: final_src,
         ocr_engine: Some(engine_name),
@@ -2265,8 +2606,8 @@ async fn extract_raw_cues<F>(
 where
     F: Fn(u8, String),
 {
-    let ytdlp = find_binary("yt-dlp", bin_dir)
-        .ok_or_else(|| "yt-dlp is not installed".to_string())?;
+    let ytdlp =
+        find_binary("yt-dlp", bin_dir).ok_or_else(|| "yt-dlp is not installed".to_string())?;
     let force_source = take_source_override(data_dir, video_id);
     let tmp_dir = PathBuf::from(&config.temp_dir).join(format!("sub_{video_id}"));
     let existing_raw = if force_source.is_some() {
@@ -2315,14 +2656,12 @@ where
             .output()
             .await;
 
-        let vtt_file = fs::read_dir(&tmp_dir)
-            .ok()
-            .and_then(|entries| {
-                entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .find(|p| p.extension().and_then(|e| e.to_str()) == Some("vtt"))
-            });
+        let vtt_file = fs::read_dir(&tmp_dir).ok().and_then(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("vtt"))
+        });
 
         if let Some(vtt_path) = vtt_file {
             let raw = fs::read_to_string(&vtt_path).unwrap_or_default();
@@ -2388,7 +2727,9 @@ where
 
     if !config.use_whisper_fallback {
         let _ = fs::remove_dir_all(&tmp_dir);
-        return Err("No YouTube captions found (and whisper.cpp fallback is disabled).".to_string());
+        return Err(
+            "No YouTube captions found (and whisper.cpp fallback is disabled).".to_string(),
+        );
     }
 
     let is_cloud = config.whisper_mode == "cloud";
@@ -2419,7 +2760,11 @@ where
     };
 
     let seg_seconds = if is_cloud { "1200" } else { "1800" };
-    let seg_pattern = tmp_dir.join(if is_cloud { "chunk_%03d.mp3" } else { "chunk_%03d.wav" });
+    let seg_pattern = tmp_dir.join(if is_cloud {
+        "chunk_%03d.mp3"
+    } else {
+        "chunk_%03d.wav"
+    });
 
     if chunk_files.is_empty() {
         let audio_raw = tmp_dir.join("audio.m4a");
@@ -2452,7 +2797,11 @@ where
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(idx) = line.find("[download]") {
                     if let Some(pct_idx) = line[idx + 10..].find('%') {
-                        if let Some(num) = line[idx + 10..idx + 10 + pct_idx].trim().split_whitespace().last() {
+                        if let Some(num) = line[idx + 10..idx + 10 + pct_idx]
+                            .trim()
+                            .split_whitespace()
+                            .last()
+                        {
                             if let Ok(val) = num.parse::<f64>() {
                                 let p = 6 + ((val.clamp(0.0, 100.0) * 0.14) as u8);
                                 on_progress(p, format!("Downloading audio {}%", val.round() as u8));
@@ -2516,7 +2865,10 @@ where
 
             // Fallback: if this video is already saved on Google Drive, extract audio from local stream
             let stream_url = format!("http://127.0.0.1:{}/stream/{}", config.port, video_id);
-            on_progress(15, "YouTube audio blocked, trying Google Drive stream...".to_string());
+            on_progress(
+                15,
+                "YouTube audio blocked, trying Google Drive stream...".to_string(),
+            );
             let mut ff_args = vec![
                 "-y".to_string(),
                 "-i".to_string(),
@@ -2560,7 +2912,10 @@ where
             });
         }
     } else {
-        on_progress(20, "Resuming Whisper from remaining audio chunks...".to_string());
+        on_progress(
+            20,
+            "Resuming Whisper from remaining audio chunks...".to_string(),
+        );
     }
 
     let model_name = if config.whisper_model.is_empty() {
@@ -2592,20 +2947,21 @@ where
         .as_ref()
         .map(|r| r.cues.clone())
         .unwrap_or_default();
-    let existing_partial = load_cached_subtitles(data_dir, video_id, &config.target_lang)
-        .filter(|b| b.partial);
+    let existing_partial =
+        load_cached_subtitles(data_dir, video_id, &config.target_lang).filter(|b| b.partial);
     let mut memory = existing_partial
         .as_ref()
         .map(TranslationMemory::from_bundle)
         .unwrap_or_default();
-    let mut translated_all: Vec<SubtitleCue> = existing_partial
-        .map(|b| b.cues)
-        .unwrap_or_default();
+    let mut translated_all: Vec<SubtitleCue> = existing_partial.map(|b| b.cues).unwrap_or_default();
 
     if translated_all.len() < raw_all.len() {
         let latest_cfg = reload_translation_config(data_dir, config);
         let start_idx = translated_all.len();
-        on_progress(22, "Resuming translation of already transcribed chunk...".to_string());
+        on_progress(
+            22,
+            "Resuming translation of already transcribed chunk...".to_string(),
+        );
         translate_cue_batches(
             &mut raw_all[start_idx..],
             &mut translated_all,
@@ -2640,13 +2996,16 @@ where
         let mode_label = if is_cloud { "Whisper Cloud" } else { "Whisper" };
         on_progress(
             base_pct,
-            format!("{mode_label} chunk {}/{total_chunks} ({base_pct}%)", chunk_idx + 1),
+            format!(
+                "{mode_label} chunk {}/{total_chunks} ({base_pct}%)",
+                chunk_idx + 1
+            ),
         );
         let offset_ms = (chunk_idx as u64) * chunk_ms;
 
         let latest_cfg = reload_translation_config(data_dir, config);
-        let needs_pcm_wav = is_cloud
-            && (config.skip_music_whisper || latest_cfg.use_speaker_diarization);
+        let needs_pcm_wav =
+            is_cloud && (config.skip_music_whisper || latest_cfg.use_speaker_diarization);
         let temp_pcm_wav = if needs_pcm_wav {
             let p = tmp_dir.join(format!("chunk_{chunk_idx:03}_pcm.wav"));
             let ok = Command::new(&ffmpeg)
@@ -2683,10 +3042,7 @@ where
                 let (muted, scores) = tokio::task::spawn_blocking(move || {
                     let mut guard = ys_arc.lock().unwrap_or_else(|e| e.into_inner());
                     crate::yamnet::filter_music_and_singing_wav_with_scores(
-                        &d_dir,
-                        &w_path,
-                        &sens,
-                        &mut guard,
+                        &d_dir, &w_path, &sens, &mut guard,
                     )
                 })
                 .await
@@ -2793,7 +3149,9 @@ where
 
         let latest_cfg = reload_translation_config(data_dir, config);
         let speaker_hints = if latest_cfg.use_speaker_diarization
-            && crate::diarize::ensure_wespeaker_model(data_dir).await.is_ok()
+            && crate::diarize::ensure_wespeaker_model(data_dir)
+                .await
+                .is_ok()
         {
             match speaker_tracker.diarize_chunk_with_yamnet(
                 data_dir,
@@ -2848,7 +3206,10 @@ where
         let tr_pct = 20 + ((((chunk_idx * 75) + 40) / total_chunks.max(1)) as u8).min(78);
         on_progress(
             tr_pct,
-            format!("Translating chunk {}/{total_chunks} ({tr_pct}%)", chunk_idx + 1),
+            format!(
+                "Translating chunk {}/{total_chunks} ({tr_pct}%)",
+                chunk_idx + 1
+            ),
         );
         translate_cue_batches(
             &mut chunk_cues,
@@ -2956,9 +3317,7 @@ async fn call_llm_once(config: &AppConfig, prompt: &str) -> Result<String, Strin
             .map_err(|e| format!("Gemini request failed: {e}"))?;
         let mut status = resp.status();
         let mut body: Value = resp.json().await.map_err(|e| e.to_string())?;
-        if status.as_u16() == 400
-            && body.to_string().to_ascii_lowercase().contains("thinking")
-        {
+        if status.as_u16() == 400 && body.to_string().to_ascii_lowercase().contains("thinking") {
             payload = json!({
                 "contents": [{ "parts": [{ "text": prompt }] }],
                 "generationConfig": { "temperature": 0.3 },
@@ -3035,9 +3394,7 @@ pub async fn list_ai_models(config: &AppConfig) -> Result<Vec<String>, String> {
         if cfg_key.is_empty() {
             return Err("Enter Gemini API Key first".to_string());
         }
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models?key={cfg_key}"
-        );
+        let url = format!("https://generativelanguage.googleapis.com/v1beta/models?key={cfg_key}");
         let resp = client
             .get(&url)
             .send()
@@ -3055,7 +3412,11 @@ pub async fn list_ai_models(config: &AppConfig) -> Result<Vec<String>, String> {
                     .filter(|m| {
                         m["supportedGenerationMethods"]
                             .as_array()
-                            .map(|methods| methods.iter().any(|x| x.as_str() == Some("generateContent")))
+                            .map(|methods| {
+                                methods
+                                    .iter()
+                                    .any(|x| x.as_str() == Some("generateContent"))
+                            })
                             .unwrap_or(false)
                     })
                     .filter_map(|m| m["name"].as_str())
@@ -3118,7 +3479,11 @@ pub async fn resolve_youtube_title_if_missing(video_id: &str, title: String) -> 
     if let Ok(resp) = client.get(&url).send().await {
         if resp.status().is_success() {
             if let Ok(body) = resp.json::<Value>().await {
-                if let Some(t) = body["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(t) = body["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     return t.to_string();
                 }
             }
@@ -3179,8 +3544,16 @@ where
             }
             _ => {
                 on_progress(5, "Checking subtitles & video frames...".to_string());
-                match extract_raw_cues(data_dir, bin_dir, config, url, video_id, title, &on_progress)
-                    .await
+                match extract_raw_cues(
+                    data_dir,
+                    bin_dir,
+                    config,
+                    url,
+                    video_id,
+                    title,
+                    &on_progress,
+                )
+                .await
                 {
                     Ok(ext) => {
                         let _ = fs::remove_file(&bak_path);
@@ -3206,7 +3579,9 @@ where
                         )
                     }
                     Err(err) => {
-                        let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
+                        let _guard = QUEUE_DECISIONS_LOCK
+                            .lock()
+                            .map_err(|error| error.to_string())?;
                         if !target_cache.is_file() && bak_path.is_file() {
                             let _ = fs::rename(&bak_path, &target_cache);
                         }
@@ -3222,7 +3597,7 @@ where
     let already_done = cues.iter().all(|c| !c.translated.is_empty())
         && signs.iter().all(|s| !s.translated.is_empty());
     if already_done && (!cues.is_empty() || !signs.is_empty()) {
-        let bundle = SubtitleBundle {
+        let mut bundle = SubtitleBundle {
             video_id: video_id.to_string(),
             title: title.to_string(),
             target_lang: latest_cfg.target_lang.clone(),
@@ -3237,7 +3612,7 @@ where
             signs,
             cues,
         };
-        save_cached_subtitles(data_dir, &bundle);
+        save_cached_subtitles(data_dir, &mut bundle);
         let _ = fs::remove_file(raw_cache_path(data_dir, video_id));
         return Ok(bundle);
     }
@@ -3250,9 +3625,7 @@ where
             signs = b.signs.clone();
         }
     }
-    let mut translated_all: Vec<SubtitleCue> = existing_partial
-        .map(|b| b.cues)
-        .unwrap_or_default();
+    let mut translated_all: Vec<SubtitleCue> = existing_partial.map(|b| b.cues).unwrap_or_default();
 
     let mut memory = extracted_memory;
 
@@ -3260,7 +3633,10 @@ where
     if signs.iter().any(|s| s.translated.is_empty()) {
         on_progress(
             53,
-            format!("Translating {} on-screen signs & character names...", signs.len()),
+            format!(
+                "Translating {} on-screen signs & character names...",
+                signs.len()
+            ),
         );
         translate_signs_and_enrich_glossary(&latest_cfg, &mut signs, Some(title), &mut memory)
             .await?;
@@ -3279,7 +3655,15 @@ where
             format!("Translating batch {}/{total_batches} ({pct}%)", b_idx + 1),
         );
         let prev_context = build_prev_context(&translated_all, &memory);
-        translate_batch_exact(&latest_cfg, chunk, &prev_context, Some(title), &mut memory, None).await?;
+        translate_batch_exact(
+            &latest_cfg,
+            chunk,
+            &prev_context,
+            Some(title),
+            &mut memory,
+            None,
+        )
+        .await?;
         for cue in chunk.iter_mut() {
             if cue.translated.is_empty() {
                 cue.translated = cue.original.clone();
@@ -3289,7 +3673,7 @@ where
 
         // Persist progressive partial subtitles after every batch so playback & resume work seamlessly
         let is_last = translated_all.len() >= total_cues;
-        let partial_bundle = SubtitleBundle {
+        let mut partial_bundle = SubtitleBundle {
             video_id: video_id.to_string(),
             title: title.to_string(),
             target_lang: latest_cfg.target_lang.clone(),
@@ -3304,10 +3688,10 @@ where
             signs: signs.clone(),
             cues: translated_all.clone(),
         };
-        save_cached_subtitles(data_dir, &partial_bundle);
+        save_cached_subtitles(data_dir, &mut partial_bundle);
     }
 
-    let bundle = SubtitleBundle {
+    let mut bundle = SubtitleBundle {
         video_id: video_id.to_string(),
         title: title.to_string(),
         target_lang: latest_cfg.target_lang.clone(),
@@ -3322,7 +3706,7 @@ where
         signs,
         cues: translated_all,
     };
-    save_cached_subtitles(data_dir, &bundle);
+    save_cached_subtitles(data_dir, &mut bundle);
     let _ = fs::remove_file(raw_cache_path(data_dir, video_id));
     Ok(bundle)
 }
@@ -3371,7 +3755,9 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
 }
 
 pub fn delete_cached_subtitle(data_dir: &Path, file_name: &str) -> Result<(), String> {
-    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
+    let _guard = QUEUE_DECISIONS_LOCK
+        .lock()
+        .map_err(|error| error.to_string())?;
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
     }
@@ -3392,7 +3778,9 @@ pub fn prepare_retranslate_from_cache(
     data_dir: &Path,
     file_name: &str,
 ) -> Result<(String, String), String> {
-    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
+    let _guard = QUEUE_DECISIONS_LOCK
+        .lock()
+        .map_err(|error| error.to_string())?;
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
     }
@@ -3444,7 +3832,9 @@ pub fn prepare_rewhisper_from_cache(
     data_dir: &Path,
     file_name: &str,
 ) -> Result<(String, String), String> {
-    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
+    let _guard = QUEUE_DECISIONS_LOCK
+        .lock()
+        .map_err(|error| error.to_string())?;
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
     }
@@ -3465,7 +3855,9 @@ pub fn prepare_reocr_from_cache(
     data_dir: &Path,
     file_name: &str,
 ) -> Result<(String, String), String> {
-    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
+    let _guard = QUEUE_DECISIONS_LOCK
+        .lock()
+        .map_err(|error| error.to_string())?;
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
     }
@@ -3644,21 +4036,42 @@ pub fn write_srt_file_with_mode(
                 if kind == Some(&SuggestionKind::Sign) {
                     entries.push((cue.start_ms, cue.end_ms, &cue.original));
                 }
-            } else if !matches!(kind, Some(SuggestionKind::Background | SuggestionKind::Sign)) {
-                let text = accepted.and_then(|review| {
-                    (review.suggestion.kind == SuggestionKind::Trim)
-                        .then_some(review.suggestion.keep.as_deref()).flatten()
-                        .filter(|text| review.suggestion.stable_frames >= 2 && crate::ocr::suggestion::han_count(text) > 3 && cue.original.contains(text))
-                }).unwrap_or(&cue.original);
+            } else if !matches!(
+                kind,
+                Some(SuggestionKind::Background | SuggestionKind::Sign)
+            ) {
+                let text = accepted
+                    .and_then(|review| {
+                        (review.suggestion.kind == SuggestionKind::Trim)
+                            .then_some(review.suggestion.keep.as_deref())
+                            .flatten()
+                            .filter(|text| {
+                                review.suggestion.stable_frames >= 2
+                                    && crate::ocr::suggestion::han_count(text) > 3
+                                    && cue.original.contains(text)
+                            })
+                    })
+                    .unwrap_or(&cue.original);
                 entries.push((cue.start_ms, cue.end_ms, text));
             }
         }
         if mode == "signs" {
-            entries.extend(bundle.signs.iter().map(|sign| (sign.start_ms, sign.end_ms, sign.original.as_str())));
+            entries.extend(
+                bundle
+                    .signs
+                    .iter()
+                    .map(|sign| (sign.start_ms, sign.end_ms, sign.original.as_str())),
+            );
         }
         entries.sort_by_key(|entry| entry.0);
         for (index, (start, end, text)) in entries.iter().enumerate() {
-            out.push_str(&format!("{}\n{} --> {}\n{}\n\n", index + 1, format_srt_time(*start), format_srt_time(*end), text));
+            out.push_str(&format!(
+                "{}\n{} --> {}\n{}\n\n",
+                index + 1,
+                format_srt_time(*start),
+                format_srt_time(*end),
+                text
+            ));
         }
         return fs::write(dest, out).map_err(|error| error.to_string());
     }
@@ -3769,19 +4182,70 @@ pub async fn restore_subtitles_from_cloud(
 mod tests {
     use super::*;
 
-    fn set_queue_decision(data_dir: &Path, file_name: &str, item: QueueDecision) -> Result<String, String> {
-        let raw = fs::read(data_dir.join("subtitles").join(file_name)).map_err(|error| error.to_string())?;
+    fn set_queue_decision(
+        data_dir: &Path,
+        file_name: &str,
+        item: QueueDecision,
+    ) -> Result<String, String> {
+        let raw = fs::read(data_dir.join("subtitles").join(file_name))
+            .map_err(|error| error.to_string())?;
         super::set_queue_decision(data_dir, file_name, item, &cache_token(&raw))
     }
 
-    fn set_cached_ocr_decision(data_dir: &Path, file_name: &str, cue_index: usize, start: u64, original: &str, decision: Option<OcrDecision>) -> Result<String, String> {
-        let raw = fs::read(data_dir.join("subtitles").join(file_name)).map_err(|error| error.to_string())?;
-        super::set_cached_ocr_decision(data_dir, file_name, cue_index, start, original, &cache_token(&raw), decision)
+    fn set_cached_ocr_decision(
+        data_dir: &Path,
+        file_name: &str,
+        cue_index: usize,
+        start: u64,
+        original: &str,
+        decision: Option<OcrDecision>,
+    ) -> Result<String, String> {
+        let raw = fs::read(data_dir.join("subtitles").join(file_name))
+            .map_err(|error| error.to_string())?;
+        super::set_cached_ocr_decision(
+            data_dir,
+            file_name,
+            cue_index,
+            start,
+            original,
+            &cache_token(&raw),
+            decision,
+        )
+    }
+
+    #[test]
+    fn queue_scope_only_accepts_trim_and_uncertain() {
+        let bundle: SubtitleBundle = serde_json::from_value(json!({
+            "videoId": "fixture",
+            "targetLang": "vi",
+            "source": "hardsub-ocr",
+            "cues": [
+                {"startMs": 0, "endMs": 1, "original": "keep", "translated": "", "ocrReview": {"suggestion": {"kind": "keep", "keep": null, "locked": false, "stableFrames": 0, "reason": ""}}},
+                {"startMs": 1, "endMs": 2, "original": "trim", "translated": "", "ocrReview": {"suggestion": {"kind": "trim", "keep": "trim", "locked": false, "stableFrames": 2, "reason": ""}}},
+                {"startMs": 2, "endMs": 3, "original": "uncertain", "translated": "", "ocrReview": {"suggestion": {"kind": "uncertain", "keep": null, "locked": false, "stableFrames": 0, "reason": ""}}},
+                {"startMs": 3, "endMs": 4, "original": "background", "translated": "", "ocrReview": {"suggestion": {"kind": "background", "keep": null, "locked": false, "stableFrames": 0, "reason": ""}}}
+            ]
+        })).unwrap();
+        let item = |index: usize, original: &str| QueueDecision {
+            source: "ocr".into(),
+            index,
+            start_ms: index as u64,
+            end_ms: index as u64 + 1,
+            original: original.into(),
+            decision: "deferred".into(),
+        };
+        assert!(!queue_item_matches(&bundle, &item(0, "keep")));
+        assert!(queue_item_matches(&bundle, &item(1, "trim")));
+        assert!(queue_item_matches(&bundle, &item(2, "uncertain")));
+        assert!(!queue_item_matches(&bundle, &item(3, "background")));
     }
 
     #[test]
     fn queue_snapshot_stale_writer_and_rollback() {
-        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(format!("queue-snapshot-{}", uuid::Uuid::new_v4()));
+        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("queue-snapshot-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("subtitles")).unwrap();
         let path = cache_path(&root, "fixture", "vi");
         let file_name = path.file_name().unwrap().to_str().unwrap();
@@ -3790,21 +4254,51 @@ mod tests {
         let snap = get_queue_snapshot(&root, file_name).unwrap();
         let token = snap["token"].as_str().unwrap();
         let identity = snap["bundle"]["cues"][0]["queueIdentity"].clone();
-        let item = QueueDecision { source:"proposal".into(), index:0, start_ms:1, end_ms:2, original:"one".into(), decision:"deferred".into() };
+        let item = QueueDecision {
+            source: "proposal".into(),
+            index: 0,
+            start_ms: 1,
+            end_ms: 2,
+            original: "one".into(),
+            decision: "deferred".into(),
+        };
         let new_token = super::set_queue_decision(&root, file_name, item.clone(), token).unwrap();
-        update_cached_subtitle_cast(&root, "fixture", "vi", Some(BTreeMap::from([("name".into(), "value".into())])), None).unwrap();
+        update_cached_subtitle_cast(
+            &root,
+            "fixture",
+            "vi",
+            Some(BTreeMap::from([("name".into(), "value".into())])),
+            None,
+        )
+        .unwrap();
         let document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(document["cues"][0]["queueIdentity"], identity);
         assert_eq!(document["cues"][0]["unknown"], true);
         assert_eq!(document["unknown"], 7);
-        assert_eq!(get_queue_snapshot(&root, file_name).unwrap()["decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            get_queue_snapshot(&root, file_name).unwrap()["decisions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(super::set_queue_decision(&root, file_name, item.clone(), &new_token).is_err());
         let snap = get_queue_snapshot(&root, file_name).unwrap();
         let stale = snap["token"].as_str().unwrap();
-        let mut reordered = document.clone(); reordered["cues"].as_array_mut().unwrap().swap(0, 1);
+        let mut reordered = document.clone();
+        reordered["cues"].as_array_mut().unwrap().swap(0, 1);
         fs::write(&path, serde_json::to_vec(&reordered).unwrap()).unwrap();
         assert!(super::set_queue_decision(&root, file_name, item.clone(), stale).is_err());
-        assert!(super::set_cached_ocr_decision(&root, file_name, 0, 1, "one", stale, Some(OcrDecision::Kept)).is_err());
+        assert!(super::set_cached_ocr_decision(
+            &root,
+            file_name,
+            0,
+            1,
+            "one",
+            stale,
+            Some(OcrDecision::Kept)
+        )
+        .is_err());
         reordered["cues"][0] = cue("one");
         reordered["cues"][1] = cue("two");
         fs::write(&path, serde_json::to_vec(&reordered).unwrap()).unwrap();
@@ -3812,35 +4306,74 @@ mod tests {
         let before = fs::read(&path).unwrap();
         let sidecar = fs::read(queue_decisions_path(&root, file_name)).unwrap();
         let injected = std::cell::Cell::new(false);
-        let result = set_queue_decision_with(&root, file_name, item, &cache_token(&before), |_, _| { injected.set(true); Err(std::io::Error::other("injected rename failure")) });
+        let result =
+            set_queue_decision_with(&root, file_name, item, &cache_token(&before), |_, _| {
+                injected.set(true);
+                Err(std::io::Error::other("injected rename failure"))
+            });
         assert!(result.is_err());
         assert!(injected.get());
         assert_eq!(fs::read(&path).unwrap(), before);
-        assert_eq!(fs::read(queue_decisions_path(&root, file_name)).unwrap(), sidecar);
+        assert_eq!(
+            fs::read(queue_decisions_path(&root, file_name)).unwrap(),
+            sidecar
+        );
         let old = get_queue_snapshot(&root, file_name).unwrap();
         let mut rerun = old["bundle"].clone();
-        for cue in rerun["cues"].as_array_mut().unwrap() { cue.as_object_mut().unwrap().remove("queueIdentity"); }
+        for cue in rerun["cues"].as_array_mut().unwrap() {
+            cue.as_object_mut().unwrap().remove("queueIdentity");
+        }
         fs::write(&path, serde_json::to_vec(&rerun).unwrap()).unwrap();
-        let old_item = QueueDecision { source:"proposal".into(), index:0, start_ms:1, end_ms:2, original:"one".into(), decision:"deferred".into() };
-        assert!(super::set_queue_decision(&root, file_name, old_item, old["token"].as_str().unwrap()).is_err());
-        assert!(get_queue_snapshot(&root, file_name).unwrap()["decisions"].as_array().unwrap().is_empty());
+        let old_item = QueueDecision {
+            source: "proposal".into(),
+            index: 0,
+            start_ms: 1,
+            end_ms: 2,
+            original: "one".into(),
+            decision: "deferred".into(),
+        };
+        assert!(super::set_queue_decision(
+            &root,
+            file_name,
+            old_item,
+            old["token"].as_str().unwrap()
+        )
+        .is_err());
+        assert!(get_queue_snapshot(&root, file_name).unwrap()["decisions"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn queue_decisions_preserve_cache_and_export() {
-        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(format!("queue-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("queue-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("subtitles")).unwrap();
         let path = root.join("subtitles/fixture.json");
         let source = json!({"videoId":"fixture","targetLang":"vi","source":"hardsub-ocr","signs":[{"startMs":1,"endMs":2,"original":"same","translated":"","xPct":0.0,"yPct":0.0,"wPct":1.0,"hPct":1.0,"fgHex":"#fff","bgHex":"#000","solidPlate":false,"fontStyle":""}],"cues":[{"startMs":1,"endMs":2,"original":"same","translated":"","ocrReview":{"suggestion":{"kind":"sign","keep":null,"locked":false,"stableFrames":0,"reason":""}}}]}).to_string();
         fs::write(&path, &source).unwrap();
         let bundle = get_cached_ocr_review(&root, "fixture.json").unwrap();
-        let before = root.join("before.srt"); let after = root.join("after.srt");
+        let before = root.join("before.srt");
+        let after = root.join("after.srt");
         write_srt_file_with_mode(&bundle, &before, "signs").unwrap();
-        assert!(get_queue_decisions(&root, "fixture.json").unwrap().is_empty());
-        let mut item = QueueDecision { source: "sign".into(), index: 0, start_ms: 1, end_ms: 2, original: "same".into(), decision: "kept".into() };
+        assert!(get_queue_decisions(&root, "fixture.json")
+            .unwrap()
+            .is_empty());
+        let mut item = QueueDecision {
+            source: "sign".into(),
+            index: 0,
+            start_ms: 1,
+            end_ms: 2,
+            original: "same".into(),
+            decision: "kept".into(),
+        };
         set_queue_decision(&root, "fixture.json", item.clone()).unwrap();
-        item.source = "proposal".into(); item.decision = "deferred".into();
+        item.source = "proposal".into();
+        item.decision = "deferred".into();
         set_queue_decision(&root, "fixture.json", item.clone()).unwrap();
         assert_eq!(get_queue_decisions(&root, "fixture.json").unwrap().len(), 2);
         item.original = "changed".into();
@@ -3849,57 +4382,108 @@ mod tests {
         let mut altered: Value = serde_json::from_slice(&saved).unwrap();
         altered["signs"][0]["original"] = json!("changed");
         fs::write(&path, serde_json::to_vec(&altered).unwrap()).unwrap();
-        assert!(set_queue_decision(&root, "fixture.json", QueueDecision { source: "sign".into(), index: 0, start_ms: 1, end_ms: 2, original: "changed".into(), decision: "accepted".into() }).is_err());
+        assert!(set_queue_decision(
+            &root,
+            "fixture.json",
+            QueueDecision {
+                source: "sign".into(),
+                index: 0,
+                start_ms: 1,
+                end_ms: 2,
+                original: "changed".into(),
+                decision: "accepted".into()
+            }
+        )
+        .is_err());
         fs::write(&path, &saved).unwrap();
-        assert!(get_queue_decisions(&root, "fixture.json").unwrap().iter().any(|entry| entry.source == "sign" && entry.decision == "kept"));
+        assert!(get_queue_decisions(&root, "fixture.json")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.source == "sign" && entry.decision == "kept"));
         let mut restored: Value = serde_json::from_slice(&saved).unwrap();
-        restored["signs"][0].as_object_mut().unwrap().remove("queueIdentity");
-        restored["cues"][0].as_object_mut().unwrap().remove("queueIdentity");
+        restored["signs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("queueIdentity");
+        restored["cues"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("queueIdentity");
         assert_eq!(restored, serde_json::from_str::<Value>(&source).unwrap());
-        write_srt_file_with_mode(&get_cached_ocr_review(&root, "fixture.json").unwrap(), &after, "signs").unwrap();
+        write_srt_file_with_mode(
+            &get_cached_ocr_review(&root, "fixture.json").unwrap(),
+            &after,
+            "signs",
+        )
+        .unwrap();
         assert_eq!(fs::read(before).unwrap(), fs::read(after).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn queue_identity_reorder_reuse_duplicate_legacy_reload_failure() {
-        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(format!("queue-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("queue-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("subtitles")).unwrap();
         let path = root.join("subtitles/fixture.json");
         let cue = |text: &str| json!({"startMs":1,"endMs":2,"original":text,"translated":"","unknown":{"keep":true},"ocrReview":{"suggestion":{"kind":"sign","keep":null,"locked":false,"stableFrames":0,"reason":""}}});
         let mut document = json!({"videoId":"fixture","targetLang":"vi","source":"hardsub-ocr","unknown":42,"cues":[cue("one"),cue("two")]});
         fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-        let item = QueueDecision { source: "proposal".into(), index: 0, start_ms: 1, end_ms: 2, original: "one".into(), decision: "deferred".into() };
+        let item = QueueDecision {
+            source: "proposal".into(),
+            index: 0,
+            start_ms: 1,
+            end_ms: 2,
+            original: "one".into(),
+            decision: "deferred".into(),
+        };
         let sidecar = queue_decisions_path(&root, "fixture.json");
         fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
         fs::write(&sidecar, serde_json::to_vec(&vec![item.clone()]).unwrap()).unwrap();
-        assert!(get_queue_decisions(&root, "fixture.json").unwrap().is_empty());
+        assert!(get_queue_decisions(&root, "fixture.json")
+            .unwrap()
+            .is_empty());
         let snapshot = get_queue_snapshot(&root, "fixture.json").unwrap();
         assert_eq!(snapshot["unresolved"], 1);
         assert!(snapshot["decisions"].as_array().unwrap().is_empty());
         set_queue_decision(&root, "fixture.json", item.clone()).unwrap();
-        assert_eq!(read_queue_decisions(&root, "fixture.json").unwrap().len(), 2);
+        assert_eq!(
+            read_queue_decisions(&root, "fixture.json").unwrap().len(),
+            2
+        );
         document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         document["source"] = json!("hardsub-ocr+whisper");
         fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-        assert!(get_queue_decisions(&root, "fixture.json").unwrap().is_empty());
+        assert!(get_queue_decisions(&root, "fixture.json")
+            .unwrap()
+            .is_empty());
         document["source"] = json!("hardsub-ocr");
         document["cues"].as_array_mut().unwrap().swap(0, 1);
         fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-        assert_eq!(get_queue_decisions(&root, "fixture.json").unwrap()[0].index, 1);
+        assert_eq!(
+            get_queue_decisions(&root, "fixture.json").unwrap()[0].index,
+            1
+        );
         document["cues"][1]["original"] = json!("changed");
         fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-        assert!(get_queue_decisions(&root, "fixture.json").unwrap().is_empty());
+        assert!(get_queue_decisions(&root, "fixture.json")
+            .unwrap()
+            .is_empty());
         document["cues"][1]["original"] = json!("one");
         document["cues"].as_array_mut().unwrap().push(cue("one"));
         fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
         assert_eq!(get_queue_decisions(&root, "fixture.json").unwrap().len(), 1);
-        let mut moved = item.clone(); moved.index = 1;
+        let mut moved = item.clone();
+        moved.index = 1;
         set_queue_decision(&root, "fixture.json", moved).unwrap();
         document["cues"].as_array_mut().unwrap().pop();
         document["cues"][1] = cue("new");
         fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-        assert!(get_queue_decisions(&root, "fixture.json").unwrap().is_empty());
+        assert!(get_queue_decisions(&root, "fixture.json")
+            .unwrap()
+            .is_empty());
         let records = fs::read(&sidecar).unwrap();
         let failure_root = root.join("failure");
         fs::create_dir_all(failure_root.join("subtitles")).unwrap();
@@ -3914,7 +4498,10 @@ mod tests {
 
     #[test]
     fn queue_duplicate_identity_and_legacy_are_isolated() {
-        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(format!("queue-duplicates-{}", uuid::Uuid::new_v4()));
+        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("queue-duplicates-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("subtitles")).unwrap();
         let path = root.join("subtitles/fixture.json");
         let cue = |text: &str| json!({"startMs":1,"endMs":2,"original":text,"translated":"","ocrReview":{"suggestion":{"kind":"sign","keep":null,"locked":false,"stableFrames":0,"reason":""}}});
@@ -3926,26 +4513,63 @@ mod tests {
         let snapshot = get_queue_snapshot(&root, "fixture.json").unwrap();
         assert_eq!(snapshot["unresolved"], 1);
         assert!(snapshot["decisions"].as_array().unwrap().is_empty());
-        assert_ne!(snapshot["bundle"]["cues"][0]["queueIdentity"], snapshot["bundle"]["cues"][1]["queueIdentity"]);
-        let mut item = QueueDecision { source:"proposal".into(), index:0, start_ms:1, end_ms:2, original:"same".into(), decision:"accepted".into() };
+        assert_ne!(
+            snapshot["bundle"]["cues"][0]["queueIdentity"],
+            snapshot["bundle"]["cues"][1]["queueIdentity"]
+        );
+        let mut item = QueueDecision {
+            source: "proposal".into(),
+            index: 0,
+            start_ms: 1,
+            end_ms: 2,
+            original: "same".into(),
+            decision: "accepted".into(),
+        };
         let token = snapshot["token"].as_str().unwrap();
         let token = super::set_queue_decision(&root, "fixture.json", item.clone(), token).unwrap();
-        item.index = 1; item.decision = "kept".into();
+        item.index = 1;
+        item.decision = "kept".into();
         let token = super::set_queue_decision(&root, "fixture.json", item.clone(), &token).unwrap();
-        item.index = 2; item.original = "other".into(); item.decision = "deferred".into();
+        item.index = 2;
+        item.original = "other".into();
+        item.decision = "deferred".into();
         super::set_queue_decision(&root, "fixture.json", item.clone(), &token).unwrap();
         let reload = get_queue_snapshot(&root, "fixture.json").unwrap();
         assert_eq!(reload["unresolved"], 1);
-        assert_eq!(reload["decisions"].as_array().unwrap().iter().map(|entry| entry["decision"].as_str().unwrap()).collect::<Vec<_>>(), vec!["accepted", "kept", "deferred"]);
-        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&sidecar).unwrap()).unwrap()[0], legacy);
+        assert_eq!(
+            reload["decisions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["decision"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["accepted", "kept", "deferred"]
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&sidecar).unwrap()).unwrap()[0],
+            legacy
+        );
         let mut document = reload["bundle"].clone();
         document["cues"][1]["queueIdentity"] = document["cues"][0]["queueIdentity"].clone();
         fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-        assert!(super::set_queue_decision(&root, "fixture.json", item.clone(), reload["token"].as_str().unwrap()).is_err());
+        assert!(super::set_queue_decision(
+            &root,
+            "fixture.json",
+            item.clone(),
+            reload["token"].as_str().unwrap()
+        )
+        .is_err());
         let duplicate = get_queue_snapshot(&root, "fixture.json").unwrap();
         assert_eq!(duplicate["decisions"].as_array().unwrap().len(), 1);
-        item.index = 0; item.original = "same".into();
-        assert!(super::set_queue_decision(&root, "fixture.json", item, duplicate["token"].as_str().unwrap()).is_err());
+        item.index = 0;
+        item.original = "same".into();
+        assert!(super::set_queue_decision(
+            &root,
+            "fixture.json",
+            item,
+            duplicate["token"].as_str().unwrap()
+        )
+        .is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3954,17 +4578,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ytcs-retry-config-{}", uuid::Uuid::new_v4()));
         let mut config = AppConfig::default();
         config.retry_target_lang = Some("Japanese".into());
-        assert_eq!(reload_translation_config(&dir, &config).target_lang, "Japanese");
+        assert_eq!(
+            reload_translation_config(&dir, &config).target_lang,
+            "Japanese"
+        );
         config.retry_target_lang = None;
-        assert_eq!(reload_translation_config(&dir, &config).target_lang, AppConfig::default().target_lang);
+        assert_eq!(
+            reload_translation_config(&dir, &config).target_lang,
+            AppConfig::default().target_lang
+        );
     }
 
     #[test]
     fn ocr_review_cache_is_backward_compatible_and_preserves_text() {
-        let legacy = r#"{"startMs":0,"endMs":1000,"original":"噪声完整字幕内容","translated":"Bản dịch"}"#;
+        let legacy =
+            r#"{"startMs":0,"endMs":1000,"original":"噪声完整字幕内容","translated":"Bản dịch"}"#;
         let mut cue: SubtitleCue = serde_json::from_str(legacy).unwrap();
         assert!(cue.ocr_review.is_none());
-        assert!(serde_json::to_value(&cue).unwrap().get("ocrReview").is_none());
+        assert!(serde_json::to_value(&cue)
+            .unwrap()
+            .get("ocrReview")
+            .is_none());
         let original = cue.original.clone();
         let translated = cue.translated.clone();
         cue.ocr_review = Some(OcrReview {
@@ -3979,7 +4613,8 @@ mod tests {
             decision: None,
         });
         cue.set_ocr_decision(Some(OcrDecision::Accepted)).unwrap();
-        let roundtrip: SubtitleCue = serde_json::from_str(&serde_json::to_string(&cue).unwrap()).unwrap();
+        let roundtrip: SubtitleCue =
+            serde_json::from_str(&serde_json::to_string(&cue).unwrap()).unwrap();
         assert_eq!(roundtrip.original, original);
         assert_eq!(roundtrip.translated, translated);
         assert_eq!(roundtrip.ocr_review, cue.ocr_review);
@@ -3992,7 +4627,9 @@ mod tests {
 
     #[test]
     fn ocr_review_persists_decision_and_rejects_stale_cues() {
-        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
             .join(format!("ocr-review-test-{}", uuid::Uuid::new_v4()));
         let dir = root.join("subtitles");
         fs::create_dir_all(&dir).unwrap();
@@ -4002,26 +4639,51 @@ mod tests {
             "ocrReview":{"suggestion":{"kind":"trim","keep":"完整字幕内容","locked":false,"stableFrames":2,"reason":"lặp"}}
         }]});
         fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-        assert!(set_cached_ocr_decision(&root, "fixture.json", 0, 1, "噪声完整字幕内容", Some(OcrDecision::Accepted)).is_err());
-        set_cached_ocr_decision(&root, "fixture.json", 0, 0, "噪声完整字幕内容", Some(OcrDecision::Accepted)).unwrap();
+        assert!(set_cached_ocr_decision(
+            &root,
+            "fixture.json",
+            0,
+            1,
+            "噪声完整字幕内容",
+            Some(OcrDecision::Accepted)
+        )
+        .is_err());
+        set_cached_ocr_decision(
+            &root,
+            "fixture.json",
+            0,
+            0,
+            "噪声完整字幕内容",
+            Some(OcrDecision::Accepted),
+        )
+        .unwrap();
         let preserved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(preserved["futureField"]["keep"], true);
         let bundle: SubtitleBundle = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(bundle.cues[0].original, "噪声完整字幕内容");
         assert_eq!(bundle.cues[0].translated, "Bản dịch");
-        assert_eq!(bundle.cues[0].ocr_review.as_ref().unwrap().decision, Some(OcrDecision::Accepted));
+        assert_eq!(
+            bundle.cues[0].ocr_review.as_ref().unwrap().decision,
+            Some(OcrDecision::Accepted)
+        );
         let reviewed = root.join("reviewed.srt");
         let original = root.join("original.srt");
         write_srt_file_with_mode(&bundle, &reviewed, "reviewed").unwrap();
         write_srt_file_with_mode(&bundle, &original, "original").unwrap();
-        assert!(fs::read_to_string(&reviewed).unwrap().contains("完整字幕内容"));
+        assert!(fs::read_to_string(&reviewed)
+            .unwrap()
+            .contains("完整字幕内容"));
         assert!(!fs::read_to_string(&reviewed).unwrap().contains("噪声"));
-        assert!(fs::read_to_string(&original).unwrap().contains("噪声完整字幕内容"));
+        assert!(fs::read_to_string(&original)
+            .unwrap()
+            .contains("噪声完整字幕内容"));
         set_cached_ocr_decision(&root, "fixture.json", 0, 0, "噪声完整字幕内容", None).unwrap();
         let undone = get_cached_ocr_review(&root, "fixture.json").unwrap();
         assert_eq!(undone.cues[0].ocr_review.as_ref().unwrap().decision, None);
         write_srt_file_with_mode(&undone, &reviewed, "reviewed").unwrap();
-        assert!(fs::read_to_string(&reviewed).unwrap().contains("噪声完整字幕内容"));
+        assert!(fs::read_to_string(&reviewed)
+            .unwrap()
+            .contains("噪声完整字幕内容"));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4029,11 +4691,17 @@ mod tests {
     fn ocr_review_short_cue_cannot_be_accepted_even_if_lock_is_missing() {
         for text in ["去", "没生气"] {
             let mut cue = mk_cue(0, 500, text);
-            cue.ocr_review = Some(OcrReview { suggestion: crate::ocr::suggestion::Suggestion {
-                kind: crate::ocr::suggestion::SuggestionKind::Trim, keep: Some(text.into()),
-                locked: false, stable_frames: 2, reason: String::new(),
-                evidence: None,
-            }, decision: None });
+            cue.ocr_review = Some(OcrReview {
+                suggestion: crate::ocr::suggestion::Suggestion {
+                    kind: crate::ocr::suggestion::SuggestionKind::Trim,
+                    keep: Some(text.into()),
+                    locked: false,
+                    stable_frames: 2,
+                    reason: String::new(),
+                    evidence: None,
+                },
+                decision: None,
+            });
             assert!(cue.set_ocr_decision(Some(OcrDecision::Accepted)).is_err());
         }
     }
@@ -4041,7 +4709,19 @@ mod tests {
     #[test]
     fn ocr_review_export_routes_signs_and_omits_background() {
         use crate::ocr::suggestion::{Suggestion, SuggestionKind};
-        let review = |kind| Some(OcrReview { suggestion: Suggestion { kind, keep: None, locked: false, stable_frames: 0, reason: String::new(), evidence: None }, decision: Some(OcrDecision::Accepted) });
+        let review = |kind| {
+            Some(OcrReview {
+                suggestion: Suggestion {
+                    kind,
+                    keep: None,
+                    locked: false,
+                    stable_frames: 0,
+                    reason: String::new(),
+                    evidence: None,
+                },
+                decision: Some(OcrDecision::Accepted),
+            })
+        };
         let mut dialogue = mk_cue(0, 500, "正常对话文本");
         let mut sign = mk_cue(500, 1000, "屏幕上的文字");
         sign.ocr_review = review(SuggestionKind::Sign);
@@ -4049,7 +4729,9 @@ mod tests {
         background.ocr_review = review(SuggestionKind::Background);
         dialogue.translated = "Bản dịch".into();
         let bundle: SubtitleBundle = serde_json::from_value(json!({"videoId":"test", "targetLang":"vi", "source":"hardsub-ocr", "cues":[dialogue, sign, background]})).unwrap();
-        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
         let dialogue_path = root.join(format!("review-test-{}.srt", uuid::Uuid::new_v4()));
         let signs_path = root.join(format!("sign-test-{}.srt", uuid::Uuid::new_v4()));
         write_srt_file_with_mode(&bundle, &dialogue_path, "reviewed").unwrap();
@@ -4084,7 +4766,11 @@ mod tests {
 
     #[test]
     fn test_select_audio_gaps() {
-        let cues = vec![mk_cue(9_000, 10_000, "a"), mk_cue(19_000, 20_000, "b"), mk_cue(29_000, 30_000, "c")];
+        let cues = vec![
+            mk_cue(9_000, 10_000, "a"),
+            mk_cue(19_000, 20_000, "b"),
+            mk_cue(29_000, 30_000, "c"),
+        ];
         let gaps = find_segment_speech_gaps(&cues, 0, 40_000);
         assert_eq!(gaps.len(), 4);
         let mut pcm = vec![0i16; 40 * 16_000];
@@ -4093,22 +4779,52 @@ mod tests {
         }
         let selected = select_audio_gaps(&gaps, 0, None, Some(&pcm), 40_000);
         assert_eq!(selected, gaps[..3]);
-        assert_eq!(select_audio_gaps(&gaps, 0, None, Some(&pcm), 9_000).len(), 1);
-        let mut scores = vec![crate::yamnet::YamnetFrameScore { male: 0.0, female: 0.0 }; 84];
+        assert_eq!(
+            select_audio_gaps(&gaps, 0, None, Some(&pcm), 9_000).len(),
+            1
+        );
+        let mut scores = vec![
+            crate::yamnet::YamnetFrameScore {
+                male: 0.0,
+                female: 0.0
+            };
+            84
+        ];
         for (index, score) in scores.iter_mut().enumerate() {
-            if gaps[..3].iter().any(|(start, end)| (index as u64 * 480) >= *start && (index as u64 * 480) < *end) {
+            if gaps[..3]
+                .iter()
+                .any(|(start, end)| (index as u64 * 480) >= *start && (index as u64 * 480) < *end)
+            {
                 score.female = 0.3;
             }
         }
-        assert_eq!(select_audio_gaps(&gaps, 0, Some(&scores), None, 40_000), gaps[..3]);
+        assert_eq!(
+            select_audio_gaps(&gaps, 0, Some(&scores), None, 40_000),
+            gaps[..3]
+        );
     }
 
     #[test]
     fn test_filter_gap_cues() {
-        let ocr = vec![mk_cue(1000, 2000, "这是中文视频里面的对话足够用于判断主要文字内容。"), mk_cue(259250, 260000, "辞哥你说你这也太不小！")];
-        let mut cues = vec![mk_cue(148150, 156850, "-끝-"), mk_cue(200000, 201000, "你好朋友"), mk_cue(249400, 257440, "慈哥"), mk_cue(257440, 259100, "你说你这也")];
+        let ocr = vec![
+            mk_cue(
+                1000,
+                2000,
+                "这是中文视频里面的对话足够用于判断主要文字内容。",
+            ),
+            mk_cue(259250, 260000, "辞哥你说你这也太不小！"),
+        ];
+        let mut cues = vec![
+            mk_cue(148150, 156850, "-끝-"),
+            mk_cue(200000, 201000, "你好朋友"),
+            mk_cue(249400, 257440, "慈哥"),
+            mk_cue(257440, 259100, "你说你这也"),
+        ];
         filter_gap_cues(&mut cues, &ocr);
-        assert_eq!(cues.iter().map(|c| c.original.as_str()).collect::<Vec<_>>(), vec!["你好朋友"]);
+        assert_eq!(
+            cues.iter().map(|c| c.original.as_str()).collect::<Vec<_>>(),
+            vec!["你好朋友"]
+        );
         let mut korean = vec![mk_cue(0, 1000, "끝")];
         filter_gap_cues(&mut korean, &[mk_cue(0, 1000, "한국어 대화입니다")]);
         assert_eq!(korean.len(), 1);
@@ -4194,22 +4910,36 @@ mod tests {
     fn test_two_layer_prompt_language_isolation() {
         let cfg = AppConfig::default();
         let en_items = vec![
-            IndexedSubtitleLine { i: 0, t: "[Nam · A] What should we do now, Dad?".to_string() },
-            IndexedSubtitleLine { i: 1, t: "[Nam · B] Hold steady and review the contracts.".to_string() },
+            IndexedSubtitleLine {
+                i: 0,
+                t: "[Nam · A] What should we do now, Dad?".to_string(),
+            },
+            IndexedSubtitleLine {
+                i: 1,
+                t: "[Nam · B] Hold steady and review the contracts.".to_string(),
+            },
         ];
-        let en_prompt = build_translation_prompt(&cfg, &en_items, "", Some("The Firm"), false, true);
+        let en_prompt =
+            build_translation_prompt(&cfg, &en_items, "", Some("The Firm"), false, true);
         assert!(en_prompt.contains("two different characters of the same gender"));
         assert!(!en_prompt.contains("没事爸"));
 
-        let ja_items = vec![
-            IndexedSubtitleLine { i: 0, t: "[Nữ · B] お父さん、大丈夫だよ".to_string() },
-        ];
+        let ja_items = vec![IndexedSubtitleLine {
+            i: 0,
+            t: "[Nữ · B] お父さん、大丈夫だよ".to_string(),
+        }];
         let ja_prompt = build_translation_prompt(&cfg, &ja_items, "", None, false, true);
         assert!(!ja_prompt.contains("没事爸"));
 
         let zh_items = vec![
-            IndexedSubtitleLine { i: 0, t: "[Nữ · B] 没事吧".to_string() },
-            IndexedSubtitleLine { i: 1, t: "[Nữ · B] 我都安排着".to_string() },
+            IndexedSubtitleLine {
+                i: 0,
+                t: "[Nữ · B] 没事吧".to_string(),
+            },
+            IndexedSubtitleLine {
+                i: 1,
+                t: "[Nữ · B] 我都安排着".to_string(),
+            },
         ];
         let zh_prompt = build_translation_prompt(&cfg, &zh_items, "", None, false, true);
         assert!(zh_prompt.contains("没事爸"));

@@ -14,7 +14,7 @@ const SIGN_LINES: usize = 4;
 const SIGN_SPAN: f32 = 0.35;
 const BACKGROUND_SIMILARITY: f32 = 0.35;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SuggestionKind {
     Keep,
@@ -39,6 +39,10 @@ pub struct OcrEvidence {
     pub start_ms: u64,
     pub end_ms: u64,
     pub images: Vec<OcrEvidenceImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referenced_images: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_images: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,20 +82,40 @@ fn similarity(left: &str, right: &str) -> f32 {
         previous = current;
     }
     let length = left_len.max(right.len());
-    if length == 0 { 0.0 } else { previous[right.len()] as f32 / length as f32 }
+    if length == 0 {
+        0.0
+    } else {
+        previous[right.len()] as f32 / length as f32
+    }
 }
 
 pub fn suggest(original: &str, frames: &[Vec<OcrTextBox>]) -> Suggestion {
     let make = |kind, keep, locked, stable_frames, reason: &str| Suggestion {
-        kind, keep, locked, stable_frames, reason: reason.to_string(),
+        kind,
+        keep,
+        locked,
+        stable_frames,
+        reason: reason.to_string(),
         evidence: None,
     };
     let han = han_count(original);
     if han > 0 && han <= SHORT_HAN && original.chars().all(|ch| is_han(ch) || ch.is_whitespace()) {
-        return make(SuggestionKind::Keep, None, true, 0, "Cue ngắn được khóa bảo vệ");
+        return make(
+            SuggestionKind::Keep,
+            None,
+            true,
+            0,
+            "Cue ngắn được khóa bảo vệ",
+        );
     }
     if frames.len() != 3 {
-        return make(SuggestionKind::Uncertain, None, false, 0, "Không đủ ba frame OCR");
+        return make(
+            SuggestionKind::Uncertain,
+            None,
+            false,
+            0,
+            "Không đủ ba frame OCR",
+        );
     }
 
     let mut clusters: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
@@ -113,7 +137,11 @@ pub fn suggest(original: &str, frames: &[Vec<OcrTextBox>]) -> Suggestion {
             }
             if count > 0 {
                 cjk.push(text);
-            } else if !text.is_empty() && text.chars().filter(|ch| ch.is_ascii_alphabetic()).count() as f32 / text.chars().count() as f32 >= 0.7 {
+            } else if !text.is_empty()
+                && text.chars().filter(|ch| ch.is_ascii_alphabetic()).count() as f32
+                    / text.chars().count() as f32
+                    >= 0.7
+            {
                 has_latin = true;
             }
             if (BAND_Y.0..=BAND_Y.1).contains(&item.center_y())
@@ -128,29 +156,86 @@ pub fn suggest(original: &str, frames: &[Vec<OcrTextBox>]) -> Suggestion {
         }
         latin_frames += usize::from(has_latin);
     }
-    if sign_y.len() >= SIGN_LINES && sign_y.iter().copied().fold(f32::NEG_INFINITY, f32::max) - sign_y.iter().copied().fold(f32::INFINITY, f32::min) >= SIGN_SPAN {
-        return make(SuggestionKind::Sign, None, false, 0, "Nhiều dòng chữ trải dọc khung hình");
+    if sign_y.len() >= SIGN_LINES
+        && sign_y.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+            - sign_y.iter().copied().fold(f32::INFINITY, f32::min)
+            >= SIGN_SPAN
+    {
+        return make(
+            SuggestionKind::Sign,
+            None,
+            false,
+            0,
+            "Nhiều dòng chữ trải dọc khung hình",
+        );
     }
-    let stable = clusters.iter().filter(|(_, indexes)| indexes.len() >= STABLE_FRAMES)
+    let stable = clusters
+        .iter()
+        .filter(|(_, indexes)| indexes.len() >= STABLE_FRAMES)
         .max_by_key(|(text, indexes)| (indexes.len(), han_count(text), text.chars().count()));
     if let Some((&text, indexes)) = stable {
         let count = indexes.len();
         if han_count(text) <= SHORT_HAN || band.iter().all(|other| *other == text) {
-            return make(SuggestionKind::Keep, None, false, count, "Chữ thoại lặp trong vùng phụ đề");
+            return make(
+                SuggestionKind::Keep,
+                None,
+                false,
+                count,
+                "Chữ thoại lặp trong vùng phụ đề",
+            );
         }
         if original.contains(text) {
-            return make(SuggestionKind::Trim, Some(text.to_string()), false, count, "Chuỗi chính xác lặp trong vùng phụ đề");
+            return make(
+                SuggestionKind::Trim,
+                Some(text.to_string()),
+                false,
+                count,
+                "Chuỗi chính xác lặp trong vùng phụ đề",
+            );
         }
-        return make(SuggestionKind::Uncertain, None, false, count, "Chuỗi lặp không khớp nguyên văn");
+        return make(
+            SuggestionKind::Uncertain,
+            None,
+            false,
+            count,
+            "Chuỗi lặp không khớp nguyên văn",
+        );
     }
     if single >= KEYBOARD_SINGLE && total >= KEYBOARD_TOTAL {
-        return make(SuggestionKind::Background, None, false, 0, "Nhiều box một ký tự; nghi bàn phím");
+        return make(
+            SuggestionKind::Background,
+            None,
+            false,
+            0,
+            "Nhiều box một ký tự; nghi bàn phím",
+        );
     }
-    let best_similarity = cjk.iter().enumerate().flat_map(|(index, left)| cjk[index + 1..].iter().filter(move |right| *right != left).map(move |right| similarity(left, right))).fold(0.0f32, f32::max);
+    let best_similarity = cjk
+        .iter()
+        .enumerate()
+        .flat_map(|(index, left)| {
+            cjk[index + 1..]
+                .iter()
+                .filter(move |right| *right != left)
+                .map(move |right| similarity(left, right))
+        })
+        .fold(0.0f32, f32::max);
     if latin_frames >= STABLE_FRAMES && best_similarity < BACKGROUND_SIMILARITY {
-        return make(SuggestionKind::Background, None, false, 0, "Chữ Latin lặp; nghi chữ nền hoặc logo");
+        return make(
+            SuggestionKind::Background,
+            None,
+            false,
+            0,
+            "Chữ Latin lặp; nghi chữ nền hoặc logo",
+        );
     }
-    make(SuggestionKind::Uncertain, None, false, 0, "Không đủ bằng chứng để đề xuất thay đổi")
+    make(
+        SuggestionKind::Uncertain,
+        None,
+        false,
+        0,
+        "Không đủ bằng chứng để đề xuất thay đổi",
+    )
 }
 
 #[cfg(test)]
@@ -168,17 +253,39 @@ mod tests {
 
     #[test]
     fn suggestion_requires_exact_original_substring() {
-        let item = |text: &str| OcrTextBox { text: text.to_string(), confidence: 1.0, x: 0.3, y: 0.82, width: 0.3, height: 0.06 };
-        let frames = vec![vec![item("背景文字")], vec![item("完整字幕内容")], vec![item("完整字幕内容")]];
-        assert_eq!(suggest("背景文字 | 完整字幕内容", &frames).kind, SuggestionKind::Trim);
-        assert_eq!(suggest("另一句字幕", &frames).kind, SuggestionKind::Uncertain);
+        let item = |text: &str| OcrTextBox {
+            text: text.to_string(),
+            confidence: 1.0,
+            x: 0.3,
+            y: 0.82,
+            width: 0.3,
+            height: 0.06,
+        };
+        let frames = vec![
+            vec![item("背景文字")],
+            vec![item("完整字幕内容")],
+            vec![item("完整字幕内容")],
+        ];
+        assert_eq!(
+            suggest("背景文字 | 完整字幕内容", &frames).kind,
+            SuggestionKind::Trim
+        );
+        assert_eq!(
+            suggest("另一句字幕", &frames).kind,
+            SuggestionKind::Uncertain
+        );
     }
 
     #[test]
     fn suggestion_research_cases() {
         #[derive(Deserialize)]
-        struct Case { id: String, original: String, frames: Vec<Vec<OcrTextBox>> }
-        let cases: Vec<Case> = serde_json::from_str(include_str!("fixtures/suggestion-cases.json")).unwrap();
+        struct Case {
+            id: String,
+            original: String,
+            frames: Vec<Vec<OcrTextBox>>,
+        }
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("fixtures/suggestion-cases.json")).unwrap();
         for case in cases {
             let expected = match case.id.as_str() {
                 "18" | "57" => SuggestionKind::Keep,
@@ -189,7 +296,9 @@ mod tests {
             };
             let result = suggest(&case.original, &case.frames);
             assert_eq!(result.kind, expected, "case {}", case.id);
-            if let Some(keep) = result.keep { assert!(case.original.contains(&keep)); }
+            if let Some(keep) = result.keep {
+                assert!(case.original.contains(&keep));
+            }
         }
     }
 }

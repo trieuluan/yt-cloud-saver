@@ -1,5 +1,7 @@
 use crate::ocr::suggestion::{OcrEvidence, OcrEvidenceImage};
 use crate::translate::SubtitleCue;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
@@ -24,6 +26,66 @@ fn evidence_parent(data_dir: &Path) -> PathBuf {
 
 pub fn evidence_root(data_dir: &Path, video_id: &str) -> PathBuf {
     evidence_parent(data_dir).join(video_id)
+}
+
+fn evidence_file_exists(root: &Path, file: &str) -> bool {
+    !file.is_empty()
+        && file.len() <= 255
+        && !file.contains('/')
+        && !file.contains('\\')
+        && !file.contains("..")
+        && root.join(file).is_file()
+}
+
+pub fn sync_evidence_document(data_dir: &Path, video_id: &str, document: &mut Value) -> bool {
+    if !valid_video_id(video_id) {
+        return false;
+    }
+    let root = evidence_root(data_dir, video_id);
+    let Some(cues) = document.get_mut("cues").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for cue in cues {
+        let Some(evidence) = cue
+            .pointer_mut("/ocrReview/suggestion/evidence")
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        let Some(images) = evidence.get("images").and_then(Value::as_array).cloned() else {
+            continue;
+        };
+        let referenced = evidence
+            .get("referencedImages")
+            .and_then(Value::as_u64)
+            .unwrap_or(images.len() as u64)
+            .max(images.len() as u64) as usize;
+        let available: Vec<Value> = images
+            .iter()
+            .filter(|image| {
+                image
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .is_some_and(|file| evidence_file_exists(&root, file))
+            })
+            .cloned()
+            .collect();
+        let available_count = available.len();
+        let previous_images = evidence.get("images").cloned();
+        let previous_referenced = evidence.get("referencedImages").cloned();
+        let previous_available = evidence.get("availableImages").cloned();
+        if previous_images.as_ref() != Some(&Value::Array(available.clone()))
+            || previous_referenced != Some(json!(referenced))
+            || previous_available != Some(json!(available_count))
+        {
+            changed = true;
+        }
+        evidence.insert("images".into(), Value::Array(available));
+        evidence.insert("referencedImages".into(), json!(referenced));
+        evidence.insert("availableImages".into(), json!(available_count));
+    }
+    changed
 }
 
 pub async fn extract_full_evidence_frames(
@@ -135,44 +197,102 @@ pub fn persist_segment_evidence(
         if images.is_empty() {
             continue;
         }
+        let referenced_images = images.len();
         review.suggestion.evidence = Some(OcrEvidence {
             video_id: video_id.to_string(),
             source: source.to_string(),
             start_ms: cue.start_ms,
             end_ms: cue.end_ms,
             images,
+            referenced_images: Some(referenced_images),
+            available_images: Some(referenced_images),
         });
     }
 
-    enforce_budget(&root, MAX_EVIDENCE_FILES, MAX_EVIDENCE_BYTES);
     Ok(())
 }
 
-fn enforce_budget(root: &Path, max_files: usize, max_bytes: u64) {
+fn enforce_budget(root: &Path, max_files: usize, max_bytes: u64, cues: &mut [SubtitleCue]) {
+    let mut referenced = BTreeMap::new();
+    for (cue_index, cue) in cues.iter_mut().enumerate() {
+        let Some(review) = cue.ocr_review.as_mut() else {
+            continue;
+        };
+        let Some(evidence) = review.suggestion.evidence.as_mut() else {
+            continue;
+        };
+        let referenced_count = evidence
+            .referenced_images
+            .unwrap_or(evidence.images.len())
+            .max(evidence.images.len());
+        evidence
+            .images
+            .retain(|image| evidence_file_exists(root, &image.file));
+        evidence.referenced_images = Some(referenced_count);
+        for (image_index, image) in evidence.images.iter().enumerate() {
+            referenced
+                .entry(image.file.clone())
+                .or_insert((cue_index, image_index));
+        }
+    }
+
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
-    let mut files: Vec<PathBuf> = entries
+    let files: Vec<(PathBuf, String, u64)> = entries
         .flatten()
         .filter(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .map(|entry| entry.path())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_string_lossy().to_string();
+            let size = fs::metadata(&path).ok()?.len();
+            Some((path, name, size))
+        })
         .collect();
-    files.sort();
-    let mut total_bytes: u64 = files
+    let mut referenced_files: Vec<(usize, usize, String, u64, PathBuf)> = files
         .iter()
-        .filter_map(|file| fs::metadata(file).ok().map(|meta| meta.len()))
-        .sum();
-    let mut count = files.len();
-    for file in files {
-        if count <= max_files && total_bytes <= max_bytes {
-            break;
+        .filter_map(|(path, name, size)| {
+            referenced.get(name).map(|(cue_index, image_index)| {
+                (*cue_index, *image_index, name.clone(), *size, path.clone())
+            })
+        })
+        .collect();
+    referenced_files.sort();
+    let mut keep = BTreeSet::new();
+    let mut count = 0;
+    let mut total_bytes: u64 = 0;
+    for (_, _, name, size, _) in referenced_files {
+        if count >= max_files || total_bytes.saturating_add(size) > max_bytes {
+            continue;
         }
-        if let Ok(meta) = fs::metadata(&file) {
-            total_bytes = total_bytes.saturating_sub(meta.len());
-        }
-        let _ = fs::remove_file(&file);
-        count = count.saturating_sub(1);
+        keep.insert(name);
+        count += 1;
+        total_bytes += size;
     }
+    for (path, name, _) in files {
+        if !keep.contains(&name) {
+            let _ = fs::remove_file(path);
+        }
+    }
+    for cue in cues.iter_mut() {
+        let Some(evidence) = cue
+            .ocr_review
+            .as_mut()
+            .and_then(|review| review.suggestion.evidence.as_mut())
+        else {
+            continue;
+        };
+        evidence.images.retain(|image| keep.contains(&image.file));
+        evidence.available_images = Some(evidence.images.len());
+    }
+}
+
+pub fn enforce_budget_for_cues(data_dir: &Path, video_id: &str, cues: &mut [SubtitleCue]) {
+    if !valid_video_id(video_id) {
+        return;
+    }
+    let root = evidence_root(data_dir, video_id);
+    enforce_budget(&root, MAX_EVIDENCE_FILES, MAX_EVIDENCE_BYTES, cues);
 }
 
 pub fn delete_ocr_evidence(data_dir: &Path, video_id: &str) -> Result<(), String> {
@@ -187,7 +307,9 @@ pub fn delete_ocr_evidence(data_dir: &Path, video_id: &str) -> Result<(), String
     let root = evidence_root(data_dir, video_id);
     let real_root = match fs::canonicalize(&root) {
         Ok(path) => path,
-        Err(_) if root.is_symlink() => return Err("Evidence path must not be a symlink".to_string()),
+        Err(_) if root.is_symlink() => {
+            return Err("Evidence path must not be a symlink".to_string())
+        }
         Err(_) => return Ok(()),
     };
     if !real_root.starts_with(&real_parent) {
@@ -221,7 +343,11 @@ fn base64_encode(bytes: &[u8]) -> String {
         } else {
             '='
         });
-        out.push(if chunk.len() > 2 { CHARS[(n & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 {
+            CHARS[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -263,8 +389,8 @@ pub fn read_image_as_data_uri(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ocr::suggestion::{Suggestion, SuggestionKind};
     use crate::ocr::OcrTextBox;
-    use crate::ocr::suggestion::{SuggestionKind, Suggestion};
     use crate::translate::OcrReview;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -273,7 +399,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("ytcs-{label}-{}-{nonce}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("ytcs-{label}-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         path
     }
@@ -293,7 +420,10 @@ mod tests {
             original: original.to_string(),
             translated: String::new(),
             speaker: None,
-            ocr_review: Some(OcrReview { suggestion, decision: None }),
+            ocr_review: Some(OcrReview {
+                suggestion,
+                decision: None,
+            }),
         }
     }
 
@@ -315,7 +445,11 @@ mod tests {
             write_jpeg(file);
         }
         let boxes: Vec<OcrTextBox> = Vec::new();
-        let timed = vec![(0u64, boxes.clone()), (250, boxes.clone()), (500, boxes.clone())];
+        let timed = vec![
+            (0u64, boxes.clone()),
+            (250, boxes.clone()),
+            (500, boxes.clone()),
+        ];
         let mut cues = vec![fake_cue(0, 600, "完整字幕内容")];
         persist_segment_evidence(
             &data,
@@ -329,7 +463,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cues[0].original, "完整字幕内容");
-        let evidence = cues[0].ocr_review.as_ref().unwrap().suggestion.evidence.as_ref().unwrap();
+        let evidence = cues[0]
+            .ocr_review
+            .as_ref()
+            .unwrap()
+            .suggestion
+            .evidence
+            .as_ref()
+            .unwrap();
         assert_eq!(evidence.video_id, "video_id_1");
         assert_eq!(evidence.source, "hardsub-ocr");
         assert_eq!(evidence.start_ms, 0);
@@ -339,6 +480,83 @@ mod tests {
         assert_eq!(evidence.images[1].at_ms, 500);
         let root = evidence_root(&data, "video_id_1");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn evidence_budget_prunes_refs_for_zero_one_and_two_files() {
+        for available in 0..=2usize {
+            let data = temp_dir("evidence-budget");
+            let root = evidence_root(&data, "video_id_1");
+            fs::create_dir_all(&root).unwrap();
+            let names = ["first.jpg", "second.jpg"];
+            for name in names {
+                write_jpeg(&root.join(name));
+            }
+            for name in &names[available..] {
+                fs::remove_file(root.join(name)).unwrap();
+            }
+            let mut cues = vec![fake_cue(0, 600, "完整字幕内容")];
+            cues[0].ocr_review.as_mut().unwrap().suggestion.evidence = Some(OcrEvidence {
+                video_id: "video_id_1".to_string(),
+                source: "hardsub-ocr".to_string(),
+                start_ms: 0,
+                end_ms: 600,
+                images: names
+                    .iter()
+                    .map(|name| OcrEvidenceImage {
+                        file: (*name).to_string(),
+                        at_ms: 0,
+                    })
+                    .collect(),
+                referenced_images: Some(2),
+                available_images: Some(2),
+            });
+            enforce_budget(&root, MAX_EVIDENCE_FILES, MAX_EVIDENCE_BYTES, &mut cues);
+            let evidence = cues[0]
+                .ocr_review
+                .as_ref()
+                .unwrap()
+                .suggestion
+                .evidence
+                .as_ref()
+                .unwrap();
+            assert_eq!(evidence.images.len(), available);
+            assert_eq!(evidence.referenced_images, Some(2));
+            assert_eq!(evidence.available_images, Some(available));
+            assert!(evidence
+                .images
+                .iter()
+                .all(|image| root.join(&image.file).is_file()));
+            fs::remove_dir_all(data).unwrap();
+        }
+    }
+
+    #[test]
+    fn evidence_document_sync_reports_available_and_referenced_counts() {
+        let data = temp_dir("evidence-document");
+        let root = evidence_root(&data, "video_id_1");
+        fs::create_dir_all(&root).unwrap();
+        write_jpeg(&root.join("first.jpg"));
+        let mut document = serde_json::json!({
+            "cues": [{
+                "ocrReview": {
+                    "suggestion": {
+                        "evidence": {
+                            "images": [
+                                {"file": "first.jpg", "atMs": 0},
+                                {"file": "missing.jpg", "atMs": 250}
+                            ]
+                        }
+                    }
+                }
+            }]
+        });
+        assert!(sync_evidence_document(&data, "video_id_1", &mut document));
+        let evidence = &document["cues"][0]["ocrReview"]["suggestion"]["evidence"];
+        assert_eq!(evidence["images"].as_array().unwrap().len(), 1);
+        assert_eq!(evidence["availableImages"], 1);
+        assert_eq!(evidence["referencedImages"], 2);
+        fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
@@ -402,7 +620,11 @@ mod tests {
             .unwrap();
         assert!(!files.is_empty());
         for file in &files {
-            assert!(file.file_name().unwrap().to_string_lossy().starts_with("full_"));
+            assert!(file
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("full_"));
             assert!(fs::metadata(file).unwrap().len() > 0);
         }
     }

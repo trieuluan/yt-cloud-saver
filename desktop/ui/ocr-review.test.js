@@ -12,11 +12,15 @@ assert.deepEqual(OcrReview.bulk([cue, { ...cue, ocrReview: { ...cue.ocrReview, d
 
 const sign = { original: '屏幕文字', ocrReview: { suggestion: { kind: 'sign', locked: false, keep: null } } };
 const protectedCue = { original: '去', ocrReview: { suggestion: { kind: 'keep', locked: true, keep: null } } };
-const cues = [cue, sign, protectedCue];
-assert.deepEqual(OcrReview.reviewQueue(cues), [0, 2]);
+const uncertainCue = { original: '不确定的字幕', ocrReview: { suggestion: { kind: 'uncertain', locked: false, keep: null } } };
+const cues = [cue, sign, protectedCue, uncertainCue];
+assert.deepEqual(OcrReview.reviewQueue(cues), [0, 3]);
 assert.equal(OcrReview.signCues(cues)[0].index, 1);
 assert.equal(OcrReview.isProtected(protectedCue), true);
 assert.equal(OcrReview.isProtected(cue), false);
+assert.deepEqual(OcrReview.evidenceStats({ images: [{ file: 'a' }, { file: 'b' }], referencedImages: 2, availableImages: 0 }), { availableImages: 0, referencedImages: 2, images: [] });
+assert.deepEqual(OcrReview.evidenceStats({ images: [{ file: 'a' }, { file: 'b' }], referencedImages: 2, availableImages: 1 }), { availableImages: 1, referencedImages: 2, images: [{ file: 'a' }] });
+assert.deepEqual(OcrReview.evidenceStats({ images: [{ file: 'a' }, { file: 'b' }] }), { availableImages: 2, referencedImages: 2, images: [{ file: 'a' }, { file: 'b' }] });
 
 const queue = [0, 2];
 const decisions = { 0: 'accepted' };
@@ -42,6 +46,7 @@ const caches = [
 assert.deepEqual(OcrReview.jobCaches(job, caches).map((cache) => cache.source), ['hardsub-ocr']);
 
 const bundle = { cues: [{ ...cue, startMs: 0, endMs: 1000 }, { ...sign, startMs: 0, endMs: 1000 }], signs: [{ original: sign.original, startMs: 0, endMs: 1000 }] };
+assert.deepEqual(OcrReview.items({ cues }, 'ocr').map(OcrReview.key), ['ocr:0', 'ocr:3']);
 const signItems = OcrReview.items(bundle, 'sign');
 assert.deepEqual(signItems.map(OcrReview.key), ['sign:0', 'proposal:1']);
 const saved = { 'sign:0': 'deferred', 'proposal:1': 'accepted' };
