@@ -1056,26 +1056,23 @@ pub async fn scan_video_ocr_segment(
 }
 
 fn add_roi_suggestions(cues: &mut [SubtitleCue], frames: &[(u64, Vec<OcrTextBox>)], roi: LockedRoiInfo, enabled: bool) {
-    use crate::ocr::suggestion::{suggest, SuggestionKind};
+    use crate::ocr::suggestion::suggest;
     if !enabled { return; }
     for cue in cues {
         let matching: Vec<_> = frames.iter().filter(|(time, _)| *time >= cue.start_ms && *time < cue.end_ms).collect();
-        let samples = if matching.len() >= 3 {
-            [0, matching.len() / 2, matching.len() - 1].iter().map(|index| {
-                matching[*index].1.iter().cloned().map(|mut item| {
-                    item.y = roi.y_top + item.y * roi.height;
-                    item.height *= roi.height;
-                    item
-                }).collect()
-            }).collect::<Vec<Vec<OcrTextBox>>>()
+        let sample_indexes = if matching.len() >= 3 {
+            vec![0, matching.len() / 2, matching.len() - 1]
         } else {
-            Vec::new()
+            (0..matching.len()).collect()
         };
-        let mut suggestion = suggest(&cue.original, &samples);
-        if matches!(suggestion.kind, SuggestionKind::Background | SuggestionKind::Sign) {
-            suggestion.kind = SuggestionKind::Uncertain;
-            suggestion.reason = "Chưa đủ bằng chứng toàn khung hình".to_string();
-        }
+        let samples = sample_indexes.into_iter().map(|index| {
+            matching[index].1.iter().cloned().map(|mut item| {
+                item.y = roi.y_top + item.y * roi.height;
+                item.height *= roi.height;
+                item
+            }).collect()
+        }).collect::<Vec<Vec<OcrTextBox>>>();
+        let suggestion = suggest(&cue.original, &samples);
         cue.ocr_review = Some(crate::translate::OcrReview { suggestion, decision: None });
     }
 }
@@ -1096,6 +1093,30 @@ mod tests {
         assert!(cues[0].ocr_review.as_ref().unwrap().suggestion.locked);
         assert_eq!(cues[0].original, before["original"]);
         assert_eq!(cues[0].translated, before["translated"]);
+    }
+
+    #[test]
+    fn ocr_review_roi_preserves_background_and_sign_suggestions() {
+        let mut cues = vec![
+            SubtitleCue { start_ms: 0, end_ms: 250, original: "Sate Day".into(), translated: "Sate Day".into(), speaker: None, ocr_review: None },
+            SubtitleCue { start_ms: 500, end_ms: 750, original: "测试文字".into(), translated: "test".into(), speaker: None, ocr_review: None },
+        ];
+        let sign_boxes = (0..4).map(|index| {
+            let mut item = mk_box("测试文字", 1.0, 0.5);
+            item.y = 0.1 + index as f32 * 0.2;
+            item.height = 0.05;
+            item.width = 0.1;
+            item
+        }).collect::<Vec<_>>();
+        let frames = vec![
+            (0, vec![mk_box("Sate Day", 1.0, 0.5)]),
+            (100, vec![mk_box("UNVEST", 1.0, 0.5)]),
+            (500, sign_boxes),
+        ];
+        let roi = LockedRoiInfo { y_top: 0.0, height: 1.0, hardsub_box: HardsubBox { bottom_pct: 0.0, height_pct: 25.0 } };
+        add_roi_suggestions(&mut cues, &frames, roi, true);
+        assert_eq!(cues[0].ocr_review.as_ref().unwrap().suggestion.kind, crate::ocr::suggestion::SuggestionKind::Background);
+        assert_eq!(cues[1].ocr_review.as_ref().unwrap().suggestion.kind, crate::ocr::suggestion::SuggestionKind::Sign);
     }
 
     #[test]

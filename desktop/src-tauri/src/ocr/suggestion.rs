@@ -108,16 +108,6 @@ pub fn suggest(original: &str, frames: &[Vec<OcrTextBox>]) -> Suggestion {
             "Cue ngắn được khóa bảo vệ",
         );
     }
-    if frames.len() != 3 {
-        return make(
-            SuggestionKind::Uncertain,
-            None,
-            false,
-            0,
-            "Không đủ ba frame OCR",
-        );
-    }
-
     let mut clusters: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
     let mut band = Vec::new();
     let mut cjk = Vec::new();
@@ -249,6 +239,23 @@ mod tests {
             assert_eq!(result.kind, SuggestionKind::Keep);
             assert!(result.locked);
         }
+    }
+
+    #[test]
+    fn suggestion_short_frames_run_latin_and_keyboard_checks() {
+        let item = |text: &str| OcrTextBox {
+            text: text.to_string(),
+            confidence: 1.0,
+            x: 0.3,
+            y: 0.82,
+            width: 0.3,
+            height: 0.06,
+        };
+        let latin = vec![vec![item("Sate Day")], vec![item("UNVEST")]];
+        assert_eq!(suggest("Sate Day", &latin).kind, SuggestionKind::Background);
+
+        let keyboard = vec![(0..20).map(|_| item("A")).collect::<Vec<_>>()];
+        assert_eq!(suggest("402 g", &keyboard).kind, SuggestionKind::Background);
     }
 
     #[test]
