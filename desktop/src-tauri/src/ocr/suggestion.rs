@@ -89,6 +89,20 @@ fn similarity(left: &str, right: &str) -> f32 {
     }
 }
 
+fn is_noise_fragment(fragment: &str) -> bool {
+    let fragment = fragment.trim();
+    if fragment.is_empty() {
+        return true;
+    }
+    if fragment
+        .chars()
+        .any(|character| matches!(character, '|' | '·' | '•' | '~' | '_' | '-'))
+    {
+        return true;
+    }
+    han_count(fragment) == 0
+}
+
 pub fn suggest(original: &str, frames: &[Vec<OcrTextBox>]) -> Suggestion {
     let make = |kind, keep, locked, stable_frames, reason: &str| Suggestion {
         kind,
@@ -165,7 +179,10 @@ pub fn suggest(original: &str, frames: &[Vec<OcrTextBox>]) -> Suggestion {
         .max_by_key(|(text, indexes)| (indexes.len(), han_count(text), text.chars().count()));
     if let Some((&text, indexes)) = stable {
         let count = indexes.len();
-        if han_count(text) <= SHORT_HAN || band.iter().all(|other| *other == text) {
+        if text == original
+            || han_count(text) <= SHORT_HAN
+            || band.iter().all(|other| *other == text)
+        {
             return make(
                 SuggestionKind::Keep,
                 None,
@@ -174,7 +191,21 @@ pub fn suggest(original: &str, frames: &[Vec<OcrTextBox>]) -> Suggestion {
                 "Chữ thoại lặp trong vùng phụ đề",
             );
         }
-        if original.contains(text) {
+        if let Some(position) = original.find(text) {
+            let prefix = &original[..position];
+            let suffix = &original[position + text.len()..];
+            let safe_to_trim = [prefix, suffix]
+                .iter()
+                .all(|fragment| is_noise_fragment(fragment));
+            if !safe_to_trim {
+                return make(
+                    SuggestionKind::Keep,
+                    None,
+                    false,
+                    count,
+                    "Chữ thoại lặp trong vùng phụ đề",
+                );
+            }
             return make(
                 SuggestionKind::Trim,
                 Some(text.to_string()),
@@ -281,6 +312,71 @@ mod tests {
             suggest("另一句字幕", &frames).kind,
             SuggestionKind::Uncertain
         );
+    }
+
+    #[test]
+    fn suggestion_never_returns_noop_trim() {
+        let item = |text: &str| OcrTextBox {
+            text: text.to_string(),
+            confidence: 1.0,
+            x: 0.3,
+            y: 0.82,
+            width: 0.3,
+            height: 0.06,
+        };
+        let frames = vec![
+            vec![item("z x c v b"), item("医生说可能要做手术")],
+            vec![item("医生说可能要做手术")],
+            vec![item("医生说可能要做手术")],
+        ];
+        let result = suggest("医生说可能要做手术", &frames);
+        assert_eq!(result.kind, SuggestionKind::Keep);
+        assert!(result.keep.is_none());
+    }
+
+    #[test]
+    fn suggestion_keeps_real_speech_when_stable_text_is_partial() {
+        let item = |text: &str| OcrTextBox {
+            text: text.to_string(),
+            confidence: 1.0,
+            x: 0.3,
+            y: 0.82,
+            width: 0.3,
+            height: 0.06,
+        };
+        let cases = [
+            ("发给特助的：去联系一下设计师...", "发给特助的："),
+            (
+                "里面最难吃的一定是炒软的胡萝卜",
+                "里面最难吃的一定是炒软的胡萝",
+            ),
+        ];
+        for (original, stable) in cases {
+            let frames = vec![vec![item(original)], vec![item(stable)], vec![item(stable)]];
+            let result = suggest(original, &frames);
+            assert_eq!(result.kind, SuggestionKind::Keep, "{original}");
+            assert!(result.keep.is_none(), "{original}");
+        }
+    }
+
+    #[test]
+    fn suggestion_trims_ascii_noise_from_original() {
+        let item = |text: &str| OcrTextBox {
+            text: text.to_string(),
+            confidence: 1.0,
+            x: 0.3,
+            y: 0.82,
+            width: 0.3,
+            height: 0.06,
+        };
+        let frames = vec![
+            vec![item("z x c v b 医生说可能要做手术")],
+            vec![item("医生说可能要做手术")],
+            vec![item("医生说可能要做手术")],
+        ];
+        let result = suggest("z x c v b 医生说可能要做手术", &frames);
+        assert_eq!(result.kind, SuggestionKind::Trim);
+        assert_eq!(result.keep.as_deref(), Some("医生说可能要做手术"));
     }
 
     #[test]
