@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, RunEvent, State, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_updater::UpdaterExt;
 use tools::{
     check_tools, check_whisper_status, connect_google_drive, create_remote_dir,
@@ -33,6 +33,13 @@ use vieneu::{
     check_vieneu_status, download_vieneu_model, install_vieneu_runtime, remove_vieneu_model,
     remove_vieneu_runtime, stop_vieneu_sidecar, VieneuStatus,
 };
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudSyncProgress {
+    done: usize,
+    total: usize,
+}
 
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -92,8 +99,13 @@ async fn get_dashboard_state(state: State<'_, AppState>) -> Result<DashboardStat
 }
 
 #[tauri::command]
-async fn sync_cloud_ids(state: State<'_, AppState>) -> Result<SavedIdsCache, String> {
-    state.jobs.sync_from_cloud().await
+async fn sync_cloud_ids(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<SavedIdsCache, String> {
+    state
+        .jobs
+        .sync_from_cloud(|done, total| {
+            let _ = app.emit("cloud-sync-progress", CloudSyncProgress { done, total });
+        })
+        .await
 }
 
 /// Unified Cloud Library: cloud files + local jobs + subtitle cache, deduped by video_id.
@@ -101,7 +113,8 @@ async fn sync_cloud_ids(state: State<'_, AppState>) -> Result<SavedIdsCache, Str
 async fn get_cloud_library(state: State<'_, AppState>) -> Result<Vec<CloudLibraryItem>, String> {
     let (saved, job_list) = tokio::join!(state.jobs.get_saved_ids(), state.jobs.list());
     let subs = translate::list_cached_subtitles(&state.data_dir);
-    Ok(build_cloud_library(&saved.files, &job_list, &subs))
+    let subtitled = state.jobs.subtitled_ids().await;
+    Ok(build_cloud_library(&saved.files, &job_list, &subs, subtitled.as_ref()))
 }
 
 #[tauri::command]
@@ -598,7 +611,7 @@ pub fn run() {
 
             let jobs_for_sync = Arc::clone(&jobs);
             tauri::async_runtime::spawn(async move {
-                let _ = jobs_for_sync.sync_from_cloud().await;
+                let _ = jobs_for_sync.sync_from_cloud(|_, _| {}).await;
             });
 
             let server_state = ServerState {

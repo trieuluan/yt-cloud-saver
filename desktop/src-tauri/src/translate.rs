@@ -4536,7 +4536,7 @@ pub fn write_srt_file_with_mode(
     fs::write(dest, out).map_err(|e| e.to_string())
 }
 
-fn subtitle_backup_dest(rclone_remote: &str) -> String {
+pub fn subtitle_backup_dest(rclone_remote: &str) -> String {
     let trimmed = rclone_remote.trim().trim_end_matches('/');
     if trimmed.ends_with(':') {
         format!("{trimmed}_ytcs_subtitles")

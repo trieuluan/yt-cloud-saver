@@ -277,7 +277,7 @@ async fn delete_saved_video(
 }
 
 async fn post_sync(State(st): State<ServerState>) -> impl IntoResponse {
-    match st.jobs.sync_from_cloud().await {
+    match st.jobs.sync_from_cloud(|_, _| {}).await {
         Ok(cache) => (StatusCode::OK, Json(json!(cache))),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }

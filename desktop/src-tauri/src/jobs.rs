@@ -1,10 +1,14 @@
 use crate::config::{load_config, AppConfig};
-use crate::tools::{build_env_path, find_binary, scan_remote_videos, verify_remote_ready, CloudFileInfo};
+use crate::tools::{
+    build_env_path, find_binary, scan_remote_videos, scan_subtitle_video_ids, verify_remote_ready,
+    CloudFileInfo,
+};
 use crate::translate::{iso639_2_lang_code, translate_video_subtitles, write_srt_file};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -424,6 +428,7 @@ struct InnerState {
     cancels: HashMap<String, oneshot::Sender<()>>,
     saved_ids: HashSet<String>,
     saved_files: HashMap<String, CloudFileInfo>,
+    subtitled_ids: Option<HashSet<String>>,
     last_synced_at: Option<String>,
 }
 
@@ -454,6 +459,7 @@ impl JobManager {
                 cancels: HashMap::new(),
                 saved_ids: cache.ids.into_iter().collect(),
                 saved_files: cache.files,
+                subtitled_ids: None,
                 last_synced_at: cache.last_synced_at,
             }),
         })
@@ -548,15 +554,25 @@ impl JobManager {
         Ok(())
     }
 
-    pub async fn sync_from_cloud(&self) -> Result<SavedIdsCache, String> {
+    pub async fn sync_from_cloud(
+        &self,
+        mut on_progress: impl FnMut(usize, usize),
+    ) -> Result<SavedIdsCache, String> {
         let cfg = load_config(&self.data_dir);
         verify_remote_ready(&self.bin_dir, &cfg.rclone_remote).await?;
-        let scanned = scan_remote_videos(&self.bin_dir, &cfg.rclone_remote).await?;
+        let subs_dest = crate::translate::subtitle_backup_dest(&cfg.rclone_remote);
+        let (scanned, subtitled) = run_sync_scans(
+            scan_remote_videos(&self.bin_dir, &cfg.rclone_remote),
+            scan_subtitle_video_ids(&self.bin_dir, &subs_dest),
+            &mut on_progress,
+        )
+        .await?;
         let now = Some(Utc::now().to_rfc3339());
 
         let mut state = self.inner.lock().await;
         state.saved_ids = scanned.keys().cloned().collect();
         state.saved_files = scanned;
+        state.subtitled_ids = subtitled;
         state.last_synced_at = now.clone();
         self.persist_saved_cache_locked(&state.saved_ids, &state.saved_files, &state.last_synced_at);
 
@@ -567,6 +583,10 @@ impl JobManager {
             files: state.saved_files.clone(),
             last_synced_at: now,
         })
+    }
+
+    pub async fn subtitled_ids(&self) -> Option<HashSet<String>> {
+        self.inner.lock().await.subtitled_ids.clone()
     }
 
     fn load_history(data_dir: &Path) -> Vec<Job> {
@@ -1355,6 +1375,23 @@ impl JobManager {
     }
 }
 
+/// Runs the two Drive scans in order, reporting `(done, total)` after each.
+/// Video scan failure aborts the sync; subtitle scan failure yields `None` (= unknown,
+/// never a false "no sub").
+async fn run_sync_scans<V, S>(
+    videos: impl Future<Output = Result<V, String>>,
+    subs: impl Future<Output = Result<S, String>>,
+    on_progress: &mut impl FnMut(usize, usize),
+) -> Result<(V, Option<S>), String> {
+    const TOTAL: usize = 2;
+    on_progress(0, TOTAL);
+    let scanned = videos.await?;
+    on_progress(1, TOTAL);
+    let subtitled = subs.await.ok();
+    on_progress(TOTAL, TOTAL);
+    Ok((scanned, subtitled))
+}
+
 /// One row of the unified Cloud Library (`get_cloud_library`), deduped by `video_id`
 /// across cloud files + local jobs + local subtitle cache (owner decision: backend dedupes).
 #[derive(Debug, Clone, Serialize)]
@@ -1375,6 +1412,7 @@ pub fn build_cloud_library(
     saved_files: &HashMap<String, CloudFileInfo>,
     jobs: &[Job],
     subs: &[crate::translate::SubtitleSummary],
+    subtitled: Option<&HashSet<String>>,
 ) -> Vec<CloudLibraryItem> {
     let mut items: HashMap<String, CloudLibraryItem> = HashMap::new();
     for (vid, info) in saved_files {
@@ -1425,6 +1463,11 @@ pub fn build_cloud_library(
         }
     }
     let mut out: Vec<CloudLibraryItem> = items.into_values().collect();
+    if let Some(ids) = subtitled {
+        for item in out.iter_mut() {
+            item.has_sub = Some(ids.contains(&item.video_id));
+        }
+    }
     out.sort_by(|a, b| {
         b.modified_at
             .cmp(&a.modified_at)
@@ -1497,7 +1540,7 @@ mod library_tests {
         let jobs = vec![job("abc123XY", "Job title"), job("abc123XY", "Older job")];
         let subs = vec![sub("abc123XY", "Sub title vi"), sub("abc123XY", "Sub title en")];
 
-        let items = build_cloud_library(&saved, &jobs, &subs);
+        let items = build_cloud_library(&saved, &jobs, &subs, None);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].video_id, "abc123XY");
         assert_eq!(items[0].title, "Job title");
@@ -1522,7 +1565,8 @@ mod library_tests {
         ];
         let subs = vec![sub("subOnly1", "Sub only")];
 
-        let items = build_cloud_library(&saved, &jobs, &subs);
+        let subtitled: HashSet<String> = ["abc123XY".to_string()].into_iter().collect();
+        let items = build_cloud_library(&saved, &jobs, &subs, Some(&subtitled));
         assert_eq!(items.len(), 3);
 
         // Newest cloud modtime first; job title wins over filename title.
@@ -1531,7 +1575,8 @@ mod library_tests {
         assert_eq!(items[0].remote_path.as_deref(), Some("gdrive:Saved/x [abc123XY].mp4"));
         assert_eq!(items[0].size, Some(5));
         assert_eq!(items[0].modified_at.as_deref(), Some("2026-12-01T00:00:00Z"));
-        assert_eq!(items[0].has_sub, None);
+        assert_eq!(items[0].has_sub, Some(true));
+        assert_eq!(items.iter().find(|i| i.video_id == "localOnly1").unwrap().has_sub, Some(false));
 
         // Local-only rows: no cloud fields, title from job/sub cache.
         let local = items.iter().find(|i| i.video_id == "localOnly1").unwrap();
@@ -1543,5 +1588,45 @@ mod library_tests {
         let sub_only = items.iter().find(|i| i.video_id == "subOnly1").unwrap();
         assert_eq!(sub_only.title, "Sub only");
         assert_eq!(sub_only.remote_path, None);
+    }
+
+    #[test]
+    fn has_sub_unknown_when_scan_failed() {
+        let mut saved = HashMap::new();
+        saved.insert(
+            "abc123XY".to_string(),
+            CloudFileInfo {
+                remote_path: "gdrive:Saved/x [abc123XY].mp4".to_string(),
+                size: 5,
+                modified_at: None,
+                title: "t".to_string(),
+            },
+        );
+        let items = build_cloud_library(&saved, &[], &[], None);
+        assert_eq!(items[0].has_sub, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_progress_is_monotonic_and_sub_failure_is_unknown() {
+        let mut events = vec![];
+        let ok = run_sync_scans(
+            async { Ok::<_, String>(1) },
+            async { Ok::<_, String>(2) },
+            &mut |done, total| events.push((done, total)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, (1, Some(2)));
+        assert_eq!(events, vec![(0, 2), (1, 2), (2, 2)]);
+        assert!(events.windows(2).all(|w| w[0].0 <= w[1].0 && w[1].0 <= w[1].1));
+
+        let failed = run_sync_scans(
+            async { Ok::<_, String>(1) },
+            async { Err::<i32, _>("rclone timeout".to_string()) },
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed, (1, None));
     }
 }

@@ -142,6 +142,56 @@ pub async fn scan_remote_videos(
     parse_cloud_files(&out.stdout, remote_path)
 }
 
+pub async fn scan_subtitle_video_ids(
+    bin_dir: &Path,
+    subtitles_path: &str,
+) -> Result<std::collections::HashSet<String>, String> {
+    if !subtitles_path.contains(':') {
+        return Err("Invalid rclone path".to_string());
+    }
+    let rclone = find_binary("rclone", bin_dir)
+        .ok_or_else(|| "rclone is not installed".to_string())?;
+
+    let out = Command::new(rclone)
+        .args(["lsjson", "--files-only", "--no-mimetype", subtitles_path])
+        .env("PATH", build_env_path(bin_dir))
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run rclone: {e}"))?;
+
+    subtitle_scan_result(out.status.success(), &out.stdout, &out.stderr)
+}
+
+/// Folder missing on Drive = nobody has subs yet (empty set); any other failure = Err (unknown).
+fn subtitle_scan_result(
+    success: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<std::collections::HashSet<String>, String> {
+    if success {
+        return parse_subtitle_video_ids(stdout);
+    }
+    let err = String::from_utf8_lossy(stderr).trim().to_string();
+    if err.to_lowercase().contains("not found") {
+        return Ok(Default::default());
+    }
+    Err(err)
+}
+
+/// Parses `<video_id>_<lang>.json` names from the `_ytcs_subtitles` listing.
+pub fn parse_subtitle_video_ids(json: &[u8]) -> Result<std::collections::HashSet<String>, String> {
+    let items: Vec<RcloneItem> = serde_json::from_slice(json)
+        .map_err(|e| format!("Failed to parse rclone output: {e}"))?;
+    Ok(items
+        .into_iter()
+        .filter(|i| !i.is_dir)
+        .filter_map(|i| i.name.strip_suffix(".json").map(str::to_string))
+        .filter(|stem| !stem.ends_with("_raw"))
+        .filter_map(|stem| stem.rsplit_once('_').map(|(id, _)| id.to_string()))
+        .filter(|id| !id.is_empty())
+        .collect())
+}
+
 pub fn build_env_path(bin_dir: &Path) -> String {
     let current = std::env::var("PATH").unwrap_or_default();
     let sep = if cfg!(windows) { ";" } else { ":" };
@@ -687,5 +737,30 @@ mod cloud_scan_tests {
         assert_eq!(extract_title_from_filename("noext"), "noext");
         assert_eq!(extract_video_id_from_filename("Mr. Robot [abc-123_x].mp4").as_deref(), Some("abc-123_x"));
         assert_eq!(extract_video_id_from_filename("no-id.mp4"), None);
+    }
+
+    #[test]
+    fn parses_subtitle_video_ids_from_backup_listing() {
+        let sample = br#"[
+            {"Path":"abc123XY_vi.json","Name":"abc123XY_vi.json","Size":64,"IsDir":false},
+            {"Path":"abc123XY_en.json","Name":"abc123XY_en.json","Size":64,"IsDir":false},
+            {"Path":"dQw4w9WgXcQ_vi.json","Name":"dQw4w9WgXcQ_vi.json","Size":64,"IsDir":false},
+            {"Path":"my_vid_id_vi.json","Name":"my_vid_id_vi.json","Size":64,"IsDir":false},
+            {"Path":"abc123XY_raw.json","Name":"abc123XY_raw.json","Size":64,"IsDir":false},
+            {"Path":"notes.txt","Name":"notes.txt","Size":1,"IsDir":false},
+            {"Path":"sub","Name":"sub","Size":0,"IsDir":true}
+        ]"#;
+        let ids = parse_subtitle_video_ids(sample).unwrap();
+        let mut sorted: Vec<&str> = ids.iter().map(String::as_str).collect();
+        sorted.sort();
+        assert_eq!(sorted, vec!["abc123XY", "dQw4w9WgXcQ", "my_vid_id"]);
+    }
+
+    #[test]
+    fn subtitle_scan_missing_folder_is_empty_other_errors_are_unknown() {
+        let missing = subtitle_scan_result(false, b"", b"2026 ERROR : directory not found");
+        assert!(missing.unwrap().is_empty());
+        assert!(subtitle_scan_result(false, b"", b"Failed to create file system: timeout").is_err());
+        assert!(subtitle_scan_result(true, b"not json", b"").is_err());
     }
 }
