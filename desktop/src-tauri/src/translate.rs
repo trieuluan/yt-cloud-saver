@@ -26,6 +26,10 @@ pub struct SubtitleCue {
 pub enum OcrDecision {
     Accepted,
     Kept,
+    KeepFirst,
+    KeepSecond,
+    Merge,
+    KeepBoth,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -43,6 +47,13 @@ impl SubtitleCue {
             .ocr_review
             .as_mut()
             .ok_or("Cue has no OCR suggestion")?;
+        let duplicate_decision = matches!(
+            decision,
+            Some(OcrDecision::KeepFirst | OcrDecision::KeepSecond | OcrDecision::Merge | OcrDecision::KeepBoth)
+        );
+        if decision.is_some() && (review.suggestion.kind == SuggestionKind::Duplicate) != duplicate_decision {
+            return Err("Suggestion cannot use this decision".to_string());
+        }
         if decision == Some(OcrDecision::Accepted) {
             if review.suggestion.locked
                 || crate::ocr::suggestion::suggest(&self.original, &[]).locked
@@ -99,6 +110,7 @@ pub fn set_cached_ocr_decision(
         Some(
             crate::ocr::suggestion::SuggestionKind::Trim
                 | crate::ocr::suggestion::SuggestionKind::Uncertain
+                | crate::ocr::suggestion::SuggestionKind::Duplicate
         )
     );
     if !actionable {
@@ -297,6 +309,7 @@ fn queue_item_matches(bundle: &SubtitleBundle, item: &QueueDecision) -> bool {
                         review.suggestion.kind,
                         crate::ocr::suggestion::SuggestionKind::Trim
                             | crate::ocr::suggestion::SuggestionKind::Uncertain
+                            | crate::ocr::suggestion::SuggestionKind::Duplicate
                     )
                 })
             })
@@ -4095,6 +4108,34 @@ pub fn normalize_cues_for_mov_text(cues: &[SubtitleCue]) -> Vec<SubtitleCue> {
     merged
 }
 
+fn duplicate_resolutions(cues: &[SubtitleCue]) -> (Vec<bool>, BTreeMap<usize, (u64, u64, &str)>) {
+    use crate::ocr::suggestion::SuggestionKind;
+    let mut dropped = vec![false; cues.len()];
+    let mut merged = BTreeMap::new();
+    for (index, cue) in cues.iter().enumerate().skip(1) {
+        let Some(review) = cue.ocr_review.as_ref() else {
+            continue;
+        };
+        if review.suggestion.kind != SuggestionKind::Duplicate {
+            continue;
+        }
+        let first = &cues[index - 1];
+        match review.decision {
+            Some(OcrDecision::KeepFirst) => dropped[index] = true,
+            Some(OcrDecision::KeepSecond) => dropped[index - 1] = true,
+            Some(OcrDecision::Merge) => {
+                dropped[index] = true;
+                merged.insert(
+                    index - 1,
+                    (first.start_ms, first.end_ms.max(cue.end_ms), first.original.as_str()),
+                );
+            }
+            _ => {}
+        }
+    }
+    (dropped, merged)
+}
+
 pub fn write_srt_file(bundle: &SubtitleBundle, dest: &Path) -> Result<(), String> {
     let normalized = SubtitleBundle {
         video_id: bundle.video_id.clone(),
@@ -4123,7 +4164,19 @@ pub fn write_srt_file_with_mode(
     if mode == "reviewed" || mode == "signs" {
         use crate::ocr::suggestion::SuggestionKind;
         let mut entries: Vec<(u64, u64, &str)> = Vec::new();
-        for cue in &bundle.cues {
+        let (dropped, merged) = if mode == "reviewed" {
+            duplicate_resolutions(&bundle.cues)
+        } else {
+            (vec![false; bundle.cues.len()], BTreeMap::new())
+        };
+        for (index, cue) in bundle.cues.iter().enumerate() {
+            if dropped[index] {
+                continue;
+            }
+            if let Some(&(start, end, text)) = merged.get(&index) {
+                entries.push((start, end, text));
+                continue;
+            }
             let accepted = cue.ocr_review.as_ref().filter(|review| {
                 review.decision == Some(OcrDecision::Accepted)
                     && !review.suggestion.locked
@@ -4824,6 +4877,59 @@ mod tests {
             });
             assert!(cue.set_ocr_decision(Some(OcrDecision::Accepted)).is_err());
         }
+    }
+
+    #[test]
+    fn ocr_review_duplicate_decisions_resolve_on_export() {
+        use crate::ocr::suggestion::{Suggestion, SuggestionKind};
+        let cue = |start, end, kind, decision| SubtitleCue {
+            start_ms: start,
+            end_ms: end,
+            original: "同一句".into(),
+            translated: String::new(),
+            speaker: None,
+            ocr_review: Some(OcrReview {
+                suggestion: Suggestion {
+                    kind,
+                    keep: None,
+                    locked: false,
+                    stable_frames: 0,
+                    reason: String::new(),
+                    evidence: None,
+                },
+                decision,
+            }),
+        };
+        let bundle_with = |decision| SubtitleBundle {
+            video_id: "test".into(),
+            title: String::new(),
+            target_lang: "vi".into(),
+            source: "hardsub-ocr".into(),
+            ocr_engine: None,
+            hardsub_box: None,
+            partial: false,
+            glossary: BTreeMap::new(),
+            cast: BTreeMap::new(),
+            speaker_overrides: BTreeMap::new(),
+            scene_note: String::new(),
+            signs: Vec::new(),
+            cues: vec![
+                cue(0, 500, SuggestionKind::Keep, None),
+                cue(1500, 2000, SuggestionKind::Duplicate, Some(decision)),
+            ],
+        };
+        let root = std::env::temp_dir().join(format!("dup-export-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let out = root.join("out.srt");
+        write_srt_file_with_mode(&bundle_with(OcrDecision::KeepFirst), &out, "reviewed").unwrap();
+        let first = fs::read_to_string(&out).unwrap();
+        assert_eq!(first.matches("-->").count(), 1);
+        assert!(first.contains("00:00:00,000 --> 00:00:00,500"));
+        write_srt_file_with_mode(&bundle_with(OcrDecision::Merge), &out, "reviewed").unwrap();
+        let merged = fs::read_to_string(&out).unwrap();
+        assert_eq!(merged.matches("-->").count(), 1);
+        assert!(merged.contains("00:00:00,000 --> 00:00:02,000"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

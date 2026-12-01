@@ -22,6 +22,7 @@ pub enum SuggestionKind {
     Background,
     Sign,
     Uncertain,
+    Duplicate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

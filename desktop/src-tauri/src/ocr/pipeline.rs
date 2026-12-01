@@ -1085,7 +1085,7 @@ fn add_roi_suggestions(cues: &mut [SubtitleCue], frames: &[(u64, Vec<OcrTextBox>
                 <= ADJACENT_DUPLICATE_GAP_MS;
         if duplicate {
             if let Some(review) = cues[index].ocr_review.as_mut() {
-                review.suggestion.kind = crate::ocr::suggestion::SuggestionKind::Keep;
+                review.suggestion.kind = crate::ocr::suggestion::SuggestionKind::Duplicate;
                 review.suggestion.keep = None;
                 review.suggestion.reason = "Cue trùng với cue liền trước".to_string();
             }
@@ -1149,7 +1149,7 @@ mod tests {
         let duplicate_reason = "Cue trùng với cue liền trước";
         // gap = 1500 - 500 = 1000ms → within threshold, second cue of the pair is marked.
         assert_eq!(cues[1].ocr_review.as_ref().unwrap().suggestion.reason, duplicate_reason);
-        assert_eq!(cues[1].ocr_review.as_ref().unwrap().suggestion.kind, crate::ocr::suggestion::SuggestionKind::Keep);
+        assert_eq!(cues[1].ocr_review.as_ref().unwrap().suggestion.kind, crate::ocr::suggestion::SuggestionKind::Duplicate);
         assert!(cues[1].ocr_review.as_ref().unwrap().suggestion.keep.is_none());
         // First cue of the pair keeps its own suggestion.
         assert_ne!(cues[0].ocr_review.as_ref().unwrap().suggestion.reason, duplicate_reason);
