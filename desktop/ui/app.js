@@ -555,10 +555,6 @@ function renderJobs(jobs = [], translations = []) {
       const pulseDot = isActive
         ? `<span class="pulse-dot${kind === 'translate' ? ' translate' : ''}"></span>`
         : '';
-      const reviewCaches = OcrReview.jobCaches(job, translations);
-      const reviewAction = kind === 'translate' ? (reviewCaches.length
-        ? reviewCaches.map((sub) => `<button type="button" class="btn-ghost btn-xs" data-ocr-review="${escapeHtml(sub.fileName)}">Duyệt OCR · ${escapeHtml(sub.targetLang)}</button>`).join('')
-        : '<span class="ocr-job-unavailable"><button type="button" class="btn-ghost btn-xs" disabled>Duyệt OCR</button> Chưa có cache phụ đề OCR cho job này.</span>') : '';
 
       return `
         <div class="job-item">
@@ -567,7 +563,6 @@ function renderJobs(jobs = [], translations = []) {
             ${actionBtn}
           </div>
           <div class="job-meta">${pulseDot}${escapeHtml(job.stageText || job.status)} · ${escapeHtml(job.remote || '')}</div>
-          ${reviewAction}
           ${job.error ? `<div class="job-error">${escapeHtml(job.error)}</div>` : ''}
           <div class="bar"><div class="bar-fill ${barCls}" style="width:${visualPct}%"></div></div>
           ${
