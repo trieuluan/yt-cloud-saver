@@ -584,13 +584,83 @@ function renderJobs(jobs = [], translations = []) {
   const openDropdownKind = openDropdownEl?.getAttribute('data-kind') || null;
   const openDropdownFile = openDropdownEl?.getAttribute('data-file') || null;
 
-  const subHtml = cachedItems
+  const formatSubBytes = (bytes) => {
+    const n = Number(bytes) || 0;
+    if (!n) return '';
+    if (n < 1024) return `${n} B`;
+    return `${(n / 1024).toFixed(1)} KB`;
+  };
+
+  const formatRelativeTime = (iso) => {
+    const ts = Date.parse(iso);
+    if (!Number.isFinite(ts)) return 'Vừa xong';
+    const diffMin = Math.max(1, Math.round((Date.now() - ts) / 60000));
+    if (diffMin < 60) return `${diffMin} phút trước`;
+    const diffHr = Math.round(diffMin / 60);
+    if (diffHr < 24) return `${diffHr} giờ trước`;
+    return `${Math.round(diffHr / 24)} ngày trước`;
+  };
+
+  const recentDoneTranslate = translateJobs.find((j) => j.status === 'done');
+  const recentCaches = recentDoneTranslate ? OcrReview.jobCaches(recentDoneTranslate, translations) : [];
+  const recentCache = recentCaches[0];
+  const recentPending = recentCache
+    ? (recentCache.mismatchCount || 0) + (recentCache.duplicateCount || 0) + (recentCache.noiseCount || 0)
+    : 0;
+  const recentBannerHtml = recentDoneTranslate && recentCache
+    ? `
+      <div class="entry-section-label">
+        <span>Tác vụ vừa hoàn tất</span>
+        <span class="mono-time">${escapeHtml(recentDoneTranslate.finishedAt ? formatRelativeTime(recentDoneTranslate.finishedAt) : 'Vừa xong')}</span>
+      </div>
+      <div class="job-banner">
+        <div class="job-banner-info">
+          <div class="job-banner-title">${escapeHtml(recentDoneTranslate.title || recentCache.title)}</div>
+          <div class="job-banner-sub">
+            <span class="sub-badge sub-badge-done">✓ Đã tạo &amp; dịch ${recentCache.lineCount || 0} cue</span>
+            <span>${recentPending > 0 ? `Phát hiện <strong>${recentPending} mục cần rà soát</strong> từ frame OCR` : 'Không có mục cần rà soát'}</span>
+          </div>
+        </div>
+        <button type="button" class="sub-btn sub-btn-primary" data-ocr-review="${escapeHtml(recentCache.fileName)}">Duyệt &amp; Sửa Sub (${recentPending}) ›</button>
+      </div>
+    `
+    : '';
+
+  let firstPendingRendered = false;
+  const subCardsHtml = cachedItems
     .map(
       (sub) => {
         const isRerunOpen = openDropdownKind === 'rerun' && openDropdownFile === sub.fileName ? ' open' : '';
         const isExportOpen = openDropdownKind === 'export' && openDropdownFile === sub.fileName ? ' open' : '';
-        const srcText = sub.ocrEngine ? `${sub.source} (${sub.ocrEngine})` : sub.source;
-        const signsBadge = sub.signCount ? ` · 🏷 ${sub.signCount} signs` : '';
+        const mismatchCount = Number(sub.mismatchCount) || 0;
+        const duplicateCount = Number(sub.duplicateCount) || 0;
+        const noiseCount = Number(sub.noiseCount) || 0;
+        const reviewedCount = Number(sub.reviewedCount) || 0;
+        const pendingCount = mismatchCount + duplicateCount + noiseCount;
+        const sizeLabel = formatSubBytes(sub.sizeBytes);
+        const metaParts = [`${sub.lineCount} cue`, sizeLabel].filter(Boolean).join(' · ');
+        const isOcr = OcrReview.isOcrSource(sub.source);
+        const badges = [];
+        if (mismatchCount > 0) badges.push(`<span class="sub-badge sub-badge-mismatch">${mismatchCount} sai frame</span>`);
+        if (duplicateCount > 0) badges.push(`<span class="sub-badge sub-badge-duplicate">${duplicateCount} cue trùng</span>`);
+        if (noiseCount > 0) badges.push(`<span class="sub-badge sub-badge-noise">${noiseCount} nhiễu</span>`);
+        if (reviewedCount > 0 && pendingCount > 0) badges.push(`<span class="sub-badge sub-badge-done">${reviewedCount} đã sửa</span>`);
+        if (pendingCount === 0 && isOcr) badges.push('<span class="sub-badge sub-badge-done">✓ Đã sạch · 0 mục chờ</span>');
+        if (!badges.length) badges.push(`<span class="file-meta">${escapeHtml(sub.source)}</span>`);
+
+        let reviewActionBtn = '';
+        if (pendingCount > 0) {
+          const isPrimary = !firstPendingRendered;
+          firstPendingRendered = true;
+          reviewActionBtn = isPrimary
+            ? `<button type="button" class="sub-btn sub-btn-sm sub-btn-primary" data-ocr-review="${escapeHtml(sub.fileName)}">Duyệt &amp; Sửa ›</button>`
+            : `<button type="button" class="sub-btn sub-btn-sm" data-ocr-review="${escapeHtml(sub.fileName)}">Duyệt &amp; Sửa (${pendingCount}) ›</button>`;
+        } else if (isOcr && reviewedCount > 0) {
+          reviewActionBtn = `<button type="button" class="sub-btn sub-btn-sm" data-ocr-review="${escapeHtml(sub.fileName)}" data-ocr-review-state="5">Xem lịch sử sửa</button>`;
+        } else if (isOcr) {
+          reviewActionBtn = `<button type="button" class="sub-btn sub-btn-sm" data-ocr-review="${escapeHtml(sub.fileName)}">Duyệt &amp; Sửa ›</button>`;
+        }
+
         const reocrOption = latestOcrStatus.ready
           ? `
                 <button type="button" class="export-option" data-reocr-sub="${escapeHtml(sub.fileName)}" title="Re-scan video frames with Hardsub & Sign OCR, run WeSpeaker, and translate">
@@ -599,35 +669,40 @@ function renderJobs(jobs = [], translations = []) {
                 </button>`
           : '';
         return `
-      <div class="job-item">
-        <div class="job-title"><span class="kind-pill kind-sub">Sub ✓</span>${escapeHtml(sub.title)}</div>
-        <div class="sub-footer">
-          <div class="job-meta">${escapeHtml(sub.targetLang)} · ${escapeHtml(srcText)} · ${sub.lineCount} lines${signsBadge}</div>
-          <div class="btn-group">
-            ${OcrReview.isOcrSource(sub.source) ? `<button type="button" class="btn-ghost btn-xs" data-ocr-review="${escapeHtml(sub.fileName)}">Duyệt OCR</button>` : ''}
-            <div class="export-dropdown${isRerunOpen}" data-kind="rerun" data-file="${escapeHtml(sub.fileName)}">
-              <button type="button" class="btn-accent-ghost btn-xs" data-rerun-toggle="${escapeHtml(sub.fileName)}" title="Re-translate, Re-OCR video frames, or Force Whisper audio">↻ Re-run ▾</button>
-              <div class="export-menu rerun-menu">
-                <button type="button" class="export-option" data-retranslate-sub="${escapeHtml(sub.fileName)}" title="Keep cached transcription/OCR & signs and only re-translate lines">
-                  <span class="menu-item-title" style="color:#d8b4fe;">↻ Re-translate</span>
-                  <span class="menu-item-desc">Keep cached text &amp; signs · AI translates again (fast)</span>
-                </button>${reocrOption}
-                <button type="button" class="export-option" data-rewhisper-sub="${escapeHtml(sub.fileName)}" title="Ignore video hardsub, download audio, force Whisper & translate">
-                  <span class="menu-item-title" style="color:#7dd3fc;">🎙 Force Whisper + Translate</span>
-                  <span class="menu-item-desc">Ignore video text · Force Whisper from audio</span>
-                </button>
-              </div>
-            </div>
-            <div class="export-dropdown${isExportOpen}" data-kind="export" data-file="${escapeHtml(sub.fileName)}">
-              <button type="button" class="btn-ghost btn-xs" data-export-toggle="${escapeHtml(sub.fileName)}">Export .srt ▾</button>
-              <div class="export-menu">
-                <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="translated">Translated (${escapeHtml(sub.targetLang)})</button>
-                <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="original">Original (sub gốc)</button>
-                <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="bilingual">Bilingual (song ngữ)</button>
-              </div>
-            </div>
-            <button class="btn-danger-ghost btn-xs" data-delete-sub="${escapeHtml(sub.fileName)}">Delete</button>
+      <div class="library-card${pendingCount > 0 ? ' highlight' : ''}">
+        <div class="library-info">
+          <div class="library-filename">
+            <span>${escapeHtml(sub.title)}</span>
+            <span class="mono-time">${escapeHtml(metaParts)}</span>
           </div>
+          <div class="library-badges">
+            ${badges.join('')}
+          </div>
+        </div>
+        <div class="library-actions">
+          ${reviewActionBtn}
+          <div class="export-dropdown${isRerunOpen}" data-kind="rerun" data-file="${escapeHtml(sub.fileName)}">
+            <button type="button" class="btn-accent-ghost btn-xs" data-rerun-toggle="${escapeHtml(sub.fileName)}" title="Re-translate, Re-OCR video frames, or Force Whisper audio">↻ Re-run ▾</button>
+            <div class="export-menu rerun-menu">
+              <button type="button" class="export-option" data-retranslate-sub="${escapeHtml(sub.fileName)}" title="Keep cached transcription/OCR & signs and only re-translate lines">
+                <span class="menu-item-title" style="color:#d8b4fe;">↻ Re-translate</span>
+                <span class="menu-item-desc">Keep cached text &amp; signs · AI translates again (fast)</span>
+              </button>${reocrOption}
+              <button type="button" class="export-option" data-rewhisper-sub="${escapeHtml(sub.fileName)}" title="Ignore video hardsub, download audio, force Whisper & translate">
+                <span class="menu-item-title" style="color:#7dd3fc;">🎙 Force Whisper + Translate</span>
+                <span class="menu-item-desc">Ignore video text · Force Whisper from audio</span>
+              </button>
+            </div>
+          </div>
+          <div class="export-dropdown${isExportOpen}" data-kind="export" data-file="${escapeHtml(sub.fileName)}">
+            <button type="button" class="btn-ghost btn-xs" data-export-toggle="${escapeHtml(sub.fileName)}">Export .srt ▾</button>
+            <div class="export-menu">
+              <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="translated">Translated (${escapeHtml(sub.targetLang)})</button>
+              <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="original">Original (sub gốc)</button>
+              <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="bilingual">Bilingual (song ngữ)</button>
+            </div>
+          </div>
+          <button class="btn-danger-ghost btn-xs" data-delete-sub="${escapeHtml(sub.fileName)}">Delete</button>
         </div>
       </div>
     `;
@@ -635,7 +710,21 @@ function renderJobs(jobs = [], translations = []) {
     )
     .join('');
 
-  jobsList.innerHTML = jobHtml + renderTranslateSectionHtml(translateJobs, cachedItems) + subHtml;
+  const subHtml = cachedItems.length
+    ? `
+      <div class="entry-section-label" style="margin-top:6px;">
+        <span>Thư viện phụ đề (${cachedItems.length} file)</span>
+        <span>Chọn file để rà soát hoặc sửa trực tiếp</span>
+      </div>
+      <div class="library-list">${subCardsHtml}</div>
+      <div class="action-footer library-footer">
+        <span class="file-meta">Tự động quét lỗi OCR, cue trùng và nhiễu sau mỗi job hardsub</span>
+        <button type="button" class="sub-btn sub-btn-sm" data-open-sub-folder>Mở thư mục sub</button>
+      </div>
+    `
+    : '';
+
+  jobsList.innerHTML = jobHtml + recentBannerHtml + renderTranslateSectionHtml(translateJobs, cachedItems) + subHtml;
   const reopened = jobsList.querySelector('.export-dropdown.open');
   if (reopened) positionDropdownMenu(reopened);
 }
@@ -653,6 +742,7 @@ function renderTranslateSectionHtml(translateJobs = [], cachedItems = []) {
   const sorted = TranslateQueue.sortJobs(translateJobs, activitySort);
   const active = TranslateQueue.activeJob(sorted);
   const queued = TranslateQueue.queuedItems(translateJobs);
+  if (!active && !queued.length && cachedItems.length) return '';
   const label = active ? 'Hàng chờ dịch' : 'Thư viện phụ đề';
   const hint = active
     ? `${queued.length} tệp đang chờ · job hiện tại chạy xong sẽ tự chuyển sang hàng chờ.`
@@ -1677,7 +1767,18 @@ jobsList.addEventListener('click', async (e) => {
   }
   const reviewButton = target.closest('[data-ocr-review]');
   if (reviewButton) {
-    await openOcrReview(reviewButton.dataset.ocrReview);
+    const initialState = reviewButton.dataset.ocrReviewState || null;
+    await openOcrReview(reviewButton.dataset.ocrReview, initialState ? { initialState } : undefined);
+    return;
+  }
+  const openSubFolderBtn = target.closest('[data-open-sub-folder]');
+  if (openSubFolderBtn) {
+    try {
+      await invoke('open_subtitles_folder');
+    } catch (err) {
+      activityHint.classList.remove('hidden');
+      activityHint.textContent = `Cannot open folder: ${err}`;
+    }
     return;
   }
   const toggleBtn = target.closest('[data-export-toggle], [data-rerun-toggle]');

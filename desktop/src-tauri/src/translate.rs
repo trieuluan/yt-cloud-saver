@@ -284,6 +284,203 @@ pub fn restore_applied_cue(
     Ok(cache_token(&data))
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedOcrChange {
+    pub action: String,
+    pub cue_index: usize,
+    pub expected_start_ms: u64,
+    pub expected_original: String,
+    #[serde(default)]
+    pub original: Option<String>,
+    #[serde(default)]
+    pub translated: Option<String>,
+    #[serde(default)]
+    pub start_ms: Option<u64>,
+    #[serde(default)]
+    pub end_ms: Option<u64>,
+    #[serde(default)]
+    pub keep_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitOcrReviewResult {
+    pub token: String,
+    pub backup_path: String,
+    pub srt_path: String,
+    pub cue_count: usize,
+}
+
+pub fn commit_ocr_review_changes(
+    data_dir: &Path,
+    file_name: &str,
+    expected_token: &str,
+    changes: Vec<StagedOcrChange>,
+    export_mode: Option<&str>,
+) -> Result<CommitOcrReviewResult, String> {
+    let _guard = QUEUE_DECISIONS_LOCK
+        .lock()
+        .map_err(|error| error.to_string())?;
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return Err("Invalid file name".to_string());
+    }
+    let path = data_dir.join("subtitles").join(file_name);
+    let raw = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    if cache_token(raw.as_bytes()) != expected_token {
+        return Err("Item changed; reload the review".into());
+    }
+    let mut document: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if document.get("partial").and_then(Value::as_bool) == Some(true) {
+        return Err("Cannot save while subtitle is still generating".to_string());
+    }
+
+    let backup_path = path.with_extension("json.bak");
+    fs::copy(&path, &backup_path).map_err(|error| format!("Backup failed: {error}"))?;
+
+    let mut remove_indices: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    {
+        let cues = document
+            .get_mut("cues")
+            .and_then(Value::as_array_mut)
+            .ok_or("Missing cues array")?;
+
+        for change in &changes {
+            let cue = cues.get(change.cue_index).ok_or("Cue not found")?;
+            if cue.get("startMs").and_then(Value::as_u64) != Some(change.expected_start_ms)
+                || cue.get("original").and_then(Value::as_str) != Some(change.expected_original.as_str())
+            {
+                return Err(format!("Cue #{} changed; reload the review", change.cue_index + 1));
+            }
+
+            match change.action.as_str() {
+                "replace" | "manual" => {
+                    let obj = cues
+                        .get_mut(change.cue_index)
+                        .and_then(Value::as_object_mut)
+                        .ok_or("Cue not found")?;
+                    if let Some(orig) = change.original.as_deref() {
+                        if !orig.trim().is_empty() {
+                            obj.insert("original".into(), Value::String(orig.trim().to_string()));
+                        }
+                    }
+                    if let Some(trans) = change.translated.as_deref() {
+                        if !trans.trim().is_empty() {
+                            obj.insert("translated".into(), Value::String(trans.trim().to_string()));
+                        }
+                    }
+                    if let Some(review) = obj.get_mut("ocrReview").and_then(Value::as_object_mut) {
+                        review.insert("decision".into(), Value::String("accepted".into()));
+                    }
+                }
+                "keep" => {
+                    let obj = cues
+                        .get_mut(change.cue_index)
+                        .and_then(Value::as_object_mut)
+                        .ok_or("Cue not found")?;
+                    if let Some(review) = obj.get_mut("ocrReview").and_then(Value::as_object_mut) {
+                        review.insert("decision".into(), Value::String("kept".into()));
+                    }
+                }
+                "delete" => {
+                    remove_indices.insert(change.cue_index);
+                }
+                "merge" => {
+                    let prev_idx = change.cue_index.checked_sub(1).ok_or("Missing previous cue for merge")?;
+                    let keep_idx = change.keep_index.unwrap_or(change.cue_index);
+                    let drop_idx = if keep_idx == change.cue_index { prev_idx } else { change.cue_index };
+                    let obj = cues
+                        .get_mut(keep_idx)
+                        .and_then(Value::as_object_mut)
+                        .ok_or("Merge target cue not found")?;
+                    if let Some(start_ms) = change.start_ms {
+                        obj.insert("startMs".into(), Value::Number(start_ms.into()));
+                    }
+                    if let Some(end_ms) = change.end_ms {
+                        obj.insert("endMs".into(), Value::Number(end_ms.into()));
+                    }
+                    if let Some(orig) = change.original.as_deref() {
+                        if !orig.trim().is_empty() {
+                            obj.insert("original".into(), Value::String(orig.trim().to_string()));
+                        }
+                    }
+                    if let Some(trans) = change.translated.as_deref() {
+                        if !trans.trim().is_empty() {
+                            obj.insert("translated".into(), Value::String(trans.trim().to_string()));
+                        }
+                    }
+                    if let Some(review) = obj.get_mut("ocrReview").and_then(Value::as_object_mut) {
+                        review.insert("decision".into(), Value::String("merge".into()));
+                    }
+                    remove_indices.insert(drop_idx);
+                }
+                "keep_first" | "keep_second" => {
+                    let prev_idx = change.cue_index.checked_sub(1).ok_or("Missing previous cue")?;
+                    let (keep_idx, drop_idx) = if change.action == "keep_first" {
+                        (prev_idx, change.cue_index)
+                    } else {
+                        (change.cue_index, prev_idx)
+                    };
+                    let obj = cues
+                        .get_mut(keep_idx)
+                        .and_then(Value::as_object_mut)
+                        .ok_or("Target cue not found")?;
+                    if let Some(review) = obj.get_mut("ocrReview").and_then(Value::as_object_mut) {
+                        review.insert("decision".into(), Value::String(change.action.clone()));
+                    }
+                    remove_indices.insert(drop_idx);
+                }
+                other => return Err(format!("Unknown staged action: {other}")),
+            }
+        }
+
+        for idx in remove_indices.into_iter().rev() {
+            if idx < cues.len() {
+                cues.remove(idx);
+            }
+        }
+    }
+
+    let data = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
+    atomic_cache_write(&path, &data)?;
+
+    let bundle: SubtitleBundle = serde_json::from_slice(&data).map_err(|error| error.to_string())?;
+    let downloads = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Downloads"))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = fs::create_dir_all(&downloads);
+    let safe_title: String = bundle
+        .title
+        .chars()
+        .map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .take(80)
+        .collect();
+    let base = if safe_title.trim().is_empty() {
+        bundle.video_id.clone()
+    } else {
+        format!("{} [{}]", safe_title.trim(), bundle.video_id)
+    };
+    let mode = export_mode.unwrap_or("translated");
+    let suffix = match mode {
+        "original" => "original".to_string(),
+        "bilingual" => format!("{}+orig", bundle.target_lang),
+        _ => bundle.target_lang.clone(),
+    };
+    let srt_dest = downloads.join(format!("{base}.{suffix}.srt"));
+    if srt_dest.exists() {
+        let srt_bak = downloads.join(format!("{base}.{suffix}.srt.bak"));
+        let _ = fs::copy(&srt_dest, &srt_bak);
+    }
+    write_srt_file_with_mode(&bundle, &srt_dest, mode)?;
+
+    Ok(CommitOcrReviewResult {
+        token: cache_token(&data),
+        backup_path: backup_path.to_string_lossy().to_string(),
+        srt_path: srt_dest.to_string_lossy().to_string(),
+        cue_count: bundle.cues.len(),
+    })
+}
+
 pub fn get_cached_ocr_review(data_dir: &Path, file_name: &str) -> Result<SubtitleBundle, String> {
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
@@ -721,6 +918,11 @@ pub struct SubtitleSummary {
     pub ocr_engine: Option<String>,
     pub line_count: usize,
     pub sign_count: usize,
+    pub mismatch_count: usize,
+    pub duplicate_count: usize,
+    pub noise_count: usize,
+    pub reviewed_count: usize,
+    pub size_bytes: u64,
 }
 
 fn cache_path(data_dir: &Path, video_id: &str, target_lang: &str) -> PathBuf {
@@ -3889,6 +4091,39 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
         if file_name.ends_with("_raw.json") {
             continue;
         }
+        let (mut mismatch_count, mut duplicate_count, mut noise_count, mut reviewed_count) =
+            (0usize, 0usize, 0usize, 0usize);
+        for cue in &bundle.cues {
+            let Some(review) = &cue.ocr_review else {
+                continue;
+            };
+            let differs = review
+                .suggestion
+                .keep
+                .as_deref()
+                .map(|keep| {
+                    let norm_keep = keep.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let norm_orig = cue.original.split_whitespace().collect::<Vec<_>>().join(" ");
+                    !norm_keep.is_empty() && norm_keep != norm_orig
+                })
+                .unwrap_or(false);
+            let is_dup = review.suggestion.kind == crate::ocr::suggestion::SuggestionKind::Duplicate;
+            let is_trim = review.suggestion.kind == crate::ocr::suggestion::SuggestionKind::Trim;
+            let is_uncertain =
+                review.suggestion.kind == crate::ocr::suggestion::SuggestionKind::Uncertain;
+            if review.decision.is_some() {
+                if is_dup || ((is_trim || is_uncertain) && differs) {
+                    reviewed_count += 1;
+                }
+            } else if is_dup {
+                duplicate_count += 1;
+            } else if is_trim && differs {
+                noise_count += 1;
+            } else if is_uncertain && differs {
+                mismatch_count += 1;
+            }
+        }
+        let size_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(raw.len() as u64);
         out.push(SubtitleSummary {
             file_name,
             title: if bundle.title.is_empty() {
@@ -3902,6 +4137,11 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
             ocr_engine: bundle.ocr_engine,
             line_count: bundle.cues.len(),
             sign_count: bundle.signs.len(),
+            mismatch_count,
+            duplicate_count,
+            noise_count,
+            reviewed_count,
+            size_bytes,
         });
     }
     out.sort_by(|a, b| a.title.cmp(&b.title));

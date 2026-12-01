@@ -391,6 +391,41 @@ async fn restore_applied_cue(
 }
 
 #[tauri::command]
+async fn commit_ocr_review_changes(
+    state: State<'_, AppState>,
+    file_name: String,
+    expected_token: String,
+    changes: Vec<translate::StagedOcrChange>,
+    export_mode: Option<String>,
+) -> Result<translate::CommitOcrReviewResult, String> {
+    translate::commit_ocr_review_changes(
+        &state.data_dir,
+        &file_name,
+        &expected_token,
+        changes,
+        export_mode.as_deref(),
+    )
+}
+
+#[tauri::command]
+async fn open_subtitles_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.data_dir.join("subtitles");
+    let _ = std::fs::create_dir_all(&dir);
+    let status = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(&dir).status()
+    } else if cfg!(target_os = "windows") {
+        std::process::Command::new("explorer").arg(&dir).status()
+    } else {
+        std::process::Command::new("xdg-open").arg(&dir).status()
+    }
+    .map_err(|e| format!("Failed to open folder: {e}"))?;
+    if !status.success() {
+        return Err("Failed to open subtitles folder".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn delete_subtitle_cache(state: State<'_, AppState>, file_name: String) -> Result<(), String> {
     translate::delete_cached_subtitle(&state.data_dir, &file_name)
 }
@@ -631,6 +666,8 @@ pub fn run() {
             rewhisper_subtitle_cache,
             reocr_subtitle_cache,
             restore_applied_cue,
+            commit_ocr_review_changes,
+            open_subtitles_folder,
             backup_subtitles_cloud,
             restore_subtitles_cloud,
             check_app_update,
