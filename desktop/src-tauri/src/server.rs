@@ -595,6 +595,7 @@ mod http_api_tests {
     // multi_thread: curl blocks this task, the spawned axum server must still run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn config_http_never_leaks_keys_and_blocks_foreign_origins() {
+        let _g = crate::secrets::WHISPER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("YTCS_KEYRING_SERVICE", "com.louis.yt-cloud-saver-test");
         let dir = std::env::temp_dir().join(format!("ytcs-http-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();

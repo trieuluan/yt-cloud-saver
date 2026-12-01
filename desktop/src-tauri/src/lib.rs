@@ -1,5 +1,6 @@
 mod config;
 mod diarize;
+mod download;
 mod jobs;
 mod ocr;
 mod rclone_stream;
@@ -106,6 +107,73 @@ async fn sync_cloud_ids(app: tauri::AppHandle, state: State<'_, AppState>) -> Re
             let _ = app.emit("cloud-sync-progress", CloudSyncProgress { done, total });
         })
         .await
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadProgress {
+    video_id: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cancelled: bool,
+    percent: u8,
+    size_text: Option<String>,
+    speed_text: Option<String>,
+}
+
+/// `rclone copyto` a Drive file to `dest_dir` (default: config `download_dir`).
+/// Emits `download-progress` (keyed by `videoId`, no jobId; downloads bypass the job queue => no history).
+/// Cancel: `cancel_cloud_download` => final event `{videoId, cancelled: true}` + error code `cancelled`. Errors: `{code: disk_full|not_writable|not_found|other, message}`.
+#[tauri::command]
+async fn download_cloud_video(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    video_id: String,
+    dest_dir: Option<String>,
+    conflict_policy: download::ConflictPolicy,
+) -> Result<download::DownloadOutcome, download::DownloadError> {
+    let info = state
+        .jobs
+        .get_saved_file(&video_id)
+        .await
+        .ok_or_else(|| download::DownloadError::new("not_found", "video not in cloud library"))?;
+    let cfg = load_config(&state.data_dir);
+    let dir = download::resolve_dest_dir(dest_dir.as_deref(), &cfg.download_dir);
+    let rclone = tools::find_binary("rclone", &state.bin_dir)
+        .ok_or_else(|| download::DownloadError::new("other", "rclone is not installed"))?;
+    let (cancel, _guard) = download::register(&video_id)
+        .ok_or_else(|| download::DownloadError::new("other", "already downloading"))?;
+    let vid = video_id.clone();
+    let app2 = app.clone();
+    let vid2 = video_id.clone();
+    let res = download::download_file(
+        &rclone,
+        &tools::build_env_path(&state.bin_dir),
+        &info.remote_path,
+        info.size,
+        &dir,
+        conflict_policy,
+        &cancel,
+        move |percent, size_text, speed_text| {
+            let _ = app.emit(
+                "download-progress",
+                DownloadProgress { video_id: vid.clone(), cancelled: false, percent, size_text, speed_text },
+            );
+        },
+    )
+    .await;
+    if matches!(&res, Err(e) if e.code == "cancelled") {
+        let _ = app2.emit(
+            "download-progress",
+            DownloadProgress { video_id: vid2, cancelled: true, percent: 0, size_text: None, speed_text: None },
+        );
+    }
+    res
+}
+
+/// Cancel a running `download_cloud_video`. Returns false if none active for `video_id`.
+#[tauri::command]
+async fn cancel_cloud_download(video_id: String) -> bool {
+    download::cancel(&video_id)
 }
 
 /// Unified Cloud Library: cloud files + local jobs + subtitle cache, deduped by video_id.
@@ -605,6 +673,12 @@ pub fn run() {
             // and pin every rclone invocation to <data_dir>/rclone.conf (chmod 0600).
             let _ = config::migrate_secrets(&data_dir);
             ensure_rclone_config(&data_dir);
+            // B3: sweep orphaned `.partial` files (app-pattern, >24h) left by a killed download.
+            {
+                let cfg = load_config(&data_dir);
+                let dir = download::resolve_dest_dir(None, &cfg.download_dir);
+                download::cleanup_orphan_partials(&dir, download::ORPHAN_MAX_AGE);
+            }
 
             let jobs = JobManager::new(data_dir.clone(), bin_dir.clone());
             let rclone_serve = Arc::new(RcloneServeManager::new());
@@ -709,6 +783,8 @@ pub fn run() {
             save_url,
             sync_cloud_ids,
             get_cloud_library,
+            download_cloud_video,
+            cancel_cloud_download,
             download_missing_tools,
             test_ai_connection,
             test_whisper_cloud,

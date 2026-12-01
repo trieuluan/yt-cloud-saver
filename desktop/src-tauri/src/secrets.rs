@@ -304,6 +304,10 @@ fn vault_delete(data_dir: &Path, id: &str) {
     }
 }
 
+/// Tests that touch the fixed `whisper/cloud` id share one keyring namespace; hold this to serialize them.
+#[cfg(test)]
+pub(crate) static WHISPER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;

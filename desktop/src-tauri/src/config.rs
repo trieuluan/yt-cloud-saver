@@ -144,6 +144,9 @@ pub struct AppConfig {
     pub max_concurrent: usize,
     pub keep_local: bool,
     pub temp_dir: String,
+    /// Default folder for `download_cloud_video`; empty = OS Downloads folder.
+    #[serde(default)]
+    pub download_dir: String,
 }
 
 fn default_ai_provider() -> String {
@@ -245,6 +248,7 @@ impl Default for AppConfig {
             max_concurrent: 2,
             keep_local: false,
             temp_dir,
+            download_dir: String::new(),
         }
     }
 }
@@ -252,6 +256,7 @@ impl Default for AppConfig {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigPatch {
+    pub download_dir: Option<String>,
     pub rclone_remote: Option<String>,
     pub group_by_channel: Option<bool>,
     pub quality: Option<String>,
@@ -466,6 +471,9 @@ pub fn take_migration_notice() -> Option<usize> {
 pub fn save_config(data_dir: &Path, patch: ConfigPatch) -> Result<AppConfig, String> {
     fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let mut cfg = load_config(data_dir);
+    if let Some(d) = patch.download_dir {
+        cfg.download_dir = d.trim().to_string();
+    }
     if let Some(remote) = patch.rclone_remote {
         cfg.rclone_remote = remote.trim().to_string();
     }
@@ -684,6 +692,7 @@ mod secrets_migration_tests {
 
     #[test]
     fn migrate_moves_keys_out_of_config_and_is_idempotent() {
+        let _g = secrets::WHISPER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let d = tmp_dir();
         let provider = format!("migtest-{}", uuid::Uuid::new_v4());
         let legacy = serde_json::json!({

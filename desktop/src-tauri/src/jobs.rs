@@ -212,7 +212,7 @@ struct DownloadProgress {
 }
 
 impl DownloadProgress {
-    fn observe(&mut self, line: &str) -> Option<u8> {
+    pub(crate) fn observe(&mut self, line: &str) -> Option<u8> {
         if self.stream_total.is_none() {
             if let Some(total) = parse_ytdlp_stream_count(line) {
                 self.stream_total = Some(total);
@@ -283,7 +283,7 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 #[derive(Default)]
-struct UploadProgress {
+pub(crate) struct UploadProgress {
     local_total_bytes: u64,
     observed_total_bytes: u64,
     transferred_bytes: u64,
@@ -291,7 +291,7 @@ struct UploadProgress {
 }
 
 impl UploadProgress {
-    fn new(total_bytes: u64) -> Self {
+    pub(crate) fn new(total_bytes: u64) -> Self {
         Self {
             local_total_bytes: total_bytes,
             observed_total_bytes: total_bytes,
@@ -300,7 +300,7 @@ impl UploadProgress {
         }
     }
 
-    fn observe(&mut self, line: &str) -> Option<(u8, Option<String>, Option<String>)> {
+    pub(crate) fn observe(&mut self, line: &str) -> Option<(u8, Option<String>, Option<String>)> {
         let (transferred, total, speed_part) = parse_rclone_progress(line)?;
         self.transferred_bytes = transferred;
         if total > self.observed_total_bytes {
