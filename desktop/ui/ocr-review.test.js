@@ -14,7 +14,12 @@ const sign = { original: '屏幕文字', ocrReview: { suggestion: { kind: 'sign'
 const protectedCue = { original: '去', ocrReview: { suggestion: { kind: 'keep', locked: true, keep: null } } };
 const uncertainCue = { original: '不确定的字幕', ocrReview: { suggestion: { kind: 'uncertain', locked: false, keep: null } } };
 const cues = [cue, sign, protectedCue, uncertainCue];
-assert.deepEqual(OcrReview.reviewQueue(cues), [0, 3]);
+assert.deepEqual(OcrReview.reviewQueue(cues), [0]);
+const uncertainWithProposal = { original: '不确定的字幕', ocrReview: { suggestion: { kind: 'uncertain', locked: false, keep: '不确定的字幕改' } } };
+assert.deepEqual(OcrReview.reviewQueue([uncertainCue, uncertainWithProposal]), [1]);
+assert.equal(OcrReview.canApply(cue), true);
+assert.equal(OcrReview.canApply({ original: '完整', ocrReview: { suggestion: { kind: 'trim', keep: '完整' } } }), false);
+assert.equal(OcrReview.canApply({ original: '完整 ', ocrReview: { suggestion: { kind: 'trim', keep: ' 完整' } } }), false);
 assert.equal(OcrReview.signCues(cues)[0].index, 1);
 assert.equal(OcrReview.isProtected(protectedCue), true);
 assert.equal(OcrReview.isProtected(cue), false);
@@ -46,7 +51,7 @@ const caches = [
 assert.deepEqual(OcrReview.jobCaches(job, caches).map((cache) => cache.source), ['hardsub-ocr']);
 
 const bundle = { cues: [{ ...cue, startMs: 0, endMs: 1000 }, { ...sign, startMs: 0, endMs: 1000 }], signs: [{ original: sign.original, startMs: 0, endMs: 1000 }] };
-assert.deepEqual(OcrReview.items({ cues }, 'ocr').map(OcrReview.key), ['ocr:0', 'ocr:3']);
+assert.deepEqual(OcrReview.items({ cues }, 'ocr').map(OcrReview.key), ['ocr:0']);
 const signItems = OcrReview.items(bundle, 'sign');
 assert.deepEqual(signItems.map(OcrReview.key), ['sign:0', 'proposal:1']);
 const saved = { 'sign:0': 'deferred', 'proposal:1': 'accepted' };
@@ -67,32 +72,37 @@ async function interactionCheck() {
   const fixture = { title: 'Fixture', videoId: 'fixture', cues: [{ ...cue, startMs: 0, endMs: 1000 }], signs: [] };
   let records = [], fail = false;
   const invoke = async (command, args) => {
-    if (command === 'get_queue_snapshot') return { bundle: structuredClone(fixture), decisions: structuredClone(records), token: 'fixture-token', unresolved: 1 };
+    if (command === 'get_queue_snapshot') return { bundle: structuredClone(fixture), decisions: structuredClone(records), token: 'fixture-token', unresolved: 0 };
     assert.equal(args.expectedToken, 'fixture-token');
     if (fail) throw new Error('fixture write failed');
     if (command === 'set_queue_decision') { records = args.item.decision ? [args.item] : []; return 'fixture-token'; }
     if (command === 'set_ocr_review_decision') { fixture.cues[args.cueIndex].ocrReview.decision = args.decision; return 'fixture-token'; }
+    if (command === 'apply_ocr_text') {
+      Object.assign(fixture.cues[args.cueIndex], { original: args.text, translated: 'dịch' });
+      delete fixture.cues[args.cueIndex].ocrReview;
+      return 'fixture-token';
+    }
   };
   const window = {};
   vm.runInNewContext(fs.readFileSync(require.resolve('./ocr-review.js'), 'utf8'), { window, document, invoke, escapeHtml: (value) => String(value), console });
   await window.openOcrReview('fixture.json');
-  assert.match(panel.innerHTML, /role="status">Có quyết định cũ chưa đối chiếu\. Vui lòng duyệt lại\./);
   const click = (dataset, attributes = []) => listeners.click({ target: { matches: () => false, closest: () => ({ dataset, hasAttribute: (name) => attributes.includes(name) }) } });
   fail = true;
-  await click({ decision: 'accepted' });
+  await click({ decision: 'deferred' });
   assert.match(panel.innerHTML, /Không lưu được quyết định/);
   assert.equal(fixture.cues[0].ocrReview.decision, undefined);
   fail = false;
-  await click({ decision: 'deferred' });
-  assert.match(panel.innerHTML, /Có quyết định cũ chưa đối chiếu/);
-  assert.equal(records[0].decision, 'deferred');
-  await window.openOcrReview('fixture.json');
-  await click({ filter: 'deferred' });
-  assert.match(panel.innerHTML, /Để sau/);
   await click({ decision: 'accepted' });
-  assert.equal(fixture.cues[0].ocrReview.decision, 'accepted');
-  await click({}, ['data-undo']);
-  assert.equal(fixture.cues[0].ocrReview.decision, null);
-  assert.match(panel.innerHTML, /Để sau/);
+  assert.equal(fixture.cues[0].original, '这是对话内容');
+  assert.equal(fixture.cues[0].translated, 'dịch');
+  assert.match(panel.innerHTML, /Không có mục để duyệt/);
+  const manual = { ...cue, original: '手动输入的字幕', startMs: 0, endMs: 1000, ocrReview: { suggestion: { kind: 'uncertain', locked: false, keep: '手动输入的字幕改' } } };
+  fixture.cues = [manual];
+  await window.openOcrReview('fixture.json');
+  await click({}, ['data-edit']);
+  listeners.submit({ target: { matches: (selector) => selector === '[data-edit-form]', elements: { text: { value: '手动修改后的字幕' } } }, preventDefault() {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(fixture.cues[0].original, '手动修改后的字幕');
+  assert.equal(fixture.cues[0].translated, 'dịch');
 }
 interactionCheck().catch((error) => { console.error(error); process.exitCode = 1; });

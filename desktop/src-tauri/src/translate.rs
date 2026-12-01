@@ -131,6 +131,104 @@ pub fn set_cached_ocr_decision(
     Ok(cache_token(&data))
 }
 
+pub async fn apply_ocr_text(
+    data_dir: &Path,
+    file_name: &str,
+    cue_index: usize,
+    expected_start_ms: u64,
+    expected_original: &str,
+    expected_token: &str,
+    text: &str,
+) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() || text == expected_original {
+        return Err("Text must be non-empty and different from the original".to_string());
+    }
+    let bundle = get_cached_ocr_review(data_dir, file_name)?;
+    let cue = bundle.cues.get(cue_index).ok_or("Cue not found")?;
+    if cue.start_ms != expected_start_ms || cue.original != expected_original {
+        return Err("Cue changed; reload the review".to_string());
+    }
+    if cue.ocr_review.as_ref().is_none_or(|review| review.suggestion.locked) {
+        return Err("OCR suggestion cannot be applied".to_string());
+    }
+    let line = IndexedSubtitleLine {
+        i: 0,
+        t: text.to_string(),
+    };
+    let translated = translate_indexed_subset(
+        &load_config(data_dir),
+        &[line],
+        "",
+        Some(bundle.title.as_str()),
+        false,
+        None,
+    )
+    .await?
+    .into_iter()
+    .find(|(index, _)| *index == 0)
+    .map(|(_, line)| line)
+    .filter(|line| !line.trim().is_empty())
+    .ok_or("Dịch lại không có kết quả")?;
+    write_applied_cue(
+        data_dir,
+        file_name,
+        cue_index,
+        expected_start_ms,
+        expected_original,
+        expected_token,
+        text,
+        &translated,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_applied_cue(
+    data_dir: &Path,
+    file_name: &str,
+    cue_index: usize,
+    expected_start_ms: u64,
+    expected_original: &str,
+    expected_token: &str,
+    text: &str,
+    translated: &str,
+) -> Result<String, String> {
+    let _guard = QUEUE_DECISIONS_LOCK
+        .lock()
+        .map_err(|error| error.to_string())?;
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return Err("Invalid file name".to_string());
+    }
+    let path = data_dir.join("subtitles").join(file_name);
+    let raw = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    if cache_token(raw.as_bytes()) != expected_token {
+        return Err("Item changed; reload the review".into());
+    }
+    let mut document: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    let cue = document
+        .get_mut("cues")
+        .and_then(Value::as_array_mut)
+        .and_then(|cues| cues.get_mut(cue_index))
+        .and_then(Value::as_object_mut)
+        .ok_or("Cue not found")?;
+    if cue.get("startMs").and_then(Value::as_u64) != Some(expected_start_ms)
+        || cue.get("original").and_then(Value::as_str) != Some(expected_original)
+    {
+        return Err("Cue changed; reload the review".to_string());
+    }
+    cue.insert("original".into(), Value::String(text.to_string()));
+    cue.insert("translated".into(), Value::String(translated.to_string()));
+    cue.remove("ocrReview");
+    let data = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
+    let temp = path.with_extension(format!("review-{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&temp, &data).map_err(|error| error.to_string())?;
+    if let Err(error) = fs::rename(&temp, &path) {
+        let _ = fs::remove_file(temp);
+        return Err(error.to_string());
+    }
+    Ok(cache_token(&data))
+}
+
 pub fn get_cached_ocr_review(data_dir: &Path, file_name: &str) -> Result<SubtitleBundle, String> {
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
@@ -4684,6 +4782,28 @@ mod tests {
         assert!(fs::read_to_string(&reviewed)
             .unwrap()
             .contains("噪声完整字幕内容"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ocr_review_apply_text_updates_original_and_rejects_stale_writes() {
+        let root = std::env::temp_dir().join(format!("ocr-apply-test-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("subtitles");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.json");
+        let raw = json!({"videoId":"test","targetLang":"vi","source":"hardsub-ocr","cues":[{
+            "startMs":0,"endMs":1000,"original":"噪声完整字幕内容","translated":"cũ",
+            "ocrReview":{"suggestion":{"kind":"trim","keep":"完整字幕内容","locked":false,"stableFrames":2,"reason":"lặp"}}
+        }]})
+        .to_string();
+        fs::write(&path, &raw).unwrap();
+        let token = cache_token(raw.as_bytes());
+        assert!(write_applied_cue(&root, "fixture.json", 0, 0, "噪声完整字幕内容", "stale", "完整字幕内容", "Nội dung đầy đủ").is_err());
+        write_applied_cue(&root, "fixture.json", 0, 0, "噪声完整字幕内容", &token, "完整字幕内容", "Nội dung đầy đủ").unwrap();
+        let bundle = get_cached_ocr_review(&root, "fixture.json").unwrap();
+        assert_eq!(bundle.cues[0].original, "完整字幕内容");
+        assert_eq!(bundle.cues[0].translated, "Nội dung đầy đủ");
+        assert!(bundle.cues[0].ocr_review.is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

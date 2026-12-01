@@ -17,7 +17,12 @@ const OcrReview = (() => {
   const isOcrSource = (source) => String(source || '').startsWith('hardsub-ocr');
   const jobCaches = (job, caches) => job.videoId ? caches.filter((cache) => cache.videoId === job.videoId && isOcrSource(cache.source)) : [];
   const hasReview = (bundle) => (bundle?.cues || []).some((cue) => cue.ocrReview && (cue.ocrReview.suggestion.kind === 'trim' || cue.ocrReview.suggestion.kind === 'uncertain' || cue.ocrReview.suggestion.kind === 'sign'));
-  const reviewQueue = (cues) => cues.map((cue, index) => ({ cue, index })).filter(({ cue }) => cue.ocrReview && (cue.ocrReview.suggestion.kind === 'trim' || cue.ocrReview.suggestion.kind === 'uncertain')).map(({ index }) => index);
+  const normalizeText = (text) => String(text || '').replace(/\s+/g, ' ').trim();
+  const differs = (cue) => { const keep = cue.ocrReview?.suggestion.keep; return Boolean(keep) && normalizeText(keep) !== normalizeText(cue.original); };
+  const canApply = (cue) => cue.ocrReview?.suggestion.kind === 'trim' && differs(cue);
+  const actionable = (cue) => Boolean(cue.ocrReview) && (cue.ocrReview.suggestion.kind === 'trim' || cue.ocrReview.suggestion.kind === 'uncertain') && differs(cue);
+  const problemLabel = (cue) => cue.ocrReview?.suggestion.kind === 'trim' ? 'Nhiễu' : 'Chữ sai so với frame';
+  const reviewQueue = (cues) => cues.map((cue, index) => ({ cue, index })).filter(({ cue }) => actionable(cue)).map(({ index }) => index);
   const signCues = (cues) => cues.map((cue, index) => ({ cue, index })).filter(({ cue }) => cue.ocrReview?.suggestion.kind === 'sign');
   const originalParts = (cue) => {
     const suggestion = cue.ocrReview?.suggestion;
@@ -38,14 +43,14 @@ const OcrReview = (() => {
   const counts = (list, saved) => list.reduce((result, item) => { result[status(item, saved)] += 1; return result; }, { pending: 0, accepted: 0, kept: 0, deferred: 0 });
   const filtered = (list, saved, filter) => list.filter((item) => status(item, saved) === filter);
   const jumpIndex = (value, length) => /^\d+$/.test(String(value)) && Number(value) >= 1 && Number(value) <= length ? Number(value) - 1 : -1;
-  return { hanCount, safeTrim, evidenceStats, matches, bulk, undoEntries, previousDecision, isOcrSource, jobCaches, hasReview, reviewQueue, signCues, originalParts, isProtected, nextPending, firstPending, snapshotState, decisionChanges, items, key, status, counts, filtered, jumpIndex };
+  return { hanCount, safeTrim, differs, canApply, actionable, problemLabel, evidenceStats, matches, bulk, undoEntries, previousDecision, isOcrSource, jobCaches, hasReview, reviewQueue, signCues, originalParts, isProtected, nextPending, firstPending, snapshotState, decisionChanges, items, key, status, counts, filtered, jumpIndex };
 })();
 
 if (typeof module !== 'undefined') module.exports = OcrReview;
 
 if (typeof document !== 'undefined') {
   const panel = document.getElementById('ocrReviewPanel');
-  let fileName, bundle, mode, filter, current, saved, history, busy, message, opener, zoomTrigger, drawer, token, unresolved;
+  let fileName, bundle, mode, filter, current, saved, history, busy, message, opener, zoomTrigger, drawer, token, unresolved, editing;
   const evidenceCache = new Map();
   const labels = { pending: 'Chưa quyết định', accepted: 'Nhận', kept: 'Từ chối', deferred: 'Để sau' };
   const time = (ms) => { const value = Math.max(0, Number(ms) || 0); const seconds = Math.floor(value / 1000); return `${String(Math.floor(seconds / 3600)).padStart(2, '0')}:${String(Math.floor(seconds / 60) % 60).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}.${String(value % 1000).padStart(3, '0')}`; };
@@ -81,14 +86,14 @@ if (typeof document !== 'undefined') {
     const image = stats.images[0];
     return `<div class="ocr-evidence"><button type="button" class="ocr-thumb" data-zoom="${escapeHtml(image.file)}" data-at="${Number(image.atMs) || 0}" aria-label="Phóng lớn ảnh bằng chứng"><img data-evidence="${escapeHtml(image.file)}" alt="Ảnh bằng chứng OCR"><span class="ocr-zoom-icon">⤢</span></button><div class="ocr-detail"><strong>Ảnh bằng chứng OCR</strong><br>availableImages ${stats.availableImages} · referencedImages ${stats.referencedImages}<br>${escapeHtml(item.cue.ocrReview.suggestion.reason || '')}<br><button type="button" class="ocr-link" data-zoom="${escapeHtml(image.file)}" data-at="${Number(image.atMs) || 0}">Phóng lớn ↗</button></div></div>`;
   };
+  const editForm = (item) => `<section class="ocr-cue-panel"><form class="ocr-edit-form" data-edit-form><label for="ocr-edit-text"><strong>Sửa tay · ${escapeHtml(OcrReview.problemLabel(item.cue))}</strong></label><textarea id="ocr-edit-text" name="text" rows="3">${escapeHtml(item.cue.original)}</textarea><div><button type="submit">Lưu & dịch lại</button><button type="button" data-edit-cancel>Huỷ</button></div></form></section>`;
   const cueHtml = (item, allIndex, total) => {
     const cue = item.cue;
     const decision = state(item);
     const parts = item.source === 'ocr' ? OcrReview.originalParts(cue) : ['', cue.original, ''];
     const original = `${parts[0] ? `<del>${escapeHtml(parts[0])}</del>` : ''}${escapeHtml(parts[1])}${parts[2] ? `<del>${escapeHtml(parts[2])}</del>` : ''}`;
     const suggestion = cue.ocrReview?.suggestion;
-    const proposal = suggestion?.kind === 'trim' && suggestion.keep ? suggestion.keep : cue.original;
-    return `<section class="ocr-cue-panel"><div class="ocr-cue-head"><strong>${mode === 'sign' ? 'Sign' : 'OCR'} · #${allIndex + 1}/${total}</strong><span class="rq-status">${labels[decision]}</span><span class="ocr-time">${time(cue.startMs)} – ${time(cue.endMs)}</span></div>${evidence(item)}<div class="ocr-diff"><div class="rq-text"><b>${mode === 'sign' ? 'CHỮ TRÊN MÀN HÌNH' : 'CHỮ GỐC'} · bản gốc không đổi</b><div>${original}</div></div>${mode === 'ocr' ? `<div class="rq-text"><b>ĐỀ XUẤT OCR</b><div>${escapeHtml(proposal)}</div></div><div class="rq-reason">${escapeHtml(suggestion?.reason || 'Giữ bản gốc nếu không chắc chắn.')}</div>` : ''}</div></section>`;
+    return `<section class="ocr-cue-panel"><div class="ocr-cue-head"><strong>${mode === 'sign' ? 'Sign' : 'OCR'} · #${allIndex + 1}/${total}</strong><span class="rq-status">${mode === 'ocr' ? OcrReview.problemLabel(cue) : labels[decision]}</span><span class="ocr-time">${time(cue.startMs)} – ${time(cue.endMs)}</span></div>${evidence(item)}<div class="ocr-diff"><div class="rq-text"><b>${mode === 'sign' ? 'CHỮ TRÊN MÀN HÌNH' : 'CHỮ GỐC'} · bản gốc không đổi</b><div>${original}</div></div>${mode === 'ocr' && OcrReview.differs(cue) ? `<div class="rq-text"><b>ĐỀ XUẤT OCR</b><div>${escapeHtml(suggestion.keep)}</div></div>` : ''}${mode === 'ocr' ? `<div class="rq-reason">${escapeHtml(suggestion?.reason || 'Giữ bản gốc nếu không chắc chắn.')}</div>` : ''}</div></section>`;
   };
   const render = () => {
     if (!fileName) return;
@@ -100,8 +105,8 @@ if (typeof document !== 'undefined') {
     const decided = tally.accepted + tally.kept;
     const locked = item?.source === 'ocr' && !OcrReview.safeTrim(item.cue);
     const actionable = !bundle.partial && item && (state(item) === 'pending' || state(item) === 'deferred');
-    const body = bundle.partial ? '<div class="ocr-review-empty">Cache đang được tạo; chưa thể duyệt.</div>' : item ? cueHtml(item, allIndex, all.length) : `<div class="rq-empty"><strong>${done ? `Đã duyệt xong toàn bộ ${all.length} mục` : all.length ? `Không có mục nào trong bộ lọc “${labels[filter]}”` : 'Không có mục để duyệt'}</strong><p>${done ? `${tally.accepted} Nhận · ${tally.kept} Từ chối. Bản gốc không đổi.` : all.length ? `Còn ${tally.pending + tally.deferred} mục chưa quyết định.` : 'Cache cũ có thể không chứa đề xuất.'}</p>${done ? '<button type="button" data-close>Quay lại Thư viện phụ đề</button>' : `<button type="button" data-filter="pending">Về Chưa quyết định (${tally.pending})</button>`} ${all.length ? '<button type="button" data-drawer>Mở danh sách đầy đủ</button>' : ''}</div>`;
-    panel.innerHTML = `<div class="rq-header"><button type="button" class="ocr-back" data-close>‹ &nbsp;Thư viện phụ đề</button><div class="rq-heading"><div><h2>${mode === 'sign' ? 'Sign' : 'Đề xuất OCR'}</h2><div class="rq-title">${escapeHtml(bundle.title || fileName)}</div></div><div class="rq-position"><strong>${item ? filteredIndex + 1 : 0}/${visible.length}</strong><small>${item ? `Mục #${allIndex + 1}/${all.length} toàn bộ` : `${all.length} mục toàn bộ`}</small></div></div><div class="rq-progress"><span style="width:${all.length ? decided / all.length * 100 : 0}%"></span></div><div class="rq-summary"><span>${decided}/${all.length} đã quyết định · ${all.length - decided} còn lại</span><button type="button" data-drawer>Danh sách đầy đủ · ${all.length} mục</button></div><div class="rq-mode"><button type="button" data-mode="ocr" aria-pressed="${mode === 'ocr'}">OCR · ${OcrReview.items(bundle, 'ocr').length}</button><button type="button" data-mode="sign" aria-pressed="${mode === 'sign'}">Sign · ${OcrReview.items(bundle, 'sign').length}</button></div><div class="rq-filters">${Object.keys(labels).map((name) => `<button type="button" data-filter="${name}" aria-pressed="${filter === name}">${labels[name]} <span>${tally[name]}</span></button>`).join('')}<form data-jump-form><label class="sr-only" for="rq-jump">Đi tới mục toàn bộ</label><input id="rq-jump" name="jump" inputmode="numeric" placeholder="#" aria-label="Số mục toàn bộ"><button type="submit" aria-label="Đi tới mục">→</button></form></div></div>${message ? `<div class="ocr-review-notice" role="status">${escapeHtml(message)}</div>` : ''}<div class="rq-view" tabindex="0" aria-label="Nội dung mục duyệt">${body}</div><div class="rq-scroll-hint" aria-hidden="true">⌄ Cuộn để xem thêm</div><footer class="rq-footer"><div class="rq-actions"><button type="button" data-prev aria-label="Mục trước" ${!item || filteredIndex <= 0 || busy ? 'disabled title="Không có mục trước"' : ''}>‹</button><div class="rq-main-actions">${actionable ? `<button type="button" class="rq-accept" data-decision="accepted" ${busy || locked ? 'disabled title="Đề xuất không đủ điều kiện an toàn"' : ''}>✓ ${mode === 'sign' ? 'Duyệt là Sign' : 'Nhận'}</button><button type="button" class="rq-reject" data-decision="kept" ${busy ? 'disabled' : ''}>× ${mode === 'sign' ? 'Không phải Sign' : 'Từ chối'}</button><button type="button" data-decision="deferred" ${busy || state(item) === 'deferred' ? 'disabled title="Đã để sau"' : ''}>Để sau</button>` : ''}</div><button type="button" data-next aria-label="Mục sau" ${!item || filteredIndex >= visible.length - 1 || busy ? 'disabled title="Không có mục sau"' : ''}>›</button></div><div class="rq-footnote">Bản gốc không đổi · quyết định xong tự sang mục sau.<button type="button" data-undo ${busy || !history.length ? 'disabled title="Không có thao tác để hoàn tác"' : ''}>↶ Hoàn tác</button></div></footer>${drawer ? `<div class="rq-shade" data-drawer-close></div><aside class="rq-drawer" role="dialog" aria-modal="true" aria-label="Danh sách đầy đủ"><div><strong>Danh sách đầy đủ</strong><button type="button" data-drawer-close aria-label="Đóng danh sách">×</button></div><p>${all.length} mục · ${decided} đã quyết định · ${all.length - decided} còn lại</p><div class="rq-drawer-list">${all.map((entry, index) => `<button type="button" data-select="${index}" ${itemKey(entry) === current ? 'aria-current="step"' : ''}><b>${String(index + 1).padStart(2, '0')}</b><span>${time(entry.cue.startMs)}<small>${escapeHtml(entry.cue.original)}</small></span><em>${labels[state(entry)]}</em></button>`).join('')}</div></aside>` : ''}`;
+    const body = bundle.partial ? '<div class="ocr-review-empty">Cache đang được tạo; chưa thể duyệt.</div>' : item ? (editing === itemKey(item) ? editForm(item) : cueHtml(item, allIndex, all.length)) : `<div class="rq-empty"><strong>${done ? `Đã duyệt xong toàn bộ ${all.length} mục` : all.length ? `Không có mục nào trong bộ lọc “${labels[filter]}”` : 'Không có mục để duyệt'}</strong><p>${done ? `${tally.accepted} Nhận · ${tally.kept} Từ chối. Bản gốc không đổi.` : all.length ? `Còn ${tally.pending + tally.deferred} mục chưa quyết định.` : 'Cache cũ có thể không chứa đề xuất.'}</p>${done ? '<button type="button" data-close>Quay lại Thư viện phụ đề</button>' : `<button type="button" data-filter="pending">Về Chưa quyết định (${tally.pending})</button>`} ${all.length ? '<button type="button" data-drawer>Mở danh sách đầy đủ</button>' : ''}</div>`;
+    panel.innerHTML = `<div class="rq-header"><button type="button" class="ocr-back" data-close>‹ &nbsp;Thư viện phụ đề</button><div class="rq-heading"><div><h2>${mode === 'sign' ? 'Sign' : 'Đề xuất OCR'}</h2><div class="rq-title">${escapeHtml(bundle.title || fileName)}</div></div><div class="rq-position"><strong>${item ? filteredIndex + 1 : 0}/${visible.length}</strong><small>${item ? `Mục #${allIndex + 1}/${all.length} toàn bộ` : `${all.length} mục toàn bộ`}</small></div></div><div class="rq-progress"><span style="width:${all.length ? decided / all.length * 100 : 0}%"></span></div><div class="rq-summary"><span>${decided}/${all.length} đã quyết định · ${all.length - decided} còn lại</span><button type="button" data-drawer>Danh sách đầy đủ · ${all.length} mục</button></div><div class="rq-mode"><button type="button" data-mode="ocr" aria-pressed="${mode === 'ocr'}">OCR · ${OcrReview.items(bundle, 'ocr').length}</button><button type="button" data-mode="sign" aria-pressed="${mode === 'sign'}">Sign · ${OcrReview.items(bundle, 'sign').length}</button></div><div class="rq-filters">${Object.keys(labels).map((name) => `<button type="button" data-filter="${name}" aria-pressed="${filter === name}">${labels[name]} <span>${tally[name]}</span></button>`).join('')}<form data-jump-form><label class="sr-only" for="rq-jump">Đi tới mục toàn bộ</label><input id="rq-jump" name="jump" inputmode="numeric" placeholder="#" aria-label="Số mục toàn bộ"><button type="submit" aria-label="Đi tới mục">→</button></form></div></div>${message ? `<div class="ocr-review-notice" role="status">${escapeHtml(message)}</div>` : ''}<div class="rq-view" tabindex="0" aria-label="Nội dung mục duyệt">${body}</div><div class="rq-scroll-hint" aria-hidden="true">⌄ Cuộn để xem thêm</div><footer class="rq-footer"><div class="rq-actions"><button type="button" data-prev aria-label="Mục trước" ${!item || filteredIndex <= 0 || busy ? 'disabled title="Không có mục trước"' : ''}>‹</button><div class="rq-main-actions">${actionable ? `${mode === 'sign' || (item.source === 'ocr' && OcrReview.canApply(item.cue)) ? `<button type="button" class="rq-accept" data-decision="accepted" ${busy || locked ? 'disabled title="Đề xuất không đủ điều kiện an toàn"' : ''}>✓ ${mode === 'sign' ? 'Duyệt là Sign' : 'Thay theo đề xuất'}</button>` : ''}<button type="button" class="rq-reject" data-decision="kept" ${busy ? 'disabled' : ''}>× ${mode === 'sign' ? 'Không phải Sign' : 'Giữ gốc'}</button>${mode === 'ocr' ? `<button type="button" data-edit ${busy || OcrReview.isProtected(item.cue) ? 'disabled title="Mục bị khoá"' : ''}>✎ Sửa tay</button>` : ''}<button type="button" data-decision="deferred" ${busy || state(item) === 'deferred' ? 'disabled title="Đã để sau"' : ''}>Để sau</button>` : ''}</div><button type="button" data-next aria-label="Mục sau" ${!item || filteredIndex >= visible.length - 1 || busy ? 'disabled title="Không có mục sau"' : ''}>›</button></div><div class="rq-footnote">Bản gốc không đổi · quyết định xong tự sang mục sau.<button type="button" data-undo ${busy || !history.length ? 'disabled title="Không có thao tác để hoàn tác"' : ''}>↶ Hoàn tác</button></div></footer>${drawer ? `<div class="rq-shade" data-drawer-close></div><aside class="rq-drawer" role="dialog" aria-modal="true" aria-label="Danh sách đầy đủ"><div><strong>Danh sách đầy đủ</strong><button type="button" data-drawer-close aria-label="Đóng danh sách">×</button></div><p>${all.length} mục · ${decided} đã quyết định · ${all.length - decided} còn lại</p><div class="rq-drawer-list">${all.map((entry, index) => `<button type="button" data-select="${index}" ${itemKey(entry) === current ? 'aria-current="step"' : ''}><b>${String(index + 1).padStart(2, '0')}</b><span>${time(entry.cue.startMs)}<small>${escapeHtml(entry.cue.original)}</small></span><em>${labels[state(entry)]}</em></button>`).join('')}</div></aside>` : ''}`;
     if (unresolved) panel.innerHTML = `<div class="ocr-review-notice" role="status">Có quyết định cũ chưa đối chiếu. Vui lòng duyệt lại.</div>` + panel.innerHTML;
     panel.querySelector('.rq-title')?.setAttribute('tabindex', '0');
     if (mode === 'sign') panel.querySelector('.rq-footnote').firstChild.textContent = 'Quyết định Sign không thay đổi cách xuất hiện tại. ';
@@ -110,6 +115,21 @@ if (typeof document !== 'undefined') {
     if (image) evidenceUrl(image.dataset.evidence).then((url) => { if (image.isConnected) image.src = url; }).catch(() => { if (image.isConnected) image.closest('.ocr-thumb').replaceWith(Object.assign(document.createElement('div'), { className: 'ocr-missing', textContent: 'Không tải được ảnh' })); });
     const content = panel.querySelector('.rq-view');
     panel.querySelector('.rq-scroll-hint').hidden = content.scrollHeight <= content.clientHeight;
+  };
+  const apply = async (item, text) => {
+    const oldPosition = queue().findIndex((entry) => itemKey(entry) === itemKey(item));
+    busy = true; message = 'Đang dịch lại…'; render();
+    try {
+      token = await invoke('apply_ocr_text', { fileName, cueIndex: item.index, expectedStartMs: item.cue.startMs, expectedOriginal: item.cue.original, expectedToken: token, text });
+      const snapshot = await invoke('get_queue_snapshot', { fileName });
+      bundle = snapshot.bundle; token = snapshot.token; saved = {};
+      for (const record of snapshot.decisions) saved[`${record.source}:${record.index}`] = record.decision;
+      const next = queue();
+      current = next[Math.min(oldPosition, next.length - 1)] ? itemKey(next[Math.min(oldPosition, next.length - 1)]) : null;
+      editing = null; message = '';
+    } catch (error) { message = `Không áp dụng được: ${error}`; }
+    busy = false; render();
+    panel.querySelector('[data-decision], [data-edit], [data-filter]')?.focus();
   };
   const persist = async (item, decision) => {
     if (item.source === 'ocr' && decision !== 'deferred') {
@@ -122,6 +142,7 @@ if (typeof document !== 'undefined') {
     }
   };
   const decide = async (item, decision) => {
+    if (item.source === 'ocr' && decision === 'accepted') return apply(item, item.cue.ocrReview.suggestion.keep);
     const previous = state(item), before = queue(), oldPosition = before.findIndex((entry) => itemKey(entry) === itemKey(item));
     busy = true; message = 'Đang lưu…'; render();
     try {
@@ -147,7 +168,7 @@ if (typeof document !== 'undefined') {
   window.closeOcrReview = () => { if (busy) return; closeZoom(); focusActivity(false); panel.classList.add('hidden'); fileName = null; bundle = null; evidenceCache.clear(); opener?.focus(); };
   window.openOcrReview = async (name) => {
     if (busy) return;
-    opener = document.activeElement; fileName = name; bundle = null; mode = 'ocr'; filter = 'pending'; current = null; saved = {}; history = []; busy = false; drawer = false; message = ''; unresolved = 0; evidenceCache.clear();
+    opener = document.activeElement; fileName = name; bundle = null; mode = 'ocr'; filter = 'pending'; current = null; saved = {}; history = []; busy = false; drawer = false; editing = null; message = ''; unresolved = 0; evidenceCache.clear();
     focusActivity(true); panel.classList.remove('hidden'); render();
     try {
       const { bundle: loaded, decisions: records, token: loadedToken, unresolved: unresolvedCount } = await invoke('get_queue_snapshot', { fileName: name });
@@ -158,12 +179,21 @@ if (typeof document !== 'undefined') {
     render(); panel.querySelector('[data-close]')?.focus();
   };
   panel.addEventListener('submit', (event) => {
+    if (event.target.matches('[data-edit-form]')) {
+      event.preventDefault(); const item = findCurrent(), text = event.target.elements.text.value.trim();
+      if (!item || !text || text === item.cue.original) { message = 'Nội dung trống hoặc không đổi.'; render(); panel.querySelector('#ocr-edit-text')?.focus(); return; }
+      return apply(item, text);
+    }
     if (!event.target.matches('[data-jump-form]')) return;
     event.preventDefault(); const all = list(), index = OcrReview.jumpIndex(event.target.elements.jump.value, all.length);
     if (index < 0) { message = `Nhập số từ 1 đến ${all.length}.`; render(); panel.querySelector('#rq-jump')?.focus(); return; }
     filter = state(all[index]); current = itemKey(all[index]); message = ''; render(); panel.querySelector('#rq-jump')?.focus();
   });
   panel.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && event.target.form?.matches('[data-edit-form]')) {
+      event.preventDefault();
+      event.target.form.requestSubmit();
+    }
     if (event.key === 'Enter' && event.target.id === 'rq-jump') {
       event.preventDefault();
       event.target.form.requestSubmit();
@@ -187,6 +217,8 @@ if (typeof document !== 'undefined') {
     if (button.dataset.select !== undefined) { const chosen = list()[Number(button.dataset.select)]; if (chosen) { filter = state(chosen); current = itemKey(chosen); } drawer = false; render(); panel.querySelector('[data-drawer]')?.focus(); return; }
     if (button.hasAttribute('data-undo')) return undo();
     const item = findCurrent();
+    if (button.hasAttribute('data-edit') && item) { editing = itemKey(item); message = ''; render(); panel.querySelector('#ocr-edit-text')?.focus(); return; }
+    if (button.hasAttribute('data-edit-cancel')) { editing = null; render(); panel.querySelector('[data-edit]')?.focus(); return; }
     if (button.dataset.decision && item) return decide(item, button.dataset.decision);
     if (button.hasAttribute('data-prev') || button.hasAttribute('data-next')) { const visible = queue(), index = visible.findIndex((entry) => itemKey(entry) === current), next = visible[index + (button.hasAttribute('data-prev') ? -1 : 1)]; if (next) current = itemKey(next); render(); panel.querySelector(button.hasAttribute('data-prev') ? '[data-prev]:not(:disabled)' : '[data-next]:not(:disabled)')?.focus(); return; }
     if (button.dataset.zoom) {

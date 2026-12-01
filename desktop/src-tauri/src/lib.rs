@@ -374,6 +374,14 @@ async fn set_ocr_review_decision(
 }
 
 #[tauri::command]
+async fn apply_ocr_text(
+    state: State<'_, AppState>, file_name: String, cue_index: usize, expected_start_ms: u64,
+    expected_original: String, expected_token: String, text: String,
+) -> Result<String, String> {
+    translate::apply_ocr_text(&state.data_dir, &file_name, cue_index, expected_start_ms, &expected_original, &expected_token, &text).await
+}
+
+#[tauri::command]
 async fn delete_subtitle_cache(state: State<'_, AppState>, file_name: String) -> Result<(), String> {
     translate::delete_cached_subtitle(&state.data_dir, &file_name)
 }
@@ -608,6 +616,7 @@ pub fn run() {
             set_queue_decision,
             get_ocr_evidence_image,
             set_ocr_review_decision,
+            apply_ocr_text,
             delete_subtitle_cache,
             retranslate_subtitle_cache,
             rewhisper_subtitle_cache,
