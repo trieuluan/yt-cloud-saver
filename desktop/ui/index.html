@@ -44,6 +44,8 @@
         <button id="tabAi" class="tab" type="button">AI &amp; Translate</button>
       </nav>
 
+      <div id="toast" class="toast hidden"></div>
+
       <!-- ACTIVITY VIEW -->
       <section id="viewActivity" class="view">
         <div id="setupBanner" class="setup-banner hidden">
@@ -89,6 +91,7 @@
 
       <!-- SETTINGS VIEW -->
       <section id="viewSettings" class="view hidden">
+        <p id="secretsBackendWarn" class="hint-text hidden"></p>
         <div class="card">
           <div class="account-row">
             <div class="account-info">
@@ -176,7 +179,10 @@
           </div>
           <div id="aiApiKeyWrap" class="field">
             <span>API Key</span>
-            <input id="aiApiKeyInput" type="password" placeholder="Paste API key..." />
+            <div class="input-with-btn">
+              <input id="aiApiKeyInput" type="password" placeholder="Paste API key..." autocomplete="off" />
+              <button id="changeAiKeyBtn" class="btn-secondary" type="button">Thay key</button>
+            </div>
           </div>
           <div class="input-with-btn">
             <div class="field grow" style="margin-bottom:0">
@@ -346,7 +352,10 @@
               </div>
               <label class="field" style="margin-bottom:0">
                 <span>Whisper Cloud API Key</span>
-                <input id="whisperCloudKeyInput" type="password" placeholder="gsk_..." />
+                <div class="input-with-btn">
+                  <input id="whisperCloudKeyInput" type="password" placeholder="gsk_..." autocomplete="off" />
+                  <button id="changeWhisperKeyBtn" class="btn-secondary" type="button">Thay key</button>
+                </div>
               </label>
               <label class="field" style="margin-bottom:0">
                 <span>Model</span>

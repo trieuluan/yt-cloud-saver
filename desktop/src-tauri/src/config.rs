@@ -3,18 +3,25 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+use crate::secrets;
+
+// NB: no Debug derive on structs holding key material — Debug would print secrets.
+#[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AiProfile {
     #[serde(default)]
     pub base_url: String,
-    #[serde(default)]
+    /// Legacy plaintext key (migration input only). NEVER serialized — keys live in
+    /// the secrets store (env/keychain/vault/session), see secrets.rs.
+    #[serde(default, skip_serializing)]
     pub api_key: String,
     #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub has_key: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomVoice {
     pub id: String,
@@ -30,6 +37,7 @@ fn default_ai_profiles() -> HashMap<String, AiProfile> {
             base_url: String::new(),
             api_key: String::new(),
             model: "gemini-3.8-flash".to_string(),
+            has_key: false,
         },
     );
     map.insert(
@@ -38,6 +46,7 @@ fn default_ai_profiles() -> HashMap<String, AiProfile> {
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: String::new(),
             model: "gpt-4o-mini".to_string(),
+            has_key: false,
         },
     );
     map.insert(
@@ -46,14 +55,17 @@ fn default_ai_profiles() -> HashMap<String, AiProfile> {
             base_url: "http://localhost:11434/v1".to_string(),
             api_key: String::new(),
             model: "qwen2.5:14b".to_string(),
+            has_key: false,
         },
     );
     map
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
+    #[serde(default)]
+    pub config_version: u32,
     pub port: u16,
     pub host: String,
     pub rclone_remote: String,
@@ -65,7 +77,8 @@ pub struct AppConfig {
     pub ai_provider: String,
     #[serde(default)]
     pub ai_base_url: String,
-    #[serde(default)]
+    /// Legacy plaintext key (migration input only) — see `AiProfile::api_key`.
+    #[serde(default, skip_serializing)]
     pub ai_api_key: String,
     #[serde(default = "default_ai_model")]
     pub ai_model: String,
@@ -89,8 +102,11 @@ pub struct AppConfig {
     pub whisper_cloud_provider: String,
     #[serde(default = "default_whisper_cloud_base_url")]
     pub whisper_cloud_base_url: String,
-    #[serde(default)]
+    /// Legacy plaintext key (migration input only) — see `AiProfile::api_key`.
+    #[serde(default, skip_serializing)]
     pub whisper_cloud_api_key: String,
+    #[serde(default)]
+    pub whisper_cloud_has_key: bool,
     #[serde(default = "default_whisper_cloud_model")]
     pub whisper_cloud_model: String,
     #[serde(default)]
@@ -186,6 +202,7 @@ impl Default for AppConfig {
             .to_string_lossy()
             .to_string();
         Self {
+            config_version: 2,
             port: 4873,
             host: "127.0.0.1".to_string(),
             rclone_remote: "gdrive:YouTube Saved".to_string(),
@@ -207,6 +224,7 @@ impl Default for AppConfig {
             whisper_cloud_provider: default_whisper_cloud_provider(),
             whisper_cloud_base_url: default_whisper_cloud_base_url(),
             whisper_cloud_api_key: String::new(),
+            whisper_cloud_has_key: false,
             whisper_cloud_model: default_whisper_cloud_model(),
             prefer_whisper_over_auto_cc: false,
             ocr_mode: default_ocr_mode(),
@@ -231,7 +249,7 @@ impl Default for AppConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigPatch {
     pub rclone_remote: Option<String>,
@@ -277,14 +295,172 @@ fn config_path(data_dir: &Path) -> PathBuf {
     data_dir.join("config.json")
 }
 
-pub fn load_config(data_dir: &Path) -> AppConfig {
-    let path = config_path(data_dir);
-    if let Ok(raw) = fs::read_to_string(path) {
-        if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
-            return cfg;
+fn write_config_atomic(path: &Path, contents: &str) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, contents).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+pub fn ai_secret_id(provider: &str) -> String {
+    format!("ai/{provider}")
+}
+
+/// Hydrate in-memory key material from the secrets store and refresh `hasKey` flags.
+/// Serialization strips keys (`skip_serializing`) so nothing leaves the process.
+fn hydrate_secrets(data_dir: &Path, cfg: &mut AppConfig) {
+    let ids: Vec<String> = cfg
+        .ai_profiles
+        .keys()
+        .map(|name| ai_secret_id(name))
+        .collect();
+    for id in ids {
+        let name = id.strip_prefix("ai/").unwrap_or(&id).to_string();
+        let key = secrets::get(data_dir, &id).unwrap_or_default();
+        if let Some(prof) = cfg.ai_profiles.get_mut(&name) {
+            prof.has_key = !key.is_empty();
+            prof.api_key = key;
         }
     }
-    AppConfig::default()
+    if !cfg.ai_profiles.contains_key(&cfg.ai_provider) {
+        let key = secrets::get(data_dir, &ai_secret_id(&cfg.ai_provider)).unwrap_or_default();
+        if !key.is_empty() {
+            cfg.ai_profiles.insert(
+                cfg.ai_provider.clone(),
+                AiProfile {
+                    api_key: key,
+                    has_key: true,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    // Legacy top-level key mirrors the active provider's secret.
+    let active_key = cfg
+        .ai_profiles
+        .get(&cfg.ai_provider)
+        .map(|p| p.api_key.clone())
+        .unwrap_or_default();
+    cfg.ai_api_key = active_key;
+    let whisper_key = secrets::get(data_dir, "whisper/cloud").unwrap_or_default();
+    cfg.whisper_cloud_has_key = !whisper_key.is_empty();
+    cfg.whisper_cloud_api_key = whisper_key;
+}
+
+pub fn load_config(data_dir: &Path) -> AppConfig {
+    let path = config_path(data_dir);
+    let mut cfg = if let Ok(raw) = fs::read_to_string(&path) {
+        serde_json::from_str::<AppConfig>(&raw).unwrap_or_default()
+    } else {
+        AppConfig::default()
+    };
+    hydrate_secrets(data_dir, &mut cfg);
+    cfg
+}
+
+/// One-shot startup migration (YTCL-50): move plaintext keys out of config.json into
+/// the secrets store, leave `hasKey` flags behind, rewrite config.json atomically.
+/// Idempotent — keys already migrated are empty strings, so nothing is written twice.
+/// Returns the number of secrets moved. Never overwrites an unparseable config.
+pub fn migrate_secrets(data_dir: &Path) -> usize {
+    use serde_json::Value;
+
+    let path = config_path(data_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return 0;
+    };
+    let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
+        return 0;
+    };
+
+    let mut moved = 0usize;
+    let provider = root
+        .get("aiProvider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("gemini")
+        .to_string();
+
+    let mut touched_ids: Vec<String> = Vec::new();
+    if let Some(profiles) = root.get_mut("aiProfiles").and_then(|v| v.as_object_mut()) {
+        for (name, prof) in profiles.iter_mut() {
+            let Some(obj) = prof.as_object_mut() else { continue };
+            let legacy = obj
+                .get("apiKey")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let id = ai_secret_id(name);
+            if !legacy.is_empty() && secrets::set(data_dir, &id, &legacy).is_ok() {
+                moved += 1;
+                touched_ids.push(id.clone());
+            }
+            let has = secrets::has(data_dir, &id);
+            obj.insert("hasKey".into(), Value::Bool(has));
+            obj.remove("apiKey");
+        }
+    }
+
+    // Legacy top-level copy → active provider's secret (skip if the profile already set it).
+    let top_key = root
+        .get("aiApiKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !top_key.is_empty() {
+        let id = ai_secret_id(&provider);
+        if !touched_ids.contains(&id) && secrets::set(data_dir, &id, &top_key).is_ok() {
+            moved += 1;
+            touched_ids.push(id);
+        }
+    }
+
+    let whisper = root
+        .get("whisperCloudApiKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !whisper.is_empty() && secrets::set(data_dir, "whisper/cloud", &whisper).is_ok() {
+        moved += 1;
+        touched_ids.push("whisper/cloud".to_string());
+    }
+
+    if moved == 0 {
+        return 0;
+    }
+
+    if let Some(obj) = root.as_object_mut() {
+        obj.remove("aiApiKey");
+        obj.remove("whisperCloudApiKey");
+        let whisper_has = secrets::has(data_dir, "whisper/cloud");
+        obj.insert("whisperCloudHasKey".into(), Value::Bool(whisper_has));
+        obj.insert("configVersion".into(), Value::from(2u32));
+    }
+
+    let json = serde_json::to_string_pretty(&root).unwrap_or_default();
+    if write_config_atomic(&path, &json).is_err() {
+        // Roll back the move so keys are not half-migrated and lost.
+        for id in &touched_ids {
+            let _ = secrets::delete(data_dir, id);
+        }
+        return 0;
+    }
+    set_migration_notice(moved);
+    moved
+}
+
+static MIGRATION_NOTICE: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
+fn set_migration_notice(n: usize) {
+    if let Ok(mut g) = MIGRATION_NOTICE.lock() {
+        *g = Some(n);
+    }
+}
+
+/// Consumed by the UI once ("Đã chuyển N key vào kho an toàn").
+pub fn take_migration_notice() -> Option<usize> {
+    MIGRATION_NOTICE.lock().ok().and_then(|mut g| g.take())
 }
 
 pub fn save_config(data_dir: &Path, patch: ConfigPatch) -> Result<AppConfig, String> {
@@ -304,14 +480,17 @@ pub fn save_config(data_dir: &Path, patch: ConfigPatch) -> Result<AppConfig, Str
     }
     if let Some(profiles) = patch.ai_profiles {
         for (k, v) in profiles {
-            cfg.ai_profiles.insert(
-                k,
-                AiProfile {
-                    base_url: v.base_url.trim().trim_end_matches('/').to_string(),
-                    api_key: v.api_key.trim().to_string(),
-                    model: v.model.trim().to_string(),
-                },
-            );
+            let entry = cfg.ai_profiles.entry(k.clone()).or_default();
+            entry.base_url = v.base_url.trim().trim_end_matches('/').to_string();
+            entry.model = v.model.trim().to_string();
+            // Empty key in patch = leave the stored secret unchanged (UI sends ""
+            // for every other provider on each save).
+            let key = v.api_key.trim();
+            if !key.is_empty() {
+                secrets::set(data_dir, &ai_secret_id(&k), key)?;
+                entry.api_key = key.to_string();
+                entry.has_key = true;
+            }
         }
     }
     if let Some(prov) = patch.ai_provider {
@@ -324,8 +503,13 @@ pub fn save_config(data_dir: &Path, patch: ConfigPatch) -> Result<AppConfig, Str
     }
     if let Some(key) = patch.ai_api_key {
         let clean = key.trim().to_string();
-        cfg.ai_api_key = clean.clone();
-        cfg.ai_profiles.entry(cfg.ai_provider.clone()).or_default().api_key = clean;
+        if !clean.is_empty() {
+            secrets::set(data_dir, &ai_secret_id(&cfg.ai_provider), &clean)?;
+            cfg.ai_api_key = clean.clone();
+            let entry = cfg.ai_profiles.entry(cfg.ai_provider.clone()).or_default();
+            entry.api_key = clean;
+            entry.has_key = true;
+        }
     }
     if let Some(model) = patch.ai_model {
         let clean = model.trim().to_string();
@@ -360,7 +544,12 @@ pub fn save_config(data_dir: &Path, patch: ConfigPatch) -> Result<AppConfig, Str
         cfg.whisper_cloud_base_url = wcb.trim().trim_end_matches('/').to_string();
     }
     if let Some(wck) = patch.whisper_cloud_api_key {
-        cfg.whisper_cloud_api_key = wck.trim().to_string();
+        let clean = wck.trim().to_string();
+        if !clean.is_empty() {
+            secrets::set(data_dir, "whisper/cloud", &clean)?;
+            cfg.whisper_cloud_api_key = clean;
+            cfg.whisper_cloud_has_key = true;
+        }
     }
     if let Some(wcm) = patch.whisper_cloud_model {
         cfg.whisper_cloud_model = wcm.trim().to_string();
@@ -449,7 +638,7 @@ pub fn save_config(data_dir: &Path, patch: ConfigPatch) -> Result<AppConfig, Str
         cfg.keep_local = keep;
     }
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    fs::write(config_path(data_dir), json).map_err(|e| e.to_string())?;
+    write_config_atomic(&config_path(data_dir), &json)?;
     Ok(cfg)
 }
 
@@ -465,5 +654,162 @@ mod ocr_review_tests {
         old.as_object_mut().unwrap().remove("ocrSuggestions");
         let restored: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!restored.ocr_suggestions);
+    }
+}
+
+#[cfg(test)]
+mod secrets_migration_tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn tmp_dir() -> PathBuf {
+        std::env::set_var("YTCS_KEYRING_SERVICE", "com.louis.yt-cloud-saver-test");
+        let d = std::env::temp_dir().join(format!("ytcs-config-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn serialize_never_contains_key_values() {
+        let mut cfg = AppConfig::default();
+        cfg.ai_api_key = "TOP-LEVEL-SECRET-AAA".into();
+        cfg.whisper_cloud_api_key = "WHISPER-SECRET-BBB".into();
+        cfg.ai_profiles.get_mut("gemini").unwrap().api_key = "GEMINI-SECRET-CCC".into();
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        assert!(!json.contains("TOP-LEVEL-SECRET-AAA"));
+        assert!(!json.contains("WHISPER-SECRET-BBB"));
+        assert!(!json.contains("GEMINI-SECRET-CCC"));
+        assert!(!json.contains("apiKey"));
+    }
+
+    #[test]
+    fn migrate_moves_keys_out_of_config_and_is_idempotent() {
+        let d = tmp_dir();
+        let provider = format!("migtest-{}", uuid::Uuid::new_v4());
+        let legacy = serde_json::json!({
+            "port": 4873,
+            "aiProvider": provider,
+            "aiApiKey": "LEGACY-GEMINI-KEY-123",
+            "aiProfiles": {
+                provider.clone(): { "baseUrl": "", "apiKey": "LEGACY-GEMINI-KEY-123", "model": "m" },
+                "openai": { "baseUrl": "https://api.openai.com/v1", "apiKey": "OPENAI-KEY-456", "model": "gpt" }
+            },
+            "whisperCloudApiKey": "WHISPER-KEY-789"
+        });
+        let path = d.join("config.json");
+        fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+
+        let n = migrate_secrets(&d);
+        assert!(n >= 2, "expected at least 2 secrets moved, got {n}");
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("LEGACY-GEMINI-KEY-123"));
+        assert!(!raw.contains("OPENAI-KEY-456"));
+        assert!(!raw.contains("WHISPER-KEY-789"));
+        let root: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(root["configVersion"], 2);
+        assert_eq!(root["aiProfiles"][provider.as_str()]["hasKey"], true);
+        assert_eq!(root["whisperCloudHasKey"], true);
+        assert!(root.get("aiApiKey").is_none());
+        assert!(root.get("whisperCloudApiKey").is_none());
+        assert!(root["aiProfiles"][provider.as_str()].get("apiKey").is_none());
+
+        assert_eq!(
+            secrets::get(&d, &ai_secret_id(&provider)).as_deref(),
+            Some("LEGACY-GEMINI-KEY-123")
+        );
+        assert_eq!(
+            secrets::get(&d, "ai/openai").as_deref(),
+            Some("OPENAI-KEY-456")
+        );
+        assert_eq!(secrets::get(&d, "whisper/cloud").as_deref(), Some("WHISPER-KEY-789"));
+
+        // Idempotent: second run moves nothing and rewrites nothing.
+        let before = fs::read_to_string(&path).unwrap();
+        assert_eq!(migrate_secrets(&d), 0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        // Hydrated load exposes keys in memory but never in serialized output.
+        let cfg = load_config(&d);
+        assert_eq!(cfg.whisper_cloud_api_key, "WHISPER-KEY-789");
+        assert!(cfg.whisper_cloud_has_key);
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("WHISPER-KEY-789"));
+
+        for id in [ai_secret_id(&provider), "ai/openai".to_string(), "whisper/cloud".to_string()] {
+            let _ = secrets::delete(&d, &id);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn empty_patch_key_does_not_wipe_secret() {
+        let d = tmp_dir();
+        let provider = format!("wipetest-{}", uuid::Uuid::new_v4());
+        let mut cfg = AppConfig::default();
+        cfg.ai_provider = provider.clone();
+        cfg.ai_profiles.insert(
+            provider.clone(),
+            AiProfile {
+                base_url: "https://x".into(),
+                api_key: "KEEP-ME-999".into(),
+                model: "m".into(),
+                has_key: true,
+            },
+        );
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        write_config_atomic(&config_path(&d), &json).unwrap();
+        secrets::set(&d, &ai_secret_id(&provider), "KEEP-ME-999").unwrap();
+
+        let mut patch_map = HashMap::new();
+        patch_map.insert(
+            provider.clone(),
+            AiProfile {
+                base_url: "https://y".into(),
+                api_key: String::new(),
+                model: "m2".into(),
+                has_key: true,
+            },
+        );
+        let patch = ConfigPatch {
+            ai_profiles: Some(patch_map),
+            ..empty_patch()
+        };
+        let saved = save_config(&d, patch).unwrap();
+        assert_eq!(secrets::get(&d, &ai_secret_id(&provider)).as_deref(), Some("KEEP-ME-999"));
+        assert!(saved.ai_profiles[&provider].has_key);
+        assert_eq!(saved.ai_profiles[&provider].base_url, "https://y");
+        assert!(!fs::read_to_string(config_path(&d)).unwrap().contains("KEEP-ME-999"));
+
+        let _ = secrets::delete(&d, &ai_secret_id(&provider));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn migrate_rolls_back_secrets_when_config_write_fails() {
+        let d = tmp_dir();
+        // Occupy the atomic-write tmp path with a directory → write fails → rollback.
+        fs::create_dir_all(d.join("config.json.tmp")).unwrap();
+        let provider = format!("rbtest-{}", uuid::Uuid::new_v4());
+        let legacy = serde_json::json!({
+            "port": 4873,
+            "aiProvider": provider,
+            "aiProfiles": {
+                provider.clone(): { "baseUrl": "", "apiKey": "ROLLBACK-KEY-1", "model": "m" }
+            }
+        });
+        fs::write(d.join("config.json"), serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+
+        assert_eq!(migrate_secrets(&d), 0);
+        assert!(
+            secrets::get(&d, &ai_secret_id(&provider)).is_none(),
+            "secret must be rolled back when config write fails"
+        );
+        // Original config untouched (still has the key — migration will retry next boot).
+        assert!(fs::read_to_string(d.join("config.json")).unwrap().contains("ROLLBACK-KEY-1"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn empty_patch() -> ConfigPatch {
+        serde_json::from_str::<ConfigPatch>("{}").unwrap()
     }
 }

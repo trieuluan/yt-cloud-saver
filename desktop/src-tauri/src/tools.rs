@@ -172,6 +172,46 @@ pub async fn check_tools(bin_dir: &Path) -> ToolsStatus {
     }
 }
 
+/// YTCL-50: pin every rclone invocation to `<data_dir>/rclone.conf` so the OAuth
+/// token lives in one place the app controls (chmod 0600). Copies the user's
+/// existing rclone.conf once if present. Sets `RCLONE_CONFIG` process-wide — all
+/// rclone commands inherit it. We never read the token value ourselves.
+pub fn ensure_rclone_config(data_dir: &Path) {
+    let target = data_dir.join("rclone.conf");
+    if !target.exists() {
+        let src = std::env::var("RCLONE_CONFIG")
+            .map(PathBuf::from)
+            .ok()
+            .filter(|p| p.exists())
+            .or_else(default_rclone_config_path)
+            .filter(|p| p.exists());
+        if let Some(src) = src {
+            let _ = std::fs::copy(&src, &target);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if target.exists() {
+            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    std::env::set_var("RCLONE_CONFIG", &target);
+}
+
+fn default_rclone_config_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("APPDATA").ok().map(|a| PathBuf::from(a).join("rclone").join("rclone.conf"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(".config").join("rclone").join("rclone.conf"))
+    }
+}
+
 pub async fn list_remotes(bin_dir: &Path) -> Vec<String> {
     let Some(rclone) = find_binary("rclone", bin_dir) else {
         return vec![];

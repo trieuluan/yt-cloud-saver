@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "pulsing-dot",
+        "value": "*",
+        "files": [
+          "desktop/ui/index.html"
+        ],
+        "createdAt": "2026-12-01T19:21:59.081Z",
+        "reason": "live job-progress indicator (app.js renderJobs pulse-dot shown only for ACTIVE_STATUSES jobs/translations) — rule's live-data carve-out; pre-existing YTCL-44 mockup / YTCL-48 progress UI, not this diff"
+      }
+    ]
+  }
+}

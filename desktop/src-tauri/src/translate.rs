@@ -3647,8 +3647,9 @@ async fn call_llm_once(config: &AppConfig, prompt: &str) -> Result<String, Strin
         if cfg_key.is_empty() {
             return Err("Gemini API Key is required (configure in AI & Translate)".to_string());
         }
+        // Key goes in a header, never the URL (query strings end up in logs/proxies).
         let endpoint = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={cfg_key}"
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         );
         let safety = json!([
             { "category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE" },
@@ -3667,6 +3668,7 @@ async fn call_llm_once(config: &AppConfig, prompt: &str) -> Result<String, Strin
         });
         let mut resp = client
             .post(&endpoint)
+            .header("x-goog-api-key", &cfg_key)
             .json(&payload)
             .send()
             .await
@@ -3681,6 +3683,7 @@ async fn call_llm_once(config: &AppConfig, prompt: &str) -> Result<String, Strin
             });
             resp = client
                 .post(&endpoint)
+                .header("x-goog-api-key", &cfg_key)
                 .json(&payload)
                 .send()
                 .await
@@ -3750,9 +3753,10 @@ pub async fn list_ai_models(config: &AppConfig) -> Result<Vec<String>, String> {
         if cfg_key.is_empty() {
             return Err("Enter Gemini API Key first".to_string());
         }
-        let url = format!("https://generativelanguage.googleapis.com/v1beta/models?key={cfg_key}");
+        let url = "https://generativelanguage.googleapis.com/v1beta/models";
         let resp = client
-            .get(&url)
+            .get(url)
+            .header("x-goog-api-key", &cfg_key)
             .send()
             .await
             .map_err(|e| format!("Failed to fetch Gemini models: {e}"))?;

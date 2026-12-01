@@ -13,8 +13,59 @@ use serde::Deserialize;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use url::Url;
+
+/// YTCL-50 §3.6: permissive CORS let ANY webpage read API responses (and keys)
+/// from localhost. Allow only the desktop webview, dev server, and browser
+/// extensions. Everything else gets no CORS headers and a 403 on requests that
+/// carry a foreign Origin.
+fn is_trusted_origin(origin: &str) -> bool {
+    origin == "tauri://localhost"
+        || origin == "http://tauri.localhost"
+        || origin == "http://localhost:1420"
+        || origin == "http://127.0.0.1:1420"
+        || origin.starts_with("chrome-extension://")
+        || origin.starts_with("moz-extension://")
+        || origin.starts_with("safari-web-extension://")
+}
+
+async fn reject_foreign_origin(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Some(origin) = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !is_trusted_origin(origin) {
+            return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
+        }
+    }
+    next.run(req).await
+}
+
+fn cors_layer() -> CorsLayer {
+    use axum::http::Method;
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| {
+            is_trusted_origin(origin.to_str().unwrap_or(""))
+        }))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::DELETE,
+            Method::PUT,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::RANGE,
+            header::ACCEPT,
+        ])
+}
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -56,21 +107,26 @@ pub fn is_valid_youtube_url(value: &str) -> bool {
     )
 }
 
+/// Serialized config view for HTTP/IPC. Key fields are `skip_serializing`, so this
+/// only ever carries `hasKey` flags — never key material (YTCL-50 §3.4).
+fn config_json(data_dir: &std::path::Path) -> serde_json::Value {
+    serde_json::to_value(load_config(data_dir)).unwrap_or_default()
+}
+
 async fn health(State(st): State<ServerState>) -> impl IntoResponse {
     let (tools, remotes) = tokio::join!(check_tools(&st.bin_dir), list_remotes(&st.bin_dir));
-    let config = load_config(&st.data_dir);
     let ocr = crate::ocr::check_ocr_status(&st.data_dir);
     Json(json!({
         "ok": true,
         "tools": tools,
         "ocr": ocr,
         "remotes": remotes,
-        "config": config,
+        "config": config_json(&st.data_dir),
     }))
 }
 
 async fn get_config(State(st): State<ServerState>) -> impl IntoResponse {
-    Json(json!({ "config": load_config(&st.data_dir) }))
+    Json(json!({ "config": config_json(&st.data_dir) }))
 }
 
 async fn post_config(
@@ -487,10 +543,97 @@ pub async fn start_server(state: ServerState) {
         .route("/tts/prepare", post(post_tts_prepare))
         .route("/vieneu/status", get(get_vieneu_status))
         .route("/show", post(show_app))
-        .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn(reject_foreign_origin))
+        .layer(cors_layer())
         .with_state(state);
 
     if let Ok(listener) = tokio::net::TcpListener::bind(&addr).await {
         let _ = axum::serve(listener, app).await;
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::is_trusted_origin;
+
+    #[test]
+    fn allowlist_blocks_web_pages_allows_our_clients() {
+        assert!(is_trusted_origin("tauri://localhost"));
+        assert!(is_trusted_origin("http://tauri.localhost"));
+        assert!(is_trusted_origin("http://localhost:1420"));
+        assert!(is_trusted_origin("chrome-extension://abcdefghijklmnop"));
+        assert!(is_trusted_origin("moz-extension://abcdefghijklmnop"));
+        assert!(!is_trusted_origin("https://evil.example"));
+        assert!(!is_trusted_origin("https://www.youtube.com"));
+        assert!(!is_trusted_origin("http://localhost:9999"));
+        assert!(!is_trusted_origin("null"));
+    }
+}
+
+/// E2E (YTCL-50 verify plan §5): hit the real middleware stack over real HTTP with
+/// curl — fake keys only, never real credentials.
+#[cfg(test)]
+mod http_api_tests {
+    use super::*;
+    use axum::extract::State as AxumState;
+
+    async fn test_get_config(AxumState(d): AxumState<PathBuf>) -> Json<serde_json::Value> {
+        Json(json!({ "config": config_json(&d) }))
+    }
+
+    fn curl(args: &[&str]) -> String {
+        let mut full = vec!["--max-time", "10"];
+        full.extend_from_slice(args);
+        let out = std::process::Command::new("curl")
+            .args(&full)
+            .output()
+            .expect("curl available");
+        assert!(out.status.success(), "curl {full:?} failed: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    // multi_thread: curl blocks this task, the spawned axum server must still run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn config_http_never_leaks_keys_and_blocks_foreign_origins() {
+        std::env::set_var("YTCS_KEYRING_SERVICE", "com.louis.yt-cloud-saver-test");
+        let dir = std::env::temp_dir().join(format!("ytcs-http-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::secrets::set(&dir, "ai/gemini", "FAKE-GEMINI-KEY-E2E").unwrap();
+        crate::secrets::set(&dir, "whisper/cloud", "FAKE-WHISPER-KEY-E2E").unwrap();
+
+        let app = Router::new()
+            .route("/config", get(test_get_config))
+            .layer(axum::middleware::from_fn(reject_foreign_origin))
+            .layer(cors_layer())
+            .with_state(dir.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://127.0.0.1:{port}/config");
+
+        // curl /config: 200 + hasKey flags, no key material anywhere in the body.
+        let body = curl(&["-s", &url]);
+        assert!(body.contains("\"hasKey\":true"), "expected hasKey in {body}");
+        assert!(body.contains("\"whisperCloudHasKey\":true"), "expected whisper flag in {body}");
+        assert!(!body.contains("FAKE-GEMINI-KEY-E2E"), "GEMINI KEY LEAKED: {body}");
+        assert!(!body.contains("FAKE-WHISPER-KEY-E2E"), "WHISPER KEY LEAKED: {body}");
+
+        // Foreign webpage origin is rejected outright (CSRF/CORS).
+        let code = curl(&["-s", "-o", "/dev/null", "-w", "%{http_code}", "-H", "Origin: https://evil.example", &url]);
+        assert_eq!(code.trim(), "403", "foreign origin must be blocked");
+
+        // Extension origin is allowed and gets a CORS echo.
+        let ext = curl(&["-s", "-D", "-", "-H", "Origin: chrome-extension://abcdefgh", &url]);
+        let ext_l = ext.to_lowercase();
+        assert!(
+            ext_l.contains("access-control-allow-origin: chrome-extension://abcdefgh"),
+            "extension origin missing ACAO: {ext}"
+        );
+
+        let _ = crate::secrets::delete(&dir, "ai/gemini");
+        let _ = crate::secrets::delete(&dir, "whisper/cloud");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

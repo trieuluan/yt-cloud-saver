@@ -50,6 +50,19 @@ const aiBaseUrlWrap = document.getElementById('aiBaseUrlWrap');
 const aiApiKeyWrap = document.getElementById('aiApiKeyWrap');
 const aiBaseUrlInput = document.getElementById('aiBaseUrlInput');
 const aiApiKeyInput = document.getElementById('aiApiKeyInput');
+const changeAiKeyBtn = document.getElementById('changeAiKeyBtn');
+const changeWhisperKeyBtn = document.getElementById('changeWhisperKeyBtn');
+const secretsBackendWarn = document.getElementById('secretsBackendWarn');
+const toastEl = document.getElementById('toast');
+
+const SAVED_KEY_PLACEHOLDER = '•••• (đã lưu)';
+
+function showToast(msg) {
+  if (!toastEl) return;
+  toastEl.textContent = msg;
+  toastEl.classList.remove('hidden');
+  setTimeout(() => toastEl.classList.add('hidden'), 4000);
+}
 const aiModelInput = document.getElementById('aiModelInput');
 const aiModelSelect = document.getElementById('aiModelSelect');
 const geminiThinkingWrap = document.getElementById('geminiThinkingWrap');
@@ -457,25 +470,43 @@ function renderProviderModelsDropdown(provider) {
 }
 
 function saveCurrentProviderInputs() {
+  const prev = aiProfiles[currentAiProvider] || {};
+  const typedKey = aiApiKeyInput.value.trim();
   aiProfiles[currentAiProvider] = {
     baseUrl: aiBaseUrlInput.value.trim(),
-    apiKey: aiApiKeyInput.value.trim(),
+    apiKey: typedKey,
     model: aiModelInput.value.trim(),
+    hasKey: typedKey ? true : Boolean(prev.hasKey),
   };
 }
 
 function renderProviderFields(provider) {
   currentAiProvider = provider || 'gemini';
-  const prof = aiProfiles[currentAiProvider] || { baseUrl: '', apiKey: '', model: '' };
+  const prof = aiProfiles[currentAiProvider] || { baseUrl: '', apiKey: '', model: '', hasKey: false };
   provBtns.forEach((b) => b.classList.toggle('active', b.dataset.prov === currentAiProvider));
   aiBaseUrlWrap.classList.toggle('hidden', currentAiProvider === 'gemini');
   aiApiKeyWrap.classList.toggle('hidden', currentAiProvider === 'ollama');
   geminiThinkingWrap?.classList.toggle('hidden', currentAiProvider !== 'gemini');
   aiBaseUrlInput.value = prof.baseUrl || '';
-  aiApiKeyInput.value = prof.apiKey || '';
+  // Never render a stored key — show only that one exists.
+  aiApiKeyInput.value = '';
+  aiApiKeyInput.placeholder = prof.hasKey ? SAVED_KEY_PLACEHOLDER : 'Paste API key...';
   aiModelInput.value = prof.model || '';
   renderProviderModelsDropdown(currentAiProvider);
   aiTestMsg.classList.add('hidden');
+}
+
+function renderSecretsBackend(backend) {
+  if (!secretsBackendWarn) return;
+  if (backend === 'vault') {
+    secretsBackendWarn.textContent = '⚠ Key lưu trong vault máy (không có OS keychain trên máy này).';
+    secretsBackendWarn.classList.remove('hidden');
+  } else if (backend === 'session') {
+    secretsBackendWarn.textContent = '⚠ Key đang lưu tạm trong RAM — sẽ mất khi tắt app, vui lòng nhập lại key.';
+    secretsBackendWarn.classList.remove('hidden');
+  } else {
+    secretsBackendWarn.classList.add('hidden');
+  }
 }
 
 function updatePathPreview() {
@@ -972,6 +1003,15 @@ async function persistSettings() {
         customVoices,
       },
     });
+    // Keys are in the secrets store now — drop them from the DOM.
+    if (aiApiKeyInput.value) {
+      aiApiKeyInput.value = '';
+      aiApiKeyInput.placeholder = SAVED_KEY_PLACEHOLDER;
+    }
+    if (whisperCloudKeyInput.value) {
+      whisperCloudKeyInput.value = '';
+      whisperCloudKeyInput.placeholder = SAVED_KEY_PLACEHOLDER;
+    }
     settingsMsg.textContent = '✓ Settings auto-saved';
     aiSettingsMsg.textContent = '✓ Settings auto-saved';
     clearTimeout(saveTimer);
@@ -1040,7 +1080,8 @@ async function loadState() {
       renderWhisperMode(data.config.whisperMode || 'local');
       whisperCloudProvider.value = data.config.whisperCloudProvider || 'groq';
       whisperCloudBaseUrlInput.value = data.config.whisperCloudBaseUrl || 'https://api.groq.com/openai/v1';
-      whisperCloudKeyInput.value = data.config.whisperCloudApiKey || '';
+      whisperCloudKeyInput.value = '';
+      whisperCloudKeyInput.placeholder = data.config.whisperCloudHasKey ? SAVED_KEY_PLACEHOLDER : 'gsk_...';
       whisperCloudModelInput.value = data.config.whisperCloudModel || 'whisper-large-v3-turbo';
       preferWhisperInput.checked = Boolean(data.config.preferWhisperOverAutoCc);
       currentOcrMode = data.config.ocrMode || 'auto';
@@ -1075,6 +1116,10 @@ async function loadState() {
       ? `Cloud library: ${count} video${count === 1 ? '' : 's'} synced`
       : `Cloud library: ${count} video${count === 1 ? '' : 's'} (not synced yet)`;
 
+    renderSecretsBackend(data.secretsBackend);
+    if (data.migratedKeys) {
+      showToast(`✓ Đã chuyển ${data.migratedKeys} key vào kho an toàn`);
+    }
     renderJobs(data.jobs, data.translations || []);
   } catch (err) {
     connectHint.classList.remove('hidden');
@@ -1097,6 +1142,17 @@ provBtns.forEach((btn) => {
 });
 
 [aiBaseUrlInput, aiApiKeyInput, aiModelInput].forEach((el) => el.addEventListener('change', persistSettings));
+
+changeAiKeyBtn?.addEventListener('click', () => {
+  aiApiKeyInput.value = '';
+  aiApiKeyInput.placeholder = 'Paste API key...';
+  aiApiKeyInput.focus();
+});
+changeWhisperKeyBtn?.addEventListener('click', () => {
+  whisperCloudKeyInput.value = '';
+  whisperCloudKeyInput.placeholder = 'gsk_...';
+  whisperCloudKeyInput.focus();
+});
 [targetLangSelect, geminiThinkingSelect, whisperLangSelect, whisperFallbackInput, preferWhisperInput, ocrRegionSelect, ocrSuggestionsInput, ocrSignsInput, ocrGapFillInput, preferOcrInput, skipMusicWhisperInput, speakerDiarizeInput, embedSubtitlesInput].filter(Boolean).forEach((el) => el.addEventListener('change', () => {
   renderYamnetSens(currentYamnetSens);
   renderOcrUI();

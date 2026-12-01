@@ -3,6 +3,7 @@ mod diarize;
 mod jobs;
 mod ocr;
 mod rclone_stream;
+mod secrets;
 mod server;
 mod tools;
 mod translate;
@@ -23,8 +24,9 @@ use tauri::{Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_updater::UpdaterExt;
 use tools::{
     check_tools, check_whisper_status, connect_google_drive, create_remote_dir,
-    download_whisper_model, install_missing_tools, install_whisper_cli, list_remote_dirs,
-    list_remotes, remove_whisper_cli, remove_whisper_model, ToolsStatus, WhisperStatus,
+    download_whisper_model, ensure_rclone_config, install_missing_tools, install_whisper_cli,
+    list_remote_dirs, list_remotes, remove_whisper_cli, remove_whisper_model, ToolsStatus,
+    WhisperStatus,
 };
 use translate::SubtitleSummary;
 use vieneu::{
@@ -53,6 +55,10 @@ pub struct DashboardState {
     pub translations: Vec<SubtitleSummary>,
     pub saved_count: usize,
     pub last_synced_at: Option<String>,
+    /// Where secrets are stored: "keyring" | "vault" | "session" (see secrets.rs).
+    pub secrets_backend: String,
+    /// One-shot migration notice: N keys moved into the secrets store at startup.
+    pub migrated_keys: Option<usize>,
 }
 
 #[tauri::command]
@@ -80,6 +86,8 @@ async fn get_dashboard_state(state: State<'_, AppState>) -> Result<DashboardStat
         translations,
         saved_count: saved.ids.len(),
         last_synced_at: saved.last_synced_at,
+        secrets_backend: secrets::backend(&state.data_dir).as_str().to_string(),
+        migrated_keys: config::take_migration_notice(),
     })
 }
 
@@ -571,6 +579,11 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("yt-cloud-saver-data"));
             let bin_dir = data_dir.join("bin");
             let _ = std::fs::create_dir_all(&bin_dir);
+
+            // YTCL-50: move plaintext keys out of config.json into the secrets store,
+            // and pin every rclone invocation to <data_dir>/rclone.conf (chmod 0600).
+            let _ = config::migrate_secrets(&data_dir);
+            ensure_rclone_config(&data_dir);
 
             let jobs = JobManager::new(data_dir.clone(), bin_dir.clone());
             let rclone_serve = Arc::new(RcloneServeManager::new());
