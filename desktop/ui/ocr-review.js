@@ -121,9 +121,11 @@ if (typeof document !== 'undefined') {
   };
   const apply = async (item, text) => {
     const oldPosition = queue().findIndex((entry) => itemKey(entry) === itemKey(item));
+    const snapshotCue = { original: item.cue.original, translated: item.cue.translated, ocrReview: JSON.parse(JSON.stringify(item.cue.ocrReview)) };
     busy = true; message = 'Đang dịch lại…'; render();
     try {
       token = await invoke('apply_ocr_text', { fileName, cueIndex: item.index, expectedStartMs: item.cue.startMs, expectedOriginal: item.cue.original, expectedToken: token, text });
+      history.push({ kind: 'apply', item, snapshotCue, text, startMs: item.cue.startMs });
       const snapshot = await invoke('get_queue_snapshot', { fileName });
       bundle = snapshot.bundle; token = snapshot.token; saved = {};
       for (const record of snapshot.decisions) saved[`${record.source}:${record.index}`] = record.decision;
@@ -162,6 +164,13 @@ if (typeof document !== 'undefined') {
     const entry = history[history.length - 1]; if (!entry) return;
     busy = true; message = 'Đang hoàn tác…'; render();
     try {
+      if (entry.kind === 'apply') {
+        token = await invoke('restore_applied_cue', { fileName, cueIndex: entry.item.index, expectedStartMs: entry.startMs, expectedCurrent: entry.text, expectedToken: token, original: entry.snapshotCue.original, translated: entry.snapshotCue.translated, ocrReview: entry.snapshotCue.ocrReview });
+        const snapshot = await invoke('get_queue_snapshot', { fileName });
+        bundle = snapshot.bundle; token = snapshot.token; saved = {};
+        for (const record of snapshot.decisions) saved[`${record.source}:${record.index}`] = record.decision;
+        history.pop(); mode = 'ocr'; filter = 'pending'; current = `ocr:${entry.item.index}`; message = ''; busy = false; render(); return;
+      }
       if (entry.item.source === 'ocr' && entry.decision !== 'deferred') await persist(entry.item, entry.previousRaw);
       else await persist(entry.item, entry.previous === 'pending' ? null : entry.previous);
       history.pop(); mode = entry.item.source === 'ocr' ? 'ocr' : 'sign'; filter = entry.previous; current = itemKey(entry.item); message = '';

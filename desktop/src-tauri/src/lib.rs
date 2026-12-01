@@ -382,6 +382,15 @@ async fn apply_ocr_text(
 }
 
 #[tauri::command]
+async fn restore_applied_cue(
+    state: State<'_, AppState>, file_name: String, cue_index: usize, expected_start_ms: u64,
+    expected_current: String, expected_token: String, original: String, translated: String,
+    ocr_review: serde_json::Value,
+) -> Result<String, String> {
+    translate::restore_applied_cue(&state.data_dir, &file_name, cue_index, expected_start_ms, &expected_current, &expected_token, &original, &translated, ocr_review)
+}
+
+#[tauri::command]
 async fn delete_subtitle_cache(state: State<'_, AppState>, file_name: String) -> Result<(), String> {
     translate::delete_cached_subtitle(&state.data_dir, &file_name)
 }
@@ -621,6 +630,7 @@ pub fn run() {
             retranslate_subtitle_cache,
             rewhisper_subtitle_cache,
             reocr_subtitle_cache,
+            restore_applied_cue,
             backup_subtitles_cloud,
             restore_subtitles_cloud,
             check_app_update,

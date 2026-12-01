@@ -241,6 +241,49 @@ fn write_applied_cue(
     Ok(cache_token(&data))
 }
 
+pub fn restore_applied_cue(
+    data_dir: &Path,
+    file_name: &str,
+    cue_index: usize,
+    expected_start_ms: u64,
+    expected_current: &str,
+    expected_token: &str,
+    original: &str,
+    translated: &str,
+    ocr_review: Value,
+) -> Result<String, String> {
+    let _guard = QUEUE_DECISIONS_LOCK
+        .lock()
+        .map_err(|error| error.to_string())?;
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return Err("Invalid file name".to_string());
+    }
+    let path = data_dir.join("subtitles").join(file_name);
+    let raw = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    if cache_token(raw.as_bytes()) != expected_token {
+        return Err("Item changed; reload the review".into());
+    }
+    serde_json::from_value::<OcrReview>(ocr_review.clone()).map_err(|error| error.to_string())?;
+    let mut document: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    let cue = document
+        .get_mut("cues")
+        .and_then(Value::as_array_mut)
+        .and_then(|cues| cues.get_mut(cue_index))
+        .and_then(Value::as_object_mut)
+        .ok_or("Cue not found")?;
+    if cue.get("startMs").and_then(Value::as_u64) != Some(expected_start_ms)
+        || cue.get("original").and_then(Value::as_str) != Some(expected_current)
+    {
+        return Err("Cue changed; reload the review".to_string());
+    }
+    cue.insert("original".into(), Value::String(original.to_string()));
+    cue.insert("translated".into(), Value::String(translated.to_string()));
+    cue.insert("ocrReview".into(), ocr_review);
+    let data = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
+    atomic_cache_write(&path, &data)?;
+    Ok(cache_token(&data))
+}
+
 pub fn get_cached_ocr_review(data_dir: &Path, file_name: &str) -> Result<SubtitleBundle, String> {
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
