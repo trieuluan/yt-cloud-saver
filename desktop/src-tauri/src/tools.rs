@@ -29,6 +29,8 @@ struct RcloneItem {
     size: Option<i64>,
     #[serde(rename = "IsDir")]
     is_dir: bool,
+    #[serde(rename = "ModTime")]
+    mod_time: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +38,12 @@ struct RcloneItem {
 pub struct CloudFileInfo {
     pub remote_path: String,
     pub size: u64,
+    /// RFC3339 `ModTime` from `rclone lsjson`; absent in caches saved before B1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<String>,
+    /// Title parsed from the `... [<id>].ext` filename; empty in caches saved before B1.
+    #[serde(default)]
+    pub title: String,
 }
 
 fn join_remote_path(base: &str, rel: &str) -> String {
@@ -67,6 +75,43 @@ fn extract_video_id_from_filename(name: &str) -> Option<String> {
     }
 }
 
+/// Title part of a `... [<id>].ext` filename (everything before the `[<id>]` suffix).
+fn extract_title_from_filename(name: &str) -> String {
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+    match stem.rfind('[') {
+        Some(idx) => stem[..idx].trim().to_string(),
+        None => stem.trim().to_string(),
+    }
+}
+
+fn parse_cloud_files(
+    json: &[u8],
+    remote_path: &str,
+) -> Result<std::collections::HashMap<String, CloudFileInfo>, String> {
+    let items: Vec<RcloneItem> = serde_json::from_slice(json)
+        .map_err(|e| format!("Failed to parse rclone output: {e}"))?;
+
+    let mut map = std::collections::HashMap::new();
+    for item in items {
+        if !item.is_dir {
+            if let Some(id) = extract_video_id_from_filename(&item.name) {
+                let full_path = join_remote_path(remote_path, &item.path);
+                let size = item.size.unwrap_or(0).max(0) as u64;
+                map.insert(
+                    id,
+                    CloudFileInfo {
+                        remote_path: full_path,
+                        size,
+                        modified_at: item.mod_time,
+                        title: extract_title_from_filename(&item.name),
+                    },
+                );
+            }
+        }
+    }
+    Ok(map)
+}
+
 pub async fn scan_remote_videos(
     bin_dir: &Path,
     remote_path: &str,
@@ -82,7 +127,6 @@ pub async fn scan_remote_videos(
             "lsjson",
             "-R",
             "--files-only",
-            "--no-modtime",
             "--no-mimetype",
             remote_path,
         ])
@@ -95,26 +139,7 @@ pub async fn scan_remote_videos(
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
 
-    let items: Vec<RcloneItem> = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("Failed to parse rclone output: {e}"))?;
-
-    let mut map = std::collections::HashMap::new();
-    for item in items {
-        if !item.is_dir {
-            if let Some(id) = extract_video_id_from_filename(&item.name) {
-                let full_path = join_remote_path(remote_path, &item.path);
-                let size = item.size.unwrap_or(0).max(0) as u64;
-                map.insert(
-                    id,
-                    CloudFileInfo {
-                        remote_path: full_path,
-                        size,
-                    },
-                );
-            }
-        }
-    }
-    Ok(map)
+    parse_cloud_files(&out.stdout, remote_path)
 }
 
 pub fn build_env_path(bin_dir: &Path) -> String {
@@ -623,4 +648,44 @@ pub fn remove_whisper_model(data_dir: &Path, model_name: &str) -> Result<(), Str
         std::fs::remove_file(path).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cloud_scan_tests {
+    use super::*;
+
+    #[test]
+    fn parses_modtime_and_title_from_lsjson_sample() {
+        let sample = br#"[
+            {"Path":"Rust Async Part 2 [dQw4w9WgXcQ].mp4","Name":"Rust Async Part 2 [dQw4w9WgXcQ].mp4","Size":123456,"IsDir":false,"ModTime":"2026-11-30T08:15:30.123456789Z"},
+            {"Path":"sub/dir/other [xyz789ABC].mkv","Name":"other [xyz789ABC].mkv","Size":1,"IsDir":false,"ModTime":"2026-01-02T03:04:05Z"},
+            {"Path":"no-id.mp4","Name":"no-id.mp4","Size":9,"IsDir":false,"ModTime":"2026-01-02T03:04:05Z"},
+            {"Path":"folder","Name":"folder","Size":0,"IsDir":true,"ModTime":"2026-01-02T03:04:05Z"}
+        ]"#;
+        let map = parse_cloud_files(sample, "gdrive:Saved").unwrap();
+        assert_eq!(map.len(), 2);
+
+        let file = map.get("dQw4w9WgXcQ").unwrap();
+        assert_eq!(file.remote_path, "gdrive:Saved/Rust Async Part 2 [dQw4w9WgXcQ].mp4");
+        assert_eq!(file.size, 123456);
+        assert_eq!(
+            file.modified_at.as_deref(),
+            Some("2026-11-30T08:15:30.123456789Z")
+        );
+        assert_eq!(file.title, "Rust Async Part 2");
+
+        let nested = map.get("xyz789ABC").unwrap();
+        assert_eq!(nested.remote_path, "gdrive:Saved/sub/dir/other [xyz789ABC].mkv");
+        assert_eq!(nested.title, "other");
+        assert_eq!(nested.modified_at.as_deref(), Some("2026-01-02T03:04:05Z"));
+    }
+
+    #[test]
+    fn title_and_id_parse_handles_edge_names() {
+        assert_eq!(extract_title_from_filename("Mr. Robot [abc-123_x].mp4"), "Mr. Robot");
+        assert_eq!(extract_title_from_filename("bare [dQw4w9WgXcQ]"), "bare");
+        assert_eq!(extract_title_from_filename("noext"), "noext");
+        assert_eq!(extract_video_id_from_filename("Mr. Robot [abc-123_x].mp4").as_deref(), Some("abc-123_x"));
+        assert_eq!(extract_video_id_from_filename("no-id.mp4"), None);
+    }
 }

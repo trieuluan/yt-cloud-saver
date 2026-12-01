@@ -30,7 +30,11 @@ pub struct Job {
     pub remote: String,
     pub status: String,
     pub progress: u8,
+    /// Legacy render text. Jobs created before B1 hold English here; not migrated.
     pub stage_text: String,
+    /// i18n key for the status line (e.g. "downloading"); UI translates at render (U1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_code: Option<String>,
     pub file_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_text: Option<String>,
@@ -47,6 +51,15 @@ pub struct Job {
 
 fn default_job_kind() -> String {
     "cloud".to_string()
+}
+
+/// Status payload for `update_job`: new jobs store an i18n CODE, never English text.
+enum JobStage {
+    Code(&'static str),
+    /// ponytail: translate/ocr progress prose (Fn(u8, String) callback) still lands in the
+    /// legacy `stage_text` channel until B5 replaces it with structured tracks/steps;
+    /// U1's render-time translator covers it (same path as old unmigrated jobs).
+    Text(String),
 }
 
 #[cfg(test)]
@@ -635,7 +648,8 @@ impl JobManager {
             remote: target_remote,
             status: "queued".to_string(),
             progress: 0,
-            stage_text: "Queued".to_string(),
+            stage_text: String::new(),
+            stage_code: Some("queued".to_string()),
             file_name: None,
             size_text: None,
             speed_text: None,
@@ -684,7 +698,8 @@ impl JobManager {
             remote: config.ai_provider.clone(),
             status: "downloading".to_string(),
             progress: 5,
-            stage_text: "Starting translation...".to_string(),
+            stage_text: String::new(),
+            stage_code: Some("translate_start".to_string()),
             file_name: None,
             size_text: None,
             speed_text: None,
@@ -732,7 +747,7 @@ impl JobManager {
                         let m = Arc::clone(&mgr_prog);
                         let id = jid_prog.clone();
                         handle.spawn(async move {
-                            m.update_job(&id, None, Some(pct), Some(text), None, None).await;
+                            m.update_job(&id, None, Some(pct), Some(JobStage::Text(text)), None, None).await;
                         });
                     },
                 ) => r,
@@ -744,22 +759,15 @@ impl JobManager {
             }
 
             match res {
-                Ok(bundle) => {
-                    let done_stage = if bundle.signs.is_empty() {
-                        format!("Translated {} lines ({})", bundle.cues.len(), bundle.source)
-                    } else {
-                        format!(
-                            "Translated {} lines + {} signs ({})",
-                            bundle.cues.len(),
-                            bundle.signs.len(),
-                            bundle.source
-                        )
-                    };
+                Ok(_bundle) => {
+                    // ponytail: line/sign counts dropped from the status code; the subtitle
+                    // cache (SubtitleSummary) already exposes them to the UI. Add stage params
+                    // only if U1 needs counts outside that cache.
                     mgr.update_job(
                         &job_id,
                         Some("done"),
                         Some(100),
-                        Some(done_stage),
+                        Some(JobStage::Code("translate_done")),
                         None,
                         None,
                     )
@@ -773,7 +781,7 @@ impl JobManager {
                 }
                 Err(err) => {
                     if err != "Cancelled" {
-                        mgr.update_job(&job_id, Some("error"), None, Some("Failed".into()), None, Some(err))
+                        mgr.update_job(&job_id, Some("error"), None, Some(JobStage::Code("failed")), None, Some(err))
                             .await;
                     }
                 }
@@ -789,7 +797,7 @@ impl JobManager {
             return Some(state.jobs[idx].clone());
         }
         state.jobs[idx].status = "cancelled".to_string();
-        state.jobs[idx].stage_text = "Cancelled".to_string();
+        state.jobs[idx].stage_code = Some("cancelled".to_string());
         state.jobs[idx].updated_at = Utc::now().to_rfc3339();
         let job = state.jobs[idx].clone();
 
@@ -837,7 +845,7 @@ impl JobManager {
             let job = &mut state.jobs[index];
             job.status = "downloading".into();
             job.progress = 5;
-            job.stage_text = "Starting translation...".into();
+            job.stage_code = Some("translate_start".to_string());
             job.error = None;
             job.updated_at = Utc::now().to_rfc3339();
             let job = job.clone();
@@ -865,7 +873,7 @@ impl JobManager {
         ))
     }
 
-    async fn update_job(&self, id: &str, status: Option<&str>, progress: Option<u8>, stage: Option<String>, file_name: Option<String>, error: Option<String>) {
+    async fn update_job(&self, id: &str, status: Option<&str>, progress: Option<u8>, stage: Option<JobStage>, file_name: Option<String>, error: Option<String>) {
         let mut state = self.inner.lock().await;
         if let Some(job) = state.jobs.iter_mut().find(|j| j.id == id) {
             if let Some(s) = status {
@@ -874,8 +882,10 @@ impl JobManager {
             if let Some(p) = progress {
                 job.progress = p;
             }
-            if let Some(st) = stage {
-                job.stage_text = st;
+            match stage {
+                Some(JobStage::Code(code)) => job.stage_code = Some(code.to_string()),
+                Some(JobStage::Text(text)) => job.stage_text = text,
+                None => {}
             }
             if let Some(f) = file_name {
                 job.file_name = Some(f);
@@ -956,7 +966,7 @@ impl JobManager {
             state.cancels.insert(job.id.clone(), tx);
         }
 
-        self.update_job(&job.id, Some("downloading"), Some(0), Some("Starting yt-dlp...".into()), None, None)
+        self.update_job(&job.id, Some("downloading"), Some(0), Some(JobStage::Code("starting")), None, None)
             .await;
 
         let result = tokio::select! {
@@ -986,6 +996,9 @@ impl JobManager {
                             CloudFileInfo {
                                 remote_path: join_remote(&job.remote, &fname),
                                 size,
+                                // We just wrote the file, so cloud modtime ≈ now.
+                                modified_at: Some(Utc::now().to_rfc3339()),
+                                title: job.title.clone(),
                             },
                         );
                     }
@@ -1001,7 +1014,7 @@ impl JobManager {
                     &job.id,
                     Some("done"),
                     Some(100),
-                    Some(format!("Saved to {}", job.remote)),
+                    Some(JobStage::Code("saved")),
                     None,
                     None,
                 )
@@ -1016,7 +1029,7 @@ impl JobManager {
                         &job.id,
                         Some("error"),
                         None,
-                        Some("Failed".into()),
+                        Some(JobStage::Code("failed")),
                         None,
                         Some(err),
                     )
@@ -1042,7 +1055,7 @@ impl JobManager {
                     &job.id,
                     None,
                     Some(99),
-                    Some("Translating & embedding subtitles...".into()),
+                    Some(JobStage::Code("embedding_subs")),
                     None,
                     None,
                 )
@@ -1118,7 +1131,7 @@ impl JobManager {
             &job.id,
             Some("uploading"),
             Some(0),
-            Some(format!("Uploading to {}...", job.remote)),
+            Some(JobStage::Code("uploading")),
             Some(file_name),
             None,
         )
@@ -1186,7 +1199,7 @@ impl JobManager {
                         &job.id,
                         None,
                         Some(pct),
-                        Some(format!("Downloading {step} {pct}%")),
+                        Some(JobStage::Code("downloading")),
                         None,
                         None,
                     )
@@ -1204,7 +1217,7 @@ impl JobManager {
                         &job.id,
                         None,
                         Some(99),
-                        Some("Merging video & audio...".into()),
+                        Some(JobStage::Code("merging")),
                         None,
                         None,
                     )
@@ -1299,7 +1312,7 @@ impl JobManager {
                         &job.id,
                         None,
                         Some(pct),
-                        Some(format!("Uploading {pct}%")),
+                        Some(JobStage::Code("uploading")),
                         None,
                         None,
                     )
@@ -1339,5 +1352,196 @@ impl JobManager {
             .await;
         }
         Ok(())
+    }
+}
+
+/// One row of the unified Cloud Library (`get_cloud_library`), deduped by `video_id`
+/// across cloud files + local jobs + local subtitle cache (owner decision: backend dedupes).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudLibraryItem {
+    pub video_id: String,
+    pub title: String,
+    /// Cloud location; `None` = only known locally (jobs / subtitle cache).
+    pub remote_path: Option<String>,
+    pub size: Option<u64>,
+    /// RFC3339 cloud modtime; `None` for local-only rows or pre-B1 caches.
+    pub modified_at: Option<String>,
+    /// `None` = unknown. B2 fills it from the `_ytcs_subtitles` scan.
+    pub has_sub: Option<bool>,
+}
+
+pub fn build_cloud_library(
+    saved_files: &HashMap<String, CloudFileInfo>,
+    jobs: &[Job],
+    subs: &[crate::translate::SubtitleSummary],
+) -> Vec<CloudLibraryItem> {
+    let mut items: HashMap<String, CloudLibraryItem> = HashMap::new();
+    for (vid, info) in saved_files {
+        items.insert(
+            vid.clone(),
+            CloudLibraryItem {
+                video_id: vid.clone(),
+                title: info.title.clone(),
+                remote_path: Some(info.remote_path.clone()),
+                size: Some(info.size),
+                modified_at: info.modified_at.clone(),
+                has_sub: None,
+            },
+        );
+    }
+    // Title priority: job > subtitle cache > filename (filenames are filesystem-sanitized).
+    let mut titled: HashSet<String> = HashSet::new();
+    for job in jobs {
+        let Some(vid) = job.video_id.as_deref() else {
+            continue;
+        };
+        let entry = items.entry(vid.to_string()).or_insert_with(|| CloudLibraryItem {
+            video_id: vid.to_string(),
+            title: String::new(),
+            remote_path: None,
+            size: None,
+            modified_at: None,
+            has_sub: None,
+        });
+        if !job.title.is_empty() && titled.insert(vid.to_string()) {
+            entry.title = job.title.clone();
+        }
+    }
+    for sub in subs {
+        if sub.video_id.is_empty() {
+            continue;
+        }
+        let entry = items.entry(sub.video_id.clone()).or_insert_with(|| CloudLibraryItem {
+            video_id: sub.video_id.clone(),
+            title: String::new(),
+            remote_path: None,
+            size: None,
+            modified_at: None,
+            has_sub: None,
+        });
+        if !sub.title.is_empty() && titled.insert(sub.video_id.clone()) {
+            entry.title = sub.title.clone();
+        }
+    }
+    let mut out: Vec<CloudLibraryItem> = items.into_values().collect();
+    out.sort_by(|a, b| {
+        b.modified_at
+            .cmp(&a.modified_at)
+            .then_with(|| a.video_id.cmp(&b.video_id))
+    });
+    out
+}
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+    use crate::translate::SubtitleSummary;
+
+    fn job(video_id: &str, title: &str) -> Job {
+        Job {
+            id: Uuid::new_v4().to_string(),
+            kind: "cloud".to_string(),
+            url: format!("https://youtu.be/{video_id}"),
+            video_id: Some(video_id.to_string()),
+            title: title.to_string(),
+            channel_name: String::new(),
+            timestamp: 0,
+            quality: "1080p".to_string(),
+            remote: "gdrive:Saved".to_string(),
+            status: "done".to_string(),
+            progress: 100,
+            stage_text: String::new(),
+            stage_code: Some("saved".to_string()),
+            file_name: Some(format!("x [{video_id}].mp4")),
+            size_text: None,
+            speed_text: None,
+            phase: None,
+            step: None,
+            error: None,
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            updated_at: "2026-12-01T00:00:00Z".to_string(),
+        }
+    }
+
+    fn sub(video_id: &str, title: &str) -> SubtitleSummary {
+        SubtitleSummary {
+            file_name: format!("{video_id}_vi.json"),
+            video_id: video_id.to_string(),
+            title: title.to_string(),
+            target_lang: "vi".to_string(),
+            source: "whisper".to_string(),
+            ocr_engine: None,
+            line_count: 3,
+            sign_count: 0,
+            mismatch_count: 0,
+            duplicate_count: 0,
+            noise_count: 0,
+            reviewed_count: 0,
+            size_bytes: 64,
+        }
+    }
+
+    #[test]
+    fn dedupes_video_id_across_sources() {
+        let mut saved = HashMap::new();
+        saved.insert(
+            "abc123XY".to_string(),
+            CloudFileInfo {
+                remote_path: "gdrive:Saved/x [abc123XY].mp4".to_string(),
+                size: 5,
+                modified_at: Some("2026-12-01T00:00:00Z".to_string()),
+                title: "File title".to_string(),
+            },
+        );
+        let jobs = vec![job("abc123XY", "Job title"), job("abc123XY", "Older job")];
+        let subs = vec![sub("abc123XY", "Sub title vi"), sub("abc123XY", "Sub title en")];
+
+        let items = build_cloud_library(&saved, &jobs, &subs);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].video_id, "abc123XY");
+        assert_eq!(items[0].title, "Job title");
+        assert_eq!(items[0].size, Some(5));
+    }
+
+    #[test]
+    fn get_cloud_library_returns_full_fields() {
+        let mut saved = HashMap::new();
+        saved.insert(
+            "abc123XY".to_string(),
+            CloudFileInfo {
+                remote_path: "gdrive:Saved/x [abc123XY].mp4".to_string(),
+                size: 5,
+                modified_at: Some("2026-12-01T00:00:00Z".to_string()),
+                title: "File title".to_string(),
+            },
+        );
+        let jobs = vec![
+            job("abc123XY", "Job title"),
+            job("localOnly1", "Local only"),
+        ];
+        let subs = vec![sub("subOnly1", "Sub only")];
+
+        let items = build_cloud_library(&saved, &jobs, &subs);
+        assert_eq!(items.len(), 3);
+
+        // Newest cloud modtime first; job title wins over filename title.
+        assert_eq!(items[0].video_id, "abc123XY");
+        assert_eq!(items[0].title, "Job title");
+        assert_eq!(items[0].remote_path.as_deref(), Some("gdrive:Saved/x [abc123XY].mp4"));
+        assert_eq!(items[0].size, Some(5));
+        assert_eq!(items[0].modified_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(items[0].has_sub, None);
+
+        // Local-only rows: no cloud fields, title from job/sub cache.
+        let local = items.iter().find(|i| i.video_id == "localOnly1").unwrap();
+        assert_eq!(local.title, "Local only");
+        assert_eq!(local.remote_path, None);
+        assert_eq!(local.size, None);
+        assert_eq!(local.modified_at, None);
+
+        let sub_only = items.iter().find(|i| i.video_id == "subOnly1").unwrap();
+        assert_eq!(sub_only.title, "Sub only");
+        assert_eq!(sub_only.remote_path, None);
     }
 }

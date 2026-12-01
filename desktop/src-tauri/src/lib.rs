@@ -12,7 +12,7 @@ mod vieneu;
 mod yamnet;
 
 use config::{load_config, save_config, AppConfig, ConfigPatch};
-use jobs::{EnqueueRequest, Job, JobManager, SavedIdsCache};
+use jobs::{build_cloud_library, CloudLibraryItem, EnqueueRequest, Job, JobManager, SavedIdsCache};
 use rclone_stream::RcloneServeManager;
 use serde::Serialize;
 use server::{is_valid_youtube_url, start_server, ServerState};
@@ -94,6 +94,14 @@ async fn get_dashboard_state(state: State<'_, AppState>) -> Result<DashboardStat
 #[tauri::command]
 async fn sync_cloud_ids(state: State<'_, AppState>) -> Result<SavedIdsCache, String> {
     state.jobs.sync_from_cloud().await
+}
+
+/// Unified Cloud Library: cloud files + local jobs + subtitle cache, deduped by video_id.
+#[tauri::command]
+async fn get_cloud_library(state: State<'_, AppState>) -> Result<Vec<CloudLibraryItem>, String> {
+    let (saved, job_list) = tokio::join!(state.jobs.get_saved_ids(), state.jobs.list());
+    let subs = translate::list_cached_subtitles(&state.data_dir);
+    Ok(build_cloud_library(&saved.files, &job_list, &subs))
 }
 
 #[tauri::command]
@@ -687,6 +695,7 @@ pub fn run() {
             install_app_update,
             save_url,
             sync_cloud_ids,
+            get_cloud_library,
             download_missing_tools,
             test_ai_connection,
             test_whisper_cloud,
