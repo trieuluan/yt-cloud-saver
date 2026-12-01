@@ -36,6 +36,10 @@ pub struct Job {
     pub size_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
     pub error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -77,6 +81,54 @@ mod retry_tests {
         assert_eq!(saved.status, "error");
         assert_eq!(saved.error.as_deref(), Some("failed"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ytdlp_two_streams_progress_is_monotonic() {
+        let mut progress = DownloadProgress::default();
+        for line in [
+            "[download] Downloading format 1 of 2",
+            "[download] Destination: video.mp4",
+            "[download]  25.0% of 1.00MiB at 1.00MiB/s",
+            "[download]  99.0% of 1.00MiB at 1.00MiB/s",
+            "[download] 100% of 1.00MiB",
+            "[download] Destination: audio.m4a",
+            "[download]  50.0% of 500.00KiB at 500.00KiB/s",
+            "[download] 100% of 500.00KiB",
+        ] {
+            if let Some(pct) = progress.observe(line) {
+                assert!(pct >= progress.overall.unwrap_or(0));
+            }
+        }
+        assert_eq!(progress.total(), 2);
+        assert_eq!(progress.overall, Some(100));
+        assert_eq!(progress.step(), 2);
+    }
+
+    #[test]
+    fn ytdlp_single_stream_behavior_is_unchanged() {
+        let mut progress = DownloadProgress::default();
+        assert_eq!(progress.observe("[download] 25.0% of 1.00MiB"), Some(25));
+        assert_eq!(progress.observe("[download] 75.0% of 1.00MiB"), Some(75));
+        assert_eq!(progress.observe("[download] 100% of 1.00MiB"), Some(100));
+        assert_eq!(progress.total(), 1);
+    }
+
+    #[test]
+    fn rclone_json_restart_does_not_decrease_percent() {
+        let mut progress = UploadProgress::new(100);
+        let first = serde_json::json!({"msg":"Transferred","stats":{"bytes":50,"totalBytes":100,"bytesPerSecond":10}}).to_string();
+        let restart = serde_json::json!({"msg":"Transferred","stats":{"bytes":25,"totalBytes":200,"bytesPerSecond":5}}).to_string();
+        assert_eq!(progress.observe(&first).unwrap().0, 50);
+        assert_eq!(progress.observe(&restart).unwrap().0, 50);
+    }
+
+    #[test]
+    fn rclone_text_stats_are_supported_as_fallback() {
+        assert_eq!(
+            parse_rclone_progress("INFO: Transferred: 25.00 MiB / 100.00 MiB, 25%, 10.00 MiB/s, ETA 8s"),
+            Some((25 << 20, 100 << 20, Some("10.00 MiB/s · ETA 8s".into())))
+        );
     }
 }
 
@@ -134,13 +186,68 @@ fn format_selector(quality: &str) -> &'static str {
     }
 }
 
-fn extract_ytdlp_percent(line: &str) -> Option<u8> {
+#[derive(Default)]
+struct DownloadProgress {
+    stream_total: Option<usize>,
+    stream_current: usize,
+    stream_seen: bool,
+    overall: Option<u8>,
+}
+
+impl DownloadProgress {
+    fn observe(&mut self, line: &str) -> Option<u8> {
+        if self.stream_total.is_none() {
+            if let Some(total) = parse_ytdlp_stream_count(line) {
+                self.stream_total = Some(total);
+            }
+        }
+        if line.contains("Destination:") {
+            self.stream_total = Some(self.stream_total.unwrap_or(1).max(1));
+            if self.stream_seen {
+                self.stream_current += 1;
+            }
+            self.stream_seen = true;
+        }
+        let pct = parse_ytdlp_percent(line)?;
+        let total = self.total();
+        let stream_pct = if self.stream_total.is_some() {
+            ((pct as usize + self.stream_current * 100) / total) as u8
+        } else {
+            pct
+        };
+        self.overall = Some(self.overall.unwrap_or(0).max(stream_pct));
+        self.overall
+    }
+
+    fn step(&self) -> usize {
+        (self.stream_current + 1).min(self.stream_total.unwrap_or(1))
+    }
+
+    fn total(&self) -> usize {
+        self.stream_total.unwrap_or(1)
+    }
+}
+
+fn parse_ytdlp_stream_count(line: &str) -> Option<usize> {
+    let lower = line.to_ascii_lowercase();
+    if !lower.contains("format") {
+        return None;
+    }
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    words
+        .iter()
+        .position(|word| *word == "of")
+        .and_then(|index| words.get(index + 1))
+        .and_then(|word| word.trim_end_matches(':').parse().ok())
+}
+
+fn parse_ytdlp_percent(line: &str) -> Option<u8> {
     let idx = line.find("[download]")?;
     let rest = &line[idx + 10..];
     let pct_idx = rest.find('%')?;
     let num_str = rest[..pct_idx].trim().split_whitespace().last()?;
     let val: f64 = num_str.parse().ok()?;
-    Some(val.round().clamp(0.0, 99.0) as u8)
+    Some(val.round().clamp(0.0, 100.0) as u8)
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -158,7 +265,100 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn extract_rclone_progress(line: &str) -> Option<(u8, Option<String>, Option<String>)> {
+#[derive(Default)]
+struct UploadProgress {
+    local_total_bytes: u64,
+    observed_total_bytes: u64,
+    transferred_bytes: u64,
+    overall: Option<u8>,
+}
+
+impl UploadProgress {
+    fn new(total_bytes: u64) -> Self {
+        Self {
+            local_total_bytes: total_bytes,
+            observed_total_bytes: total_bytes,
+            transferred_bytes: 0,
+            overall: Some(0),
+        }
+    }
+
+    fn observe(&mut self, line: &str) -> Option<(u8, Option<String>, Option<String>)> {
+        let (transferred, total, speed_part) = parse_rclone_progress(line)?;
+        self.transferred_bytes = transferred;
+        if total > self.observed_total_bytes {
+            self.observed_total_bytes = total;
+        }
+        if self.local_total_bytes == 0 {
+            return Some((self.overall.unwrap_or(0), Some(format!("{transferred} / {total} bytes")), speed_part));
+        }
+        let pct = ((transferred as f64 / self.local_total_bytes as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        self.overall = Some(self.overall.unwrap_or(0).max(pct));
+        let size_part = Some(format!(
+            "{} / {}",
+            format_bytes(self.transferred_bytes),
+            format_bytes(self.local_total_bytes)
+        ));
+        Some((self.overall.unwrap(), size_part, speed_part))
+    }
+}
+
+fn parse_rclone_progress(line: &str) -> Option<(u64, u64, Option<String>)> {
+    if let Some(stats) = parse_rclone_json_stats(line) {
+        return Some(stats);
+    }
+    let (_pct, size_part, speed_part) = legacy_extract_rclone_progress(line)?;
+    let sizes = size_part.as_deref().unwrap_or("");
+    let mut pieces = sizes.split('/');
+    let transferred = pieces.next().and_then(|s| parse_size_text(s))?;
+    let total = pieces.next().and_then(|s| parse_size_text(s))?;
+    Some((transferred, total, speed_part))
+}
+
+fn parse_rclone_json_stats(line: &str) -> Option<(u64, u64, Option<String>)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let stats = value.get("stats")?;
+    let transferred = stats.get("bytes")?.as_u64()?;
+    let total = stats.get("totalBytes")?.as_u64()?;
+    let speed = stats.get("bytesPerSecond").and_then(|v| v.as_f64()).filter(|s| *s > 0.0).map(|s| format_bytes(s as u64));
+    Some((transferred, total, speed))
+}
+
+fn parse_size_text(text: &str) -> Option<u64> {
+    let parts: Vec<&str> = text.trim().split_whitespace().collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    let value: f64 = parts[0].parse().ok()?;
+    let multiplier = match parts[1].to_ascii_lowercase().as_str() {
+        "b" => 1.0,
+        "kib" => 1024.0,
+        "mib" => 1024.0 * 1024.0,
+        "gib" => 1024.0 * 1024.0 * 1024.0,
+        "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((value * multiplier) as u64)
+}
+
+fn upload_retry_event(line: &str) -> Option<&'static str> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("restart") {
+        Some("restart")
+    } else if lower.contains("retr") {
+        Some("retry")
+    } else {
+        None
+    }
+}
+
+fn legacy_extract_rclone_progress(line: &str) -> Option<(u8, Option<String>, Option<String>)> {
     let has_bytes_unit = line.contains("Bytes")
         || line.contains("KiB")
         || line.contains("MiB")
@@ -439,6 +639,8 @@ impl JobManager {
             file_name: None,
             size_text: None,
             speed_text: None,
+            phase: None,
+            step: None,
             error: None,
             created_at: now.clone(),
             updated_at: now,
@@ -486,6 +688,8 @@ impl JobManager {
             file_name: None,
             size_text: None,
             speed_text: None,
+            phase: None,
+            step: None,
             error: None,
             created_at: now.clone(),
             updated_at: now,
@@ -684,11 +888,24 @@ impl JobManager {
         }
     }
 
-    async fn update_job_stats(&self, id: &str, size_text: Option<String>, speed_text: Option<String>) {
+    async fn update_job_stats(
+        &self,
+        id: &str,
+        size_text: Option<String>,
+        speed_text: Option<String>,
+        phase: Option<String>,
+        step: Option<String>,
+    ) {
         let mut state = self.inner.lock().await;
         if let Some(job) = state.jobs.iter_mut().find(|j| j.id == id) {
-            job.size_text = size_text;
-            job.speed_text = speed_text;
+            if size_text.is_some() || speed_text.is_some() {
+                job.size_text = size_text;
+                job.speed_text = speed_text;
+            }
+            if phase.is_some() {
+                job.phase = phase;
+                job.step = step;
+            }
             job.updated_at = Utc::now().to_rfc3339();
             self.persist_locked(&state.jobs);
         }
@@ -910,6 +1127,23 @@ impl JobManager {
         self.upload_to_cloud(job, &file_path).await
     }
 
+    async fn append_upload_retry_log(&self, job: &Job, event: &str) {
+        let path = self.data_dir.join("rclone-retry.log");
+        let entry = format!(
+            "{} job={} phase=upload event={event}",
+            Utc::now().to_rfc3339(),
+            job.id,
+        );
+        let _ = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| {
+                use std::io::Write;
+                writeln!(file, "{entry}")
+            });
+    }
+
     async fn download_video(&self, job: &Job, job_dir: &Path, cookies_browser: &str) -> Result<PathBuf, String> {
         let ytdlp = find_binary("yt-dlp", &self.bin_dir)
             .ok_or_else(|| "yt-dlp is not installed".to_string())?;
@@ -944,15 +1178,25 @@ impl JobManager {
 
         if let Some(stdout) = child.stdout.take() {
             let mut lines = BufReader::new(stdout).lines();
+            let mut progress = DownloadProgress::default();
             while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(pct) = extract_ytdlp_percent(&line) {
+                if let Some(pct) = progress.observe(&line) {
+                    let step = format!("{}/{}", progress.step(), progress.total());
                     self.update_job(
                         &job.id,
                         None,
                         Some(pct),
-                        Some(format!("Downloading {pct}%")),
+                        Some(format!("Downloading {step} {pct}%")),
                         None,
                         None,
+                    )
+                    .await;
+                    self.update_job_stats(
+                        &job.id,
+                        None,
+                        None,
+                        Some("download".into()),
+                        Some(step),
                     )
                     .await;
                 } else if line.contains("[Merger]") || line.contains("Merging formats") {
@@ -1009,6 +1253,8 @@ impl JobManager {
                 &job.id,
                 Some(format!("0 B / {}", format_bytes(total_bytes))),
                 None,
+                None,
+                None,
             )
             .await;
         }
@@ -1024,6 +1270,7 @@ impl JobManager {
                 "--timeout=5m",
                 "--stats=1s",
                 "--stats-one-line",
+                "--use-json-log",
                 "-v",
             ])
             .env("PATH", build_env_path(&self.bin_dir))
@@ -1036,14 +1283,18 @@ impl JobManager {
         let mut stderr_tail = String::new();
         if let Some(stderr) = child.stderr.take() {
             let mut lines = BufReader::new(stderr).lines();
+            let mut progress = UploadProgress::new(total_bytes);
             while let Ok(Some(line)) = lines.next_line().await {
                 stderr_tail.push_str(&line);
                 stderr_tail.push('\n');
+                if let Some(event) = upload_retry_event(&line) {
+                    self.append_upload_retry_log(job, event).await;
+                }
                 if stderr_tail.len() > 2000 {
                     let start = stderr_tail.len() - 1500;
                     stderr_tail = stderr_tail[start..].to_string();
                 }
-                if let Some((pct, size_part, speed_part)) = extract_rclone_progress(&line) {
+                if let Some((pct, size_part, speed_part)) = progress.observe(&line) {
                     self.update_job(
                         &job.id,
                         None,
@@ -1053,9 +1304,14 @@ impl JobManager {
                         None,
                     )
                     .await;
-                    if size_part.is_some() || speed_part.is_some() {
-                        self.update_job_stats(&job.id, size_part, speed_part).await;
-                    }
+                    self.update_job_stats(
+                        &job.id,
+                        size_part,
+                        speed_part,
+                        Some("upload".into()),
+                        Some("1/1".into()),
+                    )
+                    .await;
                 }
             }
         }
@@ -1073,8 +1329,14 @@ impl JobManager {
             });
         }
         if total_bytes > 0 {
-            self.update_job_stats(&job.id, Some(format_bytes(total_bytes)), None)
-                .await;
+            self.update_job_stats(
+                &job.id,
+                Some(format_bytes(total_bytes)),
+                None,
+                None,
+                None,
+            )
+            .await;
         }
         Ok(())
     }
