@@ -2744,6 +2744,69 @@ async fn postprocess_ocr_segment_audio(
     (speaker_hints, used_gap_fill)
 }
 
+/// Normalizes cue text for checkpoint deduplication (trim, collapse whitespace, lowercase).
+fn normalize_checkpoint_text(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Deduplicates a cue list in-place while preserving chronological order and keeping
+/// translated text / OCR review metadata when duplicates collide.
+pub fn dedupe_checkpoint_cues(cues: &mut Vec<SubtitleCue>) {
+    let mut out: Vec<SubtitleCue> = Vec::with_capacity(cues.len());
+    for cue in cues.drain(..) {
+        let norm = normalize_checkpoint_text(&cue.original);
+        if let Some(prev) = out.last_mut() {
+            let prev_norm = normalize_checkpoint_text(&prev.original);
+            let same_text = !norm.is_empty() && norm == prev_norm;
+            let same_start_similar = cue.start_ms == prev.start_ms
+                && crate::ocr::pipeline::char_similarity(&prev.original, &cue.original) >= 0.85;
+            if (same_text && cue.start_ms <= prev.end_ms + 350) || same_start_similar {
+                prev.end_ms = prev.end_ms.max(cue.end_ms);
+                if prev.translated.is_empty() && !cue.translated.is_empty() {
+                    prev.translated = cue.translated;
+                }
+                if prev.ocr_review.is_none() && cue.ocr_review.is_some() {
+                    prev.ocr_review = cue.ocr_review;
+                }
+                if prev.speaker.is_none() && cue.speaker.is_some() {
+                    prev.speaker = cue.speaker;
+                }
+                continue;
+            }
+        }
+        out.push(cue);
+    }
+    *cues = out;
+}
+
+/// Splits `raw_cues` against an existing partial `translated_cues` checkpoint into
+/// `(already_translated, remaining_raw)` without duplicating or dropping cues.
+fn split_pending_cues_from_checkpoint(
+    raw_cues: &[SubtitleCue],
+    translated_cues: &[SubtitleCue],
+) -> (Vec<SubtitleCue>, Vec<SubtitleCue>) {
+    let mut done = translated_cues.to_vec();
+    dedupe_checkpoint_cues(&mut done);
+    let mut remaining = Vec::new();
+    for raw in raw_cues {
+        let raw_norm = normalize_checkpoint_text(&raw.original);
+        let already = done.iter().any(|t| {
+            let t_norm = normalize_checkpoint_text(&t.original);
+            !raw_norm.is_empty()
+                && raw_norm == t_norm
+                && raw.start_ms <= t.end_ms + 350
+                && t.start_ms <= raw.end_ms + 350
+        });
+        if !already {
+            remaining.push(raw.clone());
+        }
+    }
+    (done, remaining)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_progressive_ocr_and_translate<F>(
     data_dir: &Path,
@@ -2761,7 +2824,7 @@ async fn run_progressive_ocr_and_translate<F>(
 where
     F: Fn(TranslateEvent),
 {
-    let Some(session) = crate::ocr::pipeline::prepare_video_ocr_session(
+    let session = match crate::ocr::pipeline::prepare_video_ocr_session(
         data_dir,
         bin_dir,
         config,
@@ -2771,9 +2834,15 @@ where
         force_ocr,
         on_event,
     )
-    .await?
-    else {
-        return Ok(None);
+    .await
+    {
+        Ok(Some(s)) => s,
+        Ok(None) => return Ok(None),
+        Err(err) => {
+            on_event(TranslateEvent::track_error(10, "ocr", &err, &err));
+            on_event(TranslateEvent::track_waiting(10, "translate"));
+            return Err(err);
+        }
     };
 
     let need_audio = config.use_speaker_diarization
@@ -2796,17 +2865,45 @@ where
     let total_segs = session.segments.len().max(1);
     let engine_name = session.engine_name.clone();
     let hardsub_box = Some(session.locked_roi.hardsub_box);
-    if config.ocr_suggestions {
+    let existing_raw = load_raw_cache(data_dir, video_id)
+        .filter(|r| r.partial && r.source.starts_with("hardsub-ocr"));
+    let start_seg_idx = existing_raw
+        .as_ref()
+        .map(|r| r.completed_chunks.min(session.segments.len()))
+        .unwrap_or(0);
+    if config.ocr_suggestions && start_seg_idx == 0 {
         let _ = crate::ocr::evidence::delete_ocr_evidence(data_dir, &session.video_id);
     }
     let mut speaker_tracker = crate::diarize::SpeakerTracker::new();
     let yamnet_session: std::sync::Arc<std::sync::Mutex<Option<ort::session::Session>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
 
-    let mut translated_all: Vec<SubtitleCue> = Vec::new();
-    let mut signs_all: Vec<crate::ocr::SignCue> = Vec::new();
-    let mut memory = TranslationMemory::default();
-    let mut any_gap_fill = false;
+    let existing_partial =
+        load_cached_subtitles(data_dir, video_id, &config.target_lang).filter(|b| b.partial);
+    let mut raw_all: Vec<SubtitleCue> = existing_raw
+        .as_ref()
+        .map(|r| r.cues.clone())
+        .unwrap_or_default();
+    dedupe_checkpoint_cues(&mut raw_all);
+    let mut signs_all: Vec<crate::ocr::SignCue> = existing_raw
+        .as_ref()
+        .map(|r| r.signs.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| existing_partial.as_ref().map(|b| b.signs.clone()))
+        .unwrap_or_default();
+    let mut memory = existing_partial
+        .as_ref()
+        .map(TranslationMemory::from_bundle)
+        .unwrap_or_default();
+    let (mut translated_all, mut pending_raw) = if let Some(ref partial) = existing_partial {
+        split_pending_cues_from_checkpoint(&raw_all, &partial.cues)
+    } else {
+        (Vec::new(), raw_all.clone())
+    };
+    let mut any_gap_fill = existing_raw
+        .as_ref()
+        .is_some_and(|r| r.source.contains("whisper"));
+    let mut translate_error: Option<String> = None;
     let mut last_progress = 0;
     let title_opt = (!title.trim().is_empty()).then_some(title);
     let safe_title = if title.trim().is_empty() {
@@ -2815,7 +2912,79 @@ where
         title.to_string()
     };
 
-    for (seg_idx, &(seg_start_sec, seg_len_sec)) in session.segments.iter().enumerate() {
+    if start_seg_idx > 0 && !raw_all.is_empty() {
+        on_event(TranslateEvent::milestone(
+            18,
+            "prepare",
+            Some("ocr"),
+            "cache_loaded",
+            &raw_all,
+            total_duration_ms,
+        ));
+    }
+    if !translated_all.is_empty() {
+        on_event(TranslateEvent::milestone(
+            20,
+            "prepare",
+            Some("translate"),
+            "cache_loaded",
+            &translated_all,
+            total_duration_ms,
+        ));
+    }
+    if !pending_raw.is_empty() {
+        let src_label = if any_gap_fill { "hardsub-ocr+whisper" } else { "hardsub-ocr" };
+        for batch in pending_raw.chunks_mut(TRANSLATE_BATCH_SIZE) {
+            let prev_context = build_prev_context(&translated_all, &memory);
+            match translate_batch_exact(config, batch, &prev_context, title_opt, &mut memory, None).await {
+                Ok(()) => {
+                    for cue in batch.iter_mut() {
+                        if cue.translated.is_empty() {
+                            cue.translated = cue.original.clone();
+                        }
+                        translated_all.push(cue.clone());
+                    }
+                    dedupe_checkpoint_cues(&mut translated_all);
+                    let mut partial_bundle = SubtitleBundle {
+                        video_id: video_id.to_string(),
+                        title: safe_title.clone(),
+                        target_lang: config.target_lang.clone(),
+                        source: src_label.to_string(),
+                        ocr_engine: Some(engine_name.clone()),
+                        hardsub_box,
+                        partial: true,
+                        glossary: memory.to_glossary_map(),
+                        cast: memory.cast.clone(),
+                        speaker_overrides: BTreeMap::new(),
+                        scene_note: memory.scene_note.clone(),
+                        signs: signs_all.clone(),
+                        cues: translated_all.clone(),
+                    };
+                    save_cached_subtitles(data_dir, &mut partial_bundle);
+                    on_event(TranslateEvent::milestone(
+                        22,
+                        "process",
+                        Some("translate"),
+                        "translation_complete",
+                        &translated_all,
+                        total_duration_ms,
+                    ));
+                }
+                Err(tr_err) => {
+                    on_event(TranslateEvent::track_error(
+                        22,
+                        "translate",
+                        &tr_err,
+                        format!("Translation paused on error: {tr_err}"),
+                    ));
+                    translate_error = Some(tr_err);
+                    break;
+                }
+            }
+        }
+    }
+
+    for (seg_idx, &(seg_start_sec, seg_len_sec)) in session.segments.iter().enumerate().skip(start_seg_idx) {
         let scan_pct = monotonic_progress(
             &mut last_progress,
             18 + (((seg_idx * 78) / total_segs) as u8).min(78),
@@ -2831,7 +3000,7 @@ where
             ),
         ));
 
-        let (mut seg_cues, mut seg_signs) = crate::ocr::pipeline::scan_video_ocr_segment(
+        let (mut seg_cues, mut seg_signs) = match crate::ocr::pipeline::scan_video_ocr_segment(
             data_dir,
             ffmpeg,
             config,
@@ -2843,24 +3012,42 @@ where
             scan_pct,
             on_event,
         )
-        .await?;
-
-        on_event(TranslateEvent::milestone(
-            scan_pct,
-            "process",
-            Some("ocr"),
-            "ocr_complete",
-            &seg_cues,
-            total_duration_ms,
-        ));
+        .await
+        {
+            Ok(res) => res,
+            Err(ocr_err) => {
+                // Single-track error policy (B5c): OCR error puts OCR in error and holds translate in waiting.
+                let src_label = if any_gap_fill { "hardsub-ocr+whisper" } else { "hardsub-ocr" };
+                save_raw_cache_ext(
+                    data_dir,
+                    video_id,
+                    src_label,
+                    Some(engine_name.clone()),
+                    hardsub_box.clone(),
+                    &signs_all,
+                    &raw_all,
+                    true,
+                    seg_idx,
+                    total_segs,
+                );
+                on_event(TranslateEvent::track_error(scan_pct, "ocr", &ocr_err, &ocr_err));
+                on_event(TranslateEvent::track_waiting(scan_pct, "translate"));
+                return Err(ocr_err);
+            }
+        };
 
         // Seamlessly merge a subtitle cue that straddles the segment boundary
-        if let (Some(prev_last), Some(first_new)) = (translated_all.last_mut(), seg_cues.first()) {
+        if let (Some(prev_last), Some(first_new)) = (raw_all.last_mut(), seg_cues.first()) {
             if first_new.start_ms <= prev_last.end_ms + 350
                 && crate::ocr::pipeline::char_similarity(&prev_last.original, &first_new.original)
                     >= 0.80
             {
                 prev_last.end_ms = prev_last.end_ms.max(first_new.end_ms);
+                if let Some(tr_last) = translated_all.last_mut() {
+                    if tr_last.start_ms == prev_last.start_ms {
+                        tr_last.end_ms = tr_last.end_ms.max(first_new.end_ms);
+                    }
+                }
                 seg_cues.remove(0);
             }
         }
@@ -2889,6 +3076,43 @@ where
             any_gap_fill = true;
         }
 
+        let src_label = if any_gap_fill {
+            "hardsub-ocr+whisper"
+        } else {
+            "hardsub-ocr"
+        };
+
+        raw_all.extend(seg_cues.iter().cloned());
+        dedupe_checkpoint_cues(&mut raw_all);
+        signs_all.extend(seg_signs.iter().cloned());
+
+        save_raw_cache_ext(
+            data_dir,
+            video_id,
+            src_label,
+            Some(engine_name.clone()),
+            hardsub_box.clone(),
+            &signs_all,
+            &raw_all,
+            seg_idx + 1 < total_segs,
+            seg_idx + 1,
+            total_segs,
+        );
+
+        on_event(TranslateEvent::milestone(
+            scan_pct,
+            "process",
+            Some("ocr"),
+            "ocr_complete",
+            &raw_all,
+            total_duration_ms,
+        ));
+
+        if translate_error.is_some() {
+            // Single-track error policy (B5c): translate already errored; OCR keeps scanning & checkpointing.
+            continue;
+        }
+
         let tr_pct = monotonic_progress(
             &mut last_progress,
             (scan_pct + (38 / (total_segs as u8).max(1)).max(2)).min(97),
@@ -2905,21 +3129,29 @@ where
         ));
 
         if !seg_signs.is_empty() {
-            translate_signs_and_enrich_glossary(
+            if let Err(tr_err) = translate_signs_and_enrich_glossary(
                 &latest_cfg,
                 &mut seg_signs,
                 title_opt,
                 &mut memory,
             )
-            .await?;
-            signs_all.extend(seg_signs);
+            .await
+            {
+                on_event(TranslateEvent::track_error(
+                    tr_pct,
+                    "translate",
+                    &tr_err,
+                    format!("Translation paused on error: {tr_err}"),
+                ));
+                translate_error = Some(tr_err);
+                continue;
+            }
+            // Update translated signs in signs_all
+            let start_sign = signs_all.len().saturating_sub(seg_signs.len());
+            for (dst, src) in signs_all[start_sign..].iter_mut().zip(seg_signs.into_iter()) {
+                *dst = src;
+            }
         }
-
-        let src_label = if any_gap_fill {
-            "hardsub-ocr+whisper"
-        } else {
-            "hardsub-ocr"
-        };
 
         let seg_cues_len = seg_cues.len();
         for (b_idx, batch) in seg_cues.chunks_mut(TRANSLATE_BATCH_SIZE).enumerate() {
@@ -2929,7 +3161,7 @@ where
                 let end = (start + batch.len()).min(all.len());
                 &all[start.min(all.len())..end]
             });
-            translate_batch_exact(
+            if let Err(tr_err) = translate_batch_exact(
                 &latest_cfg,
                 batch,
                 &prev_context,
@@ -2937,13 +3169,24 @@ where
                 &mut memory,
                 hint_slice,
             )
-            .await?;
+            .await
+            {
+                on_event(TranslateEvent::track_error(
+                    tr_pct,
+                    "translate",
+                    &tr_err,
+                    format!("Translation paused on error: {tr_err}"),
+                ));
+                translate_error = Some(tr_err);
+                break;
+            }
             for cue in batch.iter_mut() {
                 if cue.translated.is_empty() {
                     cue.translated = cue.original.clone();
                 }
                 translated_all.push(cue.clone());
             }
+            dedupe_checkpoint_cues(&mut translated_all);
 
             let is_final_seg_and_batch =
                 seg_idx + 1 >= total_segs && (b_idx + 1) * TRANSLATE_BATCH_SIZE >= seg_cues_len;
@@ -2971,6 +3214,10 @@ where
                 &translated_all,
                 total_duration_ms,
             ));
+        }
+
+        if translate_error.is_some() {
+            continue;
         }
 
         // Even if a segment had only signs and 0 dialogue cues, persist partial bundle
@@ -3009,6 +3256,30 @@ where
                 translated_all.len()
             ),
         ));
+    }
+
+    on_event(TranslateEvent::track_done(
+        last_progress.max(95),
+        "ocr",
+        &raw_all,
+        total_duration_ms,
+    ));
+
+    if let Some(tr_err) = translate_error {
+        let src_label = if any_gap_fill { "hardsub-ocr+whisper" } else { "hardsub-ocr" };
+        save_raw_cache_ext(
+            data_dir,
+            video_id,
+            src_label,
+            Some(engine_name.clone()),
+            hardsub_box.clone(),
+            &signs_all,
+            &raw_all,
+            false,
+            total_segs,
+            total_segs,
+        );
+        return Err(tr_err);
     }
 
     let _ = fs::remove_dir_all(tmp_dir);
@@ -3061,7 +3332,8 @@ where
     let existing_raw = if force_source.is_some() {
         None
     } else {
-        load_raw_cache(data_dir, video_id).filter(|r| r.partial && r.source == "whisper")
+        load_raw_cache(data_dir, video_id)
+            .filter(|r| r.partial && (r.source == "whisper" || r.source.starts_with("hardsub-ocr")))
     };
     if existing_raw.is_none() {
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -3131,9 +3403,13 @@ where
     // Hardsub & On-Screen Sign Video OCR branch (Apple Vision on macOS / PP-OCRv4 ONNX on Win & Linux)
     let force_ocr = force_source.as_deref() == Some("ocr");
     let force_whisper = force_source.as_deref() == Some("whisper");
-    let should_try_ocr = existing_raw.is_none()
+    let has_partial_ocr = existing_raw
+        .as_ref()
+        .is_some_and(|r| r.source.starts_with("hardsub-ocr"));
+    let should_try_ocr = (has_partial_ocr || existing_raw.is_none())
         && !force_whisper
         && (force_ocr
+            || has_partial_ocr
             || (config.ocr_mode != "off" && (config.ocr_mode == "ocr_only" || ocr_ready)));
 
     if should_try_ocr {
@@ -4015,6 +4291,48 @@ pub async fn resolve_youtube_title_if_missing(video_id: &str, title: String) -> 
     title
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackError {
+    pub code: String,
+    pub message: String,
+}
+
+pub fn classify_track_error(track: &str, err: &str) -> TrackError {
+    let lower = err.to_ascii_lowercase();
+    let code = if track == "translate" {
+        if lower.contains("429") || lower.contains("rate limit") || lower.contains("resource_exhausted") || lower.contains("quota") {
+            "http_429"
+        } else if lower.contains("401") || lower.contains("403") || lower.contains("api key") || lower.contains("unauthorized") {
+            "auth_error"
+        } else if lower.contains("503") || lower.contains("502") || lower.contains("500") {
+            "upstream_error"
+        } else if lower.contains("timeout") || lower.contains("timed out") {
+            "timeout"
+        } else {
+            "translate_error"
+        }
+    } else if lower.contains("extract video frames")
+        || lower.contains("missing frame")
+        || lower.contains("no frames")
+        || lower.contains("roi extract")
+    {
+        "missing_frames"
+    } else if lower.contains("download video") || lower.contains("yt-dlp") {
+        "video_download_failed"
+    } else if lower.contains("no hardsub text") {
+        "no_hardsub_found"
+    } else {
+        "ocr_error"
+    };
+    let first_line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or(err).trim();
+    let message: String = first_line.chars().take(240).collect();
+    TrackError {
+        code: code.to_string(),
+        message,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TranslateEvent {
     pub progress: u8,
@@ -4025,6 +4343,8 @@ pub struct TranslateEvent {
     pub step: &'static str,
     pub cue_end_ms: Option<u64>,
     pub total_duration_ms: Option<u64>,
+    pub track_state: Option<&'static str>,
+    pub track_error: Option<TrackError>,
 }
 
 impl TranslateEvent {
@@ -4044,6 +4364,8 @@ impl TranslateEvent {
             step,
             cue_end_ms: None,
             total_duration_ms: None,
+            track_state: None,
+            track_error: None,
         }
     }
 
@@ -4064,6 +4386,63 @@ impl TranslateEvent {
             step,
             cue_end_ms: cues.iter().map(|cue| cue.end_ms).max(),
             total_duration_ms,
+            track_state: None,
+            track_error: None,
+        }
+    }
+
+    pub fn track_error(
+        progress: u8,
+        track: &'static str,
+        err: &str,
+        stage_text: impl Into<String>,
+    ) -> Self {
+        Self {
+            progress,
+            stage_text: stage_text.into(),
+            stage_code: if track == "translate" { "translating" } else { "recognizing" },
+            phase: "process",
+            track: Some(track),
+            step: "track_error",
+            cue_end_ms: None,
+            total_duration_ms: None,
+            track_state: Some("error"),
+            track_error: Some(classify_track_error(track, err)),
+        }
+    }
+
+    pub fn track_waiting(progress: u8, track: &'static str) -> Self {
+        Self {
+            progress,
+            stage_text: String::new(),
+            stage_code: "preparing",
+            phase: "process",
+            track: Some(track),
+            step: "track_waiting",
+            cue_end_ms: None,
+            total_duration_ms: None,
+            track_state: Some("waiting"),
+            track_error: None,
+        }
+    }
+
+    pub fn track_done(
+        progress: u8,
+        track: &'static str,
+        cues: &[SubtitleCue],
+        total_duration_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            progress,
+            stage_text: String::new(),
+            stage_code: if track == "translate" { "translating" } else { "recognizing" },
+            phase: "process",
+            track: Some(track),
+            step: "track_done",
+            cue_end_ms: cues.iter().map(|cue| cue.end_ms).max(),
+            total_duration_ms,
+            track_state: Some("done"),
+            track_error: None,
         }
     }
 }
@@ -4113,7 +4492,7 @@ where
     bak_os.push(".bak");
     let bak_path = PathBuf::from(bak_os);
 
-    let (source, ocr_engine, hardsub_box, mut cues, mut signs, mut extracted_memory) =
+    let (source, ocr_engine, hardsub_box, cues, mut signs, mut extracted_memory) =
         match load_raw_cache(data_dir, video_id) {
             Some(raw) if !raw.partial => {
                 emit(TranslateEvent::stage(
@@ -4239,14 +4618,18 @@ where
     }
 
     let existing_partial = load_cached_subtitles(data_dir, video_id, &latest_cfg.target_lang)
-        .filter(|b| b.partial && b.cues.len() < cues.len());
+        .filter(|b| b.partial);
     if let Some(ref b) = existing_partial {
         extracted_memory = TranslationMemory::from_bundle(b);
         if !b.signs.is_empty() {
             signs = b.signs.clone();
         }
     }
-    let mut translated_all: Vec<SubtitleCue> = existing_partial.map(|b| b.cues).unwrap_or_default();
+    let (mut translated_all, mut remaining) = if let Some(ref b) = existing_partial {
+        split_pending_cues_from_checkpoint(&cues, &b.cues)
+    } else {
+        (Vec::new(), cues.clone())
+    };
 
     let mut memory = extracted_memory;
 
@@ -4266,9 +4649,8 @@ where
             .await?;
     }
 
-    let resume_from = translated_all.len().min(cues.len());
-    let total_cues = cues.len().max(1);
-    let remaining = &mut cues[resume_from..];
+    let resume_from = translated_all.len();
+    let total_cues = (translated_all.len() + remaining.len()).max(1);
     let total_batches = remaining.len().div_ceil(TRANSLATE_BATCH_SIZE).max(1);
 
     for (b_idx, chunk) in remaining.chunks_mut(TRANSLATE_BATCH_SIZE).enumerate() {
@@ -4297,6 +4679,7 @@ where
             }
             translated_all.push(cue.clone());
         }
+        dedupe_checkpoint_cues(&mut translated_all);
 
         // Persist progressive partial subtitles after every batch so playback & resume work seamlessly
         let is_last = translated_all.len() >= total_cues;
@@ -5957,5 +6340,49 @@ mod version_label_tests {
         write_bundle(&dir, "abc_en.json", false, 2000);
         assert!(!find(&list_cached_subtitles(&dir), "abc_vi.json").is_draft);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn b5c_checkpoint_retry_no_duplicate_or_lost_cues() {
+        let cue = |start_ms, end_ms, orig: &str, tr: &str| SubtitleCue {
+            start_ms,
+            end_ms,
+            original: orig.to_string(),
+            translated: tr.to_string(),
+            speaker: None,
+            ocr_review: None,
+        };
+        let raw_cues = vec![
+            cue(1000, 3000, "First line", ""),
+            cue(3500, 6200, "Second line", ""), // extended end_ms at segment boundary
+            cue(7000, 9000, "Third line", ""),
+            cue(9500, 11000, "Fourth line", ""),
+        ];
+        // Simulate partial checkpoint containing cues 1 & 2 (with a duplicate of cue 1).
+        let partial_translated = vec![
+            cue(1000, 3000, "First line", "Dòng đầu"),
+            cue(1000, 3000, "First line", ""),
+            cue(3500, 6000, "Second line", "Dòng hai"),
+        ];
+
+        let (mut done, pending) = split_pending_cues_from_checkpoint(&raw_cues, &partial_translated);
+        assert_eq!(done.len(), 2, "duplicate cue must be collapsed");
+        assert_eq!(done[0].translated, "Dòng đầu");
+        assert_eq!(done[1].translated, "Dòng hai");
+        assert_eq!(pending.len(), 2, "only untranslated cues 3 & 4 remain");
+        assert_eq!(pending[0].original, "Third line");
+        assert_eq!(pending[1].original, "Fourth line");
+
+        // Simulate retrying translation of remaining cues + merging back.
+        for mut c in pending {
+            c.translated = format!("TR: {}", c.original);
+            done.push(c);
+        }
+        dedupe_checkpoint_cues(&mut done);
+        assert_eq!(done.len(), 4);
+        assert_eq!(done[0].translated, "Dòng đầu");
+        assert_eq!(done[1].translated, "Dòng hai");
+        assert_eq!(done[2].translated, "TR: Third line");
+        assert_eq!(done[3].translated, "TR: Fourth line");
     }
 }

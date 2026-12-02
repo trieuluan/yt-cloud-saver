@@ -192,6 +192,25 @@ async fn cancel_job(State(st): State<ServerState>, Path(id): Path<String>) -> im
     }
 }
 
+#[derive(Deserialize, Default)]
+struct RetryBody {
+    #[serde(default)]
+    track: Option<String>,
+}
+
+async fn retry_job(
+    State(st): State<ServerState>,
+    Path(id): Path<String>,
+    body: Option<Json<RetryBody>>,
+) -> impl IntoResponse {
+    let track = body.and_then(|Json(b)| b.track);
+    match st.jobs.retry(&id, track.as_deref()).await {
+        Ok(Some(job)) => (StatusCode::OK, Json(json!({ "job": job }))),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Job not found" }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
 async fn delete_job(State(st): State<ServerState>, Path(id): Path<String>) -> impl IntoResponse {
     if st.jobs.remove(&id).await {
         (StatusCode::OK, Json(json!({ "ok": true })))
@@ -532,6 +551,7 @@ pub async fn start_server(state: ServerState) {
         .route("/save", post(post_save))
         .route("/jobs/{id}", get(get_job).delete(delete_job))
         .route("/jobs/{id}/cancel", post(cancel_job))
+        .route("/jobs/{id}/retry", post(retry_job))
         .route("/saved-ids", get(get_saved_ids))
         .route("/saved/{video_id}", axum::routing::delete(delete_saved_video))
         .route("/sync", post(post_sync))

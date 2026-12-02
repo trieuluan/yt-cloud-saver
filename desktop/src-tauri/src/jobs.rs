@@ -3,7 +3,7 @@ use crate::tools::{
     build_env_path, find_binary, scan_remote_videos, scan_subtitle_video_ids, verify_remote_ready,
     CloudFileInfo,
 };
-use crate::translate::{iso639_2_lang_code, translate_video_subtitles, write_srt_file, TranslateEvent};
+use crate::translate::{classify_track_error, iso639_2_lang_code, translate_video_subtitles, write_srt_file, TrackError, TranslateEvent};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -85,6 +85,12 @@ pub struct TranslationTrack {
     pub id: String,
     pub processed_ms: u64,
     pub total_ms: Option<u64>,
+    /// Per-track lifecycle state: "waiting" | "running" | "done" | "error" | "cancelled".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Structured error when `state == Some("error")` (code + message).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<TrackError>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_ms: Option<u64>,
 }
@@ -357,7 +363,14 @@ impl TranslationState {
         if let Some(id) = target_track {
             if !self.tracks.iter().any(|t| t.id == id) {
                 let total_ms = self.tracks.iter().find_map(|track| track.total_ms);
-                self.tracks.push(TranslationTrack { id: id.into(), processed_ms: 0, total_ms, pending_ms: None });
+                self.tracks.push(TranslationTrack {
+                    id: id.into(),
+                    processed_ms: 0,
+                    total_ms,
+                    state: Some("running".into()),
+                    error: None,
+                    pending_ms: None,
+                });
             }
         }
         if let Some(duration) = event.total_duration_ms.filter(|d| *d > 0) {
@@ -370,6 +383,27 @@ impl TranslationState {
                 None
             };
             if let Some(track) = self.tracks.iter_mut().find(|t| t.id == id) {
+                // Single-track error policy (B5c):
+                // - Translate error (e.g. Gemini 429) while OCR runs: tracks[translate].state = "error" + code/message;
+                //   tracks[ocr] keeps running/done and is not marked failed.
+                // - OCR error (e.g. missing frames): tracks[ocr].state = "error" + code/message;
+                //   tracks[translate] is held in "waiting" state (cannot translate missing frames).
+                // - Once a track is in "error", unrelated progress events do not clear its error state until retry.
+                if let Some(state_str) = event.track_state {
+                    track.state = Some(state_str.into());
+                    if state_str == "error" {
+                        track.error = event.track_error.clone();
+                    } else {
+                        track.error = None;
+                    }
+                } else if event.phase == "complete" {
+                    if track.state.as_deref() != Some("error") {
+                        track.state = Some("done".into());
+                    }
+                } else if track.state.as_deref() != Some("error") && track.state.as_deref() != Some("done") {
+                    track.state = Some("running".into());
+                }
+
                 if let Some(ms) = event.cue_end_ms {
                     let ms = track.total_ms.map_or(ms, |duration| ms.min(duration));
                     if is_ocr_job && id == "translate" {
@@ -384,6 +418,30 @@ impl TranslationState {
                         track.processed_ms = track.processed_ms.max(ms);
                     }
                 }
+            }
+        } else if event.phase == "complete" {
+            for track in &mut self.tracks {
+                if track.state.as_deref() != Some("error") {
+                    track.state = Some("done".into());
+                }
+            }
+        }
+        // When OCR errors on an OCR+Translate job, ensure the translate track exists and stays in "waiting".
+        if is_ocr_job && target_track == Some("ocr") && event.track_state == Some("error") {
+            let total_ms = self.tracks.iter().find_map(|t| t.total_ms);
+            if let Some(tr) = self.tracks.iter_mut().find(|t| t.id == "translate") {
+                if tr.state.as_deref() != Some("error") && tr.state.as_deref() != Some("done") {
+                    tr.state = Some("waiting".into());
+                }
+            } else {
+                self.tracks.push(TranslationTrack {
+                    id: "translate".into(),
+                    processed_ms: 0,
+                    total_ms,
+                    state: Some("waiting".into()),
+                    error: None,
+                    pending_ms: None,
+                });
             }
         }
         if is_ocr_job && target_track == Some("ocr") {
@@ -528,11 +586,11 @@ mod retry_tests {
             let source = if ocr_mode == "off" { TranslationSource::Whisper } else { TranslationSource::Ocr };
             let mut state = TranslationState::from_source(&s, source);
             if source == TranslationSource::Whisper {
-                state.observe(&TranslateEvent { progress: 45, stage_text: "Whisper chunk 1/1 (45%)".into(), stage_code: "recognizing", phase: "process", track: Some("whisper"), step: "transcription_complete", cue_end_ms: Some(900_000), total_duration_ms: Some(900_000) });
-                state.observe(&TranslateEvent { progress: 65, stage_text: "Translating chunk 1/1 (65%)".into(), stage_code: "translating", phase: "process", track: Some("translate"), step: "translation_complete", cue_end_ms: Some(320_000), total_duration_ms: Some(900_000) });
+                state.observe(&TranslateEvent { progress: 45, stage_text: "Whisper chunk 1/1 (45%)".into(), stage_code: "recognizing", phase: "process", track: Some("whisper"), step: "transcription_complete", cue_end_ms: Some(900_000), total_duration_ms: Some(900_000), track_state: None, track_error: None });
+                state.observe(&TranslateEvent { progress: 65, stage_text: "Translating chunk 1/1 (65%)".into(), stage_code: "translating", phase: "process", track: Some("translate"), step: "translation_complete", cue_end_ms: Some(320_000), total_duration_ms: Some(900_000), track_state: None, track_error: None });
             } else {
-                state.observe(&TranslateEvent { progress: 40, stage_text: "Scanning Hardsub segment 1/2...".into(), stage_code: "recognizing", phase: "process", track: Some("ocr"), step: "ocr_complete", cue_end_ms: Some(490_000), total_duration_ms: Some(900_000) });
-                state.observe(&TranslateEvent { progress: 60, stage_text: "Translating OCR segment 1/2 (60%)...".into(), stage_code: "translating", phase: "process", track: Some("translate"), step: "translation_complete", cue_end_ms: Some(320_000), total_duration_ms: Some(900_000) });
+                state.observe(&TranslateEvent { progress: 40, stage_text: "Scanning Hardsub segment 1/2...".into(), stage_code: "recognizing", phase: "process", track: Some("ocr"), step: "ocr_complete", cue_end_ms: Some(490_000), total_duration_ms: Some(900_000), track_state: None, track_error: None });
+                state.observe(&TranslateEvent { progress: 60, stage_text: "Translating OCR segment 1/2 (60%)...".into(), stage_code: "translating", phase: "process", track: Some("translate"), step: "translation_complete", cue_end_ms: Some(320_000), total_duration_ms: Some(900_000), track_state: None, track_error: None });
             }
             let mut job = fixture();
             job.kind = "translate".into();
@@ -573,7 +631,7 @@ mod retry_tests {
     }
     #[test] fn translation_before_ocr_is_clamped_and_catches_up() {
         let mut state = TranslationState::from_source(&JobConfigSnapshot::default(), TranslationSource::Ocr);
-        let event = |track, ms| TranslateEvent { progress: 50, stage_text: String::new(), stage_code: "progress", phase: "process", track: Some(track), step: "progress", cue_end_ms: Some(ms), total_duration_ms: Some(1000) };
+        let event = |track, ms| TranslateEvent { progress: 50, stage_text: String::new(), stage_code: "progress", phase: "process", track: Some(track), step: "progress", cue_end_ms: Some(ms), total_duration_ms: Some(1000), track_state: None, track_error: None };
         state.observe(&event("translate", 900));
         assert_eq!(state.tracks[0].processed_ms, 0);
         state.observe(&event("ocr", 500));
@@ -593,6 +651,7 @@ mod retry_tests {
         let event = |phase, track, ms, duration| TranslateEvent {
             progress: 50, stage_text: String::new(), stage_code: "progress", phase,
             track: Some(track), step: "progress", cue_end_ms: Some(ms), total_duration_ms: duration,
+            track_state: None, track_error: None,
         };
         snapshot.observe(&event("prepare", "ocr", 800, None));
         assert_eq!(snapshot.phases[0].status, "active");
@@ -628,7 +687,7 @@ mod retry_tests {
         job.phase = Some(state.phase); job.phases = Some(state.phases); job.tracks = Some(state.tracks);
         job.steps = Some(state.steps); job.providers = Some(state.providers);
         m.inner.lock().await.jobs.push(job);
-        let event = |phase, track, step, ms| TranslateEvent { progress: 30, stage_text: "legacy".into(), stage_code: step, phase, track, step, cue_end_ms: ms, total_duration_ms: Some(900_000) };
+        let event = |phase, track, step, ms| TranslateEvent { progress: 30, stage_text: "legacy".into(), stage_code: step, phase, track, step, cue_end_ms: ms, total_duration_ms: Some(900_000), track_state: None, track_error: None };
         m.update_translation("test", event("prepare", None, "download_video", None)).await;
         let prep = m.get("test").await.unwrap();
         assert_eq!(prep.phase.as_deref(), Some("prepare"));
@@ -684,7 +743,7 @@ mod retry_tests {
         m.update_translation("test", TranslateEvent {
             progress: 40, stage_text: "Whisper chunk 1/1 (40%)".into(), stage_code: "recognizing",
             phase: "process", track: Some("whisper"), step: "transcription_complete",
-            cue_end_ms: Some(900_000), total_duration_ms: None,
+            cue_end_ms: Some(900_000), total_duration_ms: None, track_state: None, track_error: None,
         }).await;
         let mid = m.get("test").await.unwrap();
         assert_eq!(mid.phase.as_deref(), Some("process"));
@@ -696,7 +755,7 @@ mod retry_tests {
         m.update_translation("test", TranslateEvent {
             progress: 70, stage_text: "Translating chunk 1/1 (70%)".into(), stage_code: "translating",
             phase: "process", track: Some("translate"), step: "translation_complete",
-            cue_end_ms: Some(320_000), total_duration_ms: Some(900_000),
+            cue_end_ms: Some(320_000), total_duration_ms: Some(900_000), track_state: None, track_error: None,
         }).await;
         let after = m.get("test").await.unwrap();
         assert_eq!(after.phase.as_deref(), Some("process"));
@@ -709,7 +768,7 @@ mod retry_tests {
         m.update_translation("test", TranslateEvent {
             progress: 100, stage_text: "Done".into(), stage_code: "done",
             phase: "complete", track: None, step: "complete",
-            cue_end_ms: Some(900_000), total_duration_ms: Some(900_000),
+            cue_end_ms: Some(900_000), total_duration_ms: Some(900_000), track_state: None, track_error: None,
         }).await;
         let done = m.get("test").await.unwrap();
         assert_eq!(done.tracks.as_ref().unwrap()[0].processed_ms, 900_000);
@@ -730,7 +789,7 @@ mod retry_tests {
         m.update_translation("test", TranslateEvent {
             progress: 75, stage_text: "Translating batch 1/2 (75%)".into(), stage_code: "translating",
             phase: "translate", track: Some("translate"), step: "translation_complete",
-            cue_end_ms: Some(420_000), total_duration_ms: None,
+            cue_end_ms: Some(420_000), total_duration_ms: None, track_state: None, track_error: None,
         }).await;
         let mid = m.get("test").await.unwrap();
         assert_eq!(mid.steps.as_ref().unwrap(), &["translate", "write_sub"]);
@@ -762,11 +821,12 @@ mod retry_tests {
         m.update_translation("test", TranslateEvent {
             progress: 50, stage_text: "Loaded cached transcription, resuming translation...".into(),
             stage_code: "preparing", phase: "extract", track: Some("ocr"), step: "cache_loaded",
-            cue_end_ms: Some(450_000), total_duration_ms: None,
+            cue_end_ms: Some(450_000), total_duration_ms: None, track_state: None, track_error: None,
         }).await;
         m.update_translation("test", TranslateEvent {
             progress: 100, stage_text: "Done".into(), stage_code: "done",
             phase: "complete", track: None, step: "complete", cue_end_ms: Some(450_000), total_duration_ms: None,
+            track_state: None, track_error: None,
         }).await;
         m.update_job("test", Some("done"), Some(100), Some(JobStage::Code("translate_done")), None, None).await;
         let done = m.get("test").await.unwrap();
@@ -883,22 +943,264 @@ mod retry_tests {
         let mut config = AppConfig::default();
         config.ai_provider = "ollama".into();
         fs::write(dir.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
-        let result = manager.retry("retry").await.unwrap().unwrap();
+        let result = manager.retry("retry", None).await.unwrap().unwrap();
         assert_ne!(result.id, job.id);
         assert_eq!(result.quality, "Japanese");
         assert_eq!(result.remote, "ollama");
         assert_eq!(result.status, "downloading");
         assert_eq!(manager.list().await.len(), 2);
-        assert!(manager.retry("retry").await.is_err());
+        assert!(manager.retry("retry", None).await.is_err());
         let mut invalid = job;
         invalid.id = "invalid".into();
         invalid.video_id = None;
         manager.inner.lock().await.jobs.push(invalid);
-        assert!(manager.retry("invalid").await.is_err());
+        assert!(manager.retry("invalid", None).await.is_err());
         let saved = manager.get("invalid").await.unwrap();
         assert_eq!(saved.status, "error");
         assert_eq!(saved.error.as_deref(), Some("failed"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b5c_translate_error_keeps_ocr_running_and_completing() {
+        let m = manager();
+        let snapshot = JobConfigSnapshot::default();
+        let state = TranslationState::from_source(&snapshot, TranslationSource::Ocr);
+        let mut job = fixture();
+        job.kind = "translate".into();
+        job.status = "downloading".into();
+        job.config_snapshot = Some(snapshot);
+        job.phase = Some(state.phase);
+        job.phases = Some(state.phases);
+        job.tracks = Some(state.tracks);
+        job.steps = Some(state.steps);
+        job.providers = Some(state.providers);
+        m.inner.lock().await.jobs.push(job);
+
+        m.update_translation("test", TranslateEvent {
+            progress: 40, stage_text: "Scanning Hardsub segment 1/2...".into(),
+            stage_code: "recognizing", phase: "process", track: Some("ocr"), step: "ocr_complete",
+            cue_end_ms: Some(490_000), total_duration_ms: Some(900_000),
+            track_state: None, track_error: None,
+        }).await;
+        m.update_translation("test", TranslateEvent {
+            progress: 50, stage_text: "Translating OCR segment 1/2...".into(),
+            stage_code: "translating", phase: "process", track: Some("translate"), step: "translation_complete",
+            cue_end_ms: Some(320_000), total_duration_ms: Some(900_000),
+            track_state: None, track_error: None,
+        }).await;
+        // Translate hits Gemini 429 while OCR still has segment 2 to scan.
+        m.update_translation(
+            "test",
+            TranslateEvent::track_error(52, "translate", "HTTP 429: RESOURCE_EXHAUSTED", "Translation paused on error: HTTP 429"),
+        ).await;
+        let during_ocr = m.get("test").await.unwrap();
+        let tr_during = during_ocr.tracks.as_ref().unwrap().iter().find(|t| t.id == "translate").unwrap();
+        let ocr_during = during_ocr.tracks.as_ref().unwrap().iter().find(|t| t.id == "ocr").unwrap();
+        assert_eq!(tr_during.state.as_deref(), Some("error"));
+        assert_eq!(tr_during.error.as_ref().unwrap().code, "http_429");
+        assert_eq!(tr_during.processed_ms, 320_000);
+        assert_eq!(ocr_during.state.as_deref(), Some("running"));
+
+        // OCR finishes segment 2 -> OCR track advances to 900_000 and becomes "done".
+        m.update_translation("test", TranslateEvent {
+            progress: 90, stage_text: "Scanning Hardsub segment 2/2...".into(),
+            stage_code: "recognizing", phase: "process", track: Some("ocr"), step: "ocr_complete",
+            cue_end_ms: Some(900_000), total_duration_ms: Some(900_000),
+            track_state: None, track_error: None,
+        }).await;
+        m.update_translation("test", TranslateEvent::track_done(95, "ocr", &[], Some(900_000))).await;
+        m.mark_translation_track_error_if_unset("test", "HTTP 429: RESOURCE_EXHAUSTED").await;
+        m.update_job("test", Some("error"), None, Some(JobStage::Code("failed")), None, Some("HTTP 429: RESOURCE_EXHAUSTED".into())).await;
+
+        let final_job = m.get("test").await.unwrap();
+        println!("B5C_SINGLE_TRACK_ERROR\n{}", serde_json::to_string_pretty(&final_job).unwrap());
+        let ocr = final_job.tracks.as_ref().unwrap().iter().find(|t| t.id == "ocr").unwrap();
+        let tr = final_job.tracks.as_ref().unwrap().iter().find(|t| t.id == "translate").unwrap();
+        assert_eq!(final_job.status, "error");
+        assert_eq!(ocr.state.as_deref(), Some("done"));
+        assert_eq!(ocr.processed_ms, 900_000);
+        assert!(ocr.error.is_none());
+        assert_eq!(tr.state.as_deref(), Some("error"));
+        assert_eq!(tr.processed_ms, 320_000);
+        assert_eq!(tr.error.as_ref().unwrap().code, "http_429");
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b5c_ocr_error_holds_translate_waiting() {
+        let m = manager();
+        let snapshot = JobConfigSnapshot::default();
+        let state = TranslationState::from_source(&snapshot, TranslationSource::Ocr);
+        let mut job = fixture();
+        job.kind = "translate".into();
+        job.status = "downloading".into();
+        job.config_snapshot = Some(snapshot);
+        job.phase = Some(state.phase);
+        job.phases = Some(state.phases);
+        job.tracks = Some(state.tracks);
+        job.steps = Some(state.steps);
+        job.providers = Some(state.providers);
+        m.inner.lock().await.jobs.push(job);
+
+        m.update_translation("test", TranslateEvent {
+            progress: 40, stage_text: "Scanning Hardsub segment 1/2...".into(),
+            stage_code: "recognizing", phase: "process", track: Some("ocr"), step: "ocr_complete",
+            cue_end_ms: Some(490_000), total_duration_ms: Some(900_000),
+            track_state: None, track_error: None,
+        }).await;
+        m.update_translation("test", TranslateEvent {
+            progress: 50, stage_text: "Translating OCR segment 1/2...".into(),
+            stage_code: "translating", phase: "process", track: Some("translate"), step: "translation_complete",
+            cue_end_ms: Some(320_000), total_duration_ms: Some(900_000),
+            track_state: None, track_error: None,
+        }).await;
+        // OCR fails on missing frames -> OCR error, Translate stays "waiting".
+        m.update_translation(
+            "test",
+            TranslateEvent::track_error(60, "ocr", "Failed to extract video frames with ffmpeg", "Failed to extract video frames with ffmpeg"),
+        ).await;
+        m.update_translation("test", TranslateEvent::track_waiting(60, "translate")).await;
+        m.update_job("test", Some("error"), None, Some(JobStage::Code("failed")), None, Some("Failed to extract video frames with ffmpeg".into())).await;
+
+        let failed = m.get("test").await.unwrap();
+        let ocr = failed.tracks.as_ref().unwrap().iter().find(|t| t.id == "ocr").unwrap();
+        let tr = failed.tracks.as_ref().unwrap().iter().find(|t| t.id == "translate").unwrap();
+        assert_eq!(ocr.state.as_deref(), Some("error"));
+        assert_eq!(ocr.error.as_ref().unwrap().code, "missing_frames");
+        assert_eq!(ocr.processed_ms, 490_000);
+        assert_eq!(tr.state.as_deref(), Some("waiting"));
+        assert_eq!(tr.processed_ms, 320_000);
+        assert!(tr.error.is_none());
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn b5c_retry_by_track_preserves_other_track_and_reloads_config() {
+        let dir = std::env::temp_dir().join(format!("ytcs-b5c-retry-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let manager = JobManager::new(dir.clone(), dir.join("bin"));
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "id": "job-b5c",
+            "kind": "translate",
+            "url": "https://example.invalid/video",
+            "videoId": "vid-b5c",
+            "title": "B5c Fixture",
+            "channelName": "",
+            "timestamp": 0,
+            "quality": "Vietnamese",
+            "remote": "gemini",
+            "status": "error",
+            "progress": 65,
+            "stageText": "",
+            "stageCode": "failed",
+            "tracks": [
+                { "id": "ocr", "processedMs": 900_000, "totalMs": 900_000, "state": "done" },
+                { "id": "translate", "processedMs": 320_000, "totalMs": 900_000, "state": "error", "error": { "code": "http_429", "message": "HTTP 429" } }
+            ],
+            "fileName": null,
+            "error": "HTTP 429",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        })).unwrap();
+        manager.inner.lock().await.jobs.push(job.clone());
+
+        let mut cfg = AppConfig::default();
+        cfg.ai_provider = "openai".into();
+        fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+        assert!(manager.retry("job-b5c", Some("invalid")).await.is_err());
+
+        let retried = manager.retry("job-b5c", Some("translate")).await.unwrap().unwrap();
+        println!("B5C_RETRY_TRANSLATE\n{}", serde_json::to_string_pretty(&retried).unwrap());
+        assert_ne!(retried.id, job.id);
+        assert_eq!(retried.remote, "openai");
+        let ocr = retried.tracks.as_ref().unwrap().iter().find(|t| t.id == "ocr").unwrap();
+        let tr = retried.tracks.as_ref().unwrap().iter().find(|t| t.id == "translate").unwrap();
+        assert_eq!(ocr.processed_ms, 900_000);
+        assert_eq!(ocr.state.as_deref(), Some("done"));
+        assert_eq!(tr.processed_ms, 320_000);
+        assert_eq!(tr.state.as_deref(), Some("running"));
+        assert!(tr.error.is_none());
+
+        // Cancel active retried job and test retrying OCR track.
+        let _ = manager.cancel(&retried.id).await;
+        let ocr_retried = manager.retry(&retried.id, Some("ocr")).await.unwrap().unwrap();
+        let ocr2 = ocr_retried.tracks.as_ref().unwrap().iter().find(|t| t.id == "ocr").unwrap();
+        let tr2 = ocr_retried.tracks.as_ref().unwrap().iter().find(|t| t.id == "translate").unwrap();
+        assert_eq!(ocr2.state.as_deref(), Some("running"));
+        assert_eq!(ocr2.processed_ms, 900_000);
+        assert_eq!(tr2.state.as_deref(), Some("waiting"));
+        assert_eq!(tr2.processed_ms, 320_000);
+        let _ = manager.cancel(&ocr_retried.id).await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b5c_cancel_records_both_tracks_and_ignores_late_updates() {
+        let m = manager();
+        let snapshot = JobConfigSnapshot::default();
+        let state = TranslationState::from_source(&snapshot, TranslationSource::Ocr);
+        let mut job = fixture();
+        job.kind = "translate".into();
+        job.status = "downloading".into();
+        job.config_snapshot = Some(snapshot);
+        job.phase = Some(state.phase);
+        job.phases = Some(state.phases);
+        job.tracks = Some(state.tracks);
+        job.steps = Some(state.steps);
+        job.providers = Some(state.providers);
+        m.inner.lock().await.jobs.push(job);
+
+        m.update_translation("test", TranslateEvent {
+            progress: 45, stage_text: "OCR".into(), stage_code: "recognizing",
+            phase: "process", track: Some("ocr"), step: "ocr_complete",
+            cue_end_ms: Some(490_000), total_duration_ms: Some(900_000),
+            track_state: None, track_error: None,
+        }).await;
+        m.update_translation("test", TranslateEvent {
+            progress: 55, stage_text: "Translate".into(), stage_code: "translating",
+            phase: "process", track: Some("translate"), step: "translation_complete",
+            cue_end_ms: Some(320_000), total_duration_ms: Some(900_000),
+            track_state: None, track_error: None,
+        }).await;
+
+        let cancelled = m.cancel("test").await.unwrap();
+        println!("B5C_CANCEL\n{}", serde_json::to_string_pretty(&cancelled).unwrap());
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.stage_code.as_deref(), Some("cancelled"));
+        let ocr = cancelled.tracks.as_ref().unwrap().iter().find(|t| t.id == "ocr").unwrap();
+        let tr = cancelled.tracks.as_ref().unwrap().iter().find(|t| t.id == "translate").unwrap();
+        assert_eq!(ocr.processed_ms, 490_000);
+        assert_eq!(ocr.total_ms, Some(900_000));
+        assert_eq!(ocr.state.as_deref(), Some("cancelled"));
+        assert_eq!(tr.processed_ms, 320_000);
+        assert_eq!(tr.total_ms, Some(900_000));
+        assert_eq!(tr.state.as_deref(), Some("cancelled"));
+
+        // Late updates after cancel must be ignored.
+        m.update_translation("test", TranslateEvent {
+            progress: 80, stage_text: "Late OCR".into(), stage_code: "recognizing",
+            phase: "process", track: Some("ocr"), step: "ocr_complete",
+            cue_end_ms: Some(850_000), total_duration_ms: Some(900_000),
+            track_state: None, track_error: None,
+        }).await;
+        m.update_translation("test", TranslateEvent {
+            progress: 85, stage_text: "Late Translate".into(), stage_code: "translating",
+            phase: "process", track: Some("translate"), step: "translation_complete",
+            cue_end_ms: Some(700_000), total_duration_ms: Some(900_000),
+            track_state: None, track_error: None,
+        }).await;
+        m.update_job("test", Some("error"), Some(99), Some(JobStage::Code("failed")), None, Some("late error".into())).await;
+
+        let after_late = m.get("test").await.unwrap();
+        assert_eq!(after_late.status, "cancelled");
+        assert!(after_late.error.is_none());
+        let ocr_after = after_late.tracks.as_ref().unwrap().iter().find(|t| t.id == "ocr").unwrap();
+        let tr_after = after_late.tracks.as_ref().unwrap().iter().find(|t| t.id == "translate").unwrap();
+        assert_eq!(ocr_after.processed_ms, 490_000);
+        assert_eq!(tr_after.processed_ms, 320_000);
+        fs::remove_dir_all(&m.data_dir).unwrap();
     }
 
     #[test]
@@ -1656,6 +1958,7 @@ impl JobManager {
                 }
                 Err(err) => {
                     if err != "Cancelled" {
+                        mgr.mark_translation_track_error_if_unset(&job_id, &err).await;
                         mgr.update_job(&job_id, Some("error"), None, Some(JobStage::Code("failed")), None, Some(err))
                             .await;
                     }
@@ -1663,6 +1966,59 @@ impl JobManager {
             }
         });
 
+    }
+
+    async fn mark_translation_track_error_if_unset(&self, id: &str, err: &str) {
+        let mut state = self.inner.lock().await;
+        let Some(job) = state.jobs.iter_mut().find(|j| j.id == id && is_active(&j.status)) else {
+            return;
+        };
+        let tracks = job.tracks.get_or_insert_with(Vec::new);
+        if tracks.iter().any(|t| t.state.as_deref() == Some("error")) {
+            return;
+        }
+        let target_id = if job.step.as_deref() == Some("ocr")
+            || job.stage_code.as_deref() == Some("recognizing")
+        {
+            if tracks.iter().any(|t| t.id == "whisper") { "whisper" } else { "ocr" }
+        } else if tracks.iter().any(|t| t.id == "whisper") && !tracks.iter().any(|t| t.id == "translate") {
+            "whisper"
+        } else {
+            "translate"
+        };
+        let classified = classify_track_error(target_id, err);
+        if let Some(track) = tracks.iter_mut().find(|t| t.id == target_id) {
+            track.state = Some("error".into());
+            track.error = Some(classified);
+        } else {
+            let total_ms = tracks.iter().find_map(|t| t.total_ms);
+            tracks.push(TranslationTrack {
+                id: target_id.into(),
+                processed_ms: 0,
+                total_ms,
+                state: Some("error".into()),
+                error: Some(classified),
+                pending_ms: None,
+            });
+        }
+        if target_id == "ocr" {
+            let total_ms = tracks.iter().find_map(|t| t.total_ms);
+            if let Some(tr) = tracks.iter_mut().find(|t| t.id == "translate") {
+                if tr.state.as_deref() != Some("done") {
+                    tr.state = Some("waiting".into());
+                }
+            } else if job.steps.as_ref().is_some_and(|s| s.iter().any(|x| x == "ocr")) {
+                tracks.push(TranslationTrack {
+                    id: "translate".into(),
+                    processed_ms: 0,
+                    total_ms,
+                    state: Some("waiting".into()),
+                    error: None,
+                    pending_ms: None,
+                });
+            }
+        }
+        self.persist_locked(&state.jobs);
     }
 
     pub async fn cancel(self: &Arc<Self>, id: &str) -> Option<Job> {
@@ -1673,6 +2029,37 @@ impl JobManager {
         }
         state.jobs[idx].status = "cancelled".to_string();
         state.jobs[idx].stage_code = Some("cancelled".to_string());
+        if state.jobs[idx].kind == "translate" {
+            let is_ocr_job = state.jobs[idx]
+                .steps
+                .as_ref()
+                .is_some_and(|s| s.iter().any(|x| x == "ocr"))
+                || state.jobs[idx]
+                    .tracks
+                    .as_ref()
+                    .is_some_and(|t| t.iter().any(|x| x.id == "ocr"));
+            let tracks = state.jobs[idx].tracks.get_or_insert_with(Vec::new);
+            for track in tracks.iter_mut() {
+                if !matches!(track.state.as_deref(), Some("done" | "error")) {
+                    track.state = Some("cancelled".into());
+                }
+            }
+            if is_ocr_job {
+                let total_ms = tracks.iter().find_map(|t| t.total_ms);
+                for required in ["ocr", "translate"] {
+                    if !tracks.iter().any(|t| t.id == required) {
+                        tracks.push(TranslationTrack {
+                            id: required.into(),
+                            processed_ms: 0,
+                            total_ms,
+                            state: Some("cancelled".into()),
+                            error: None,
+                            pending_ms: None,
+                        });
+                    }
+                }
+            }
+        }
         state.jobs[idx].updated_at = Utc::now().to_rfc3339();
         let job = state.jobs[idx].clone();
 
@@ -1698,7 +2085,12 @@ impl JobManager {
         removed
     }
 
-    pub async fn retry(self: &Arc<Self>, id: &str) -> Result<Option<Job>, String> {
+    pub async fn retry(self: &Arc<Self>, id: &str, track: Option<&str>) -> Result<Option<Job>, String> {
+        if let Some(t) = track {
+            if !matches!(t, "ocr" | "translate") {
+                return Err(format!("Invalid retry track '{t}': expected 'ocr' or 'translate'"));
+            }
+        }
         let mut state = self.inner.lock().await;
         let Some(index) = state.jobs.iter().position(|job| job.id == id) else {
             return Err("Job not found".into());
@@ -1722,7 +2114,42 @@ impl JobManager {
             job.remote = config.ai_provider.clone();
             let snapshot = JobConfigSnapshot::from(&config);
             let vid = job.video_id.as_deref().unwrap_or("");
-            let translation = TranslationState::for_job(&self.data_dir, vid, &snapshot);
+            let mut translation = TranslationState::for_job(&self.data_dir, vid, &snapshot);
+            if let Some(old_tracks) = old.tracks.as_ref() {
+                if !old_tracks.is_empty() {
+                    translation.tracks = old_tracks
+                        .iter()
+                        .map(|t| {
+                            let mut cloned = t.clone();
+                            match track {
+                                Some("translate") => {
+                                    if cloned.id == "translate" {
+                                        cloned.state = Some("running".into());
+                                        cloned.error = None;
+                                    }
+                                    // Keep ocr track's processedMs, totalMs, and state (e.g. "done").
+                                }
+                                Some("ocr") => {
+                                    if cloned.id == "ocr" {
+                                        cloned.state = Some("running".into());
+                                        cloned.error = None;
+                                    } else if cloned.id == "translate" {
+                                        cloned.state = Some("waiting".into());
+                                        cloned.error = None;
+                                    }
+                                }
+                                _ => {
+                                    if cloned.state.as_deref() != Some("done") {
+                                        cloned.state = Some("running".into());
+                                    }
+                                    cloned.error = None;
+                                }
+                            }
+                            cloned
+                        })
+                        .collect();
+                }
+            }
             job.config_snapshot = Some(snapshot);
             job.phases = Some(translation.phases); job.tracks = Some(translation.tracks);
             job.steps = Some(translation.steps); job.providers = Some(translation.providers);
@@ -1731,7 +2158,7 @@ impl JobManager {
             job.error_phase = None;
             job.stage_text.clear();
             job.status = "downloading".into();
-            job.progress = 5;
+            job.progress = old.progress.max(5).min(95);
             job.stage_code = Some("translate_start".to_string());
             job.error = None;
             job.created_at = Utc::now().to_rfc3339();
