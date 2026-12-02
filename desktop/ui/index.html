@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="vi">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -15,33 +15,33 @@
             <h1>YT Cloud Saver</h1>
             <div class="status-line">
               <span class="dot"></span>
-              <span><span id="appVersionBadge">Ready</span> · Background service active</span>
+              <span><span id="appVersionBadge">Sẵn sàng</span> · Dịch vụ nền đang chạy</span>
             </div>
           </div>
         </div>
-        <button id="sysBtn" class="pill-btn" type="button">Engine: Checking... ▾</button>
+        <button id="sysBtn" class="pill-btn" type="button">Công cụ: Đang kiểm tra… ▾</button>
       </header>
 
       <div id="sysDrawer" class="sys-drawer hidden">
         <div id="toolsRow" class="tools-row"></div>
         <div class="sys-actions">
-          <button id="installToolsBtn" class="btn-primary btn-xs hidden" type="button">Download Missing Tools</button>
+          <button id="installToolsBtn" class="btn-primary btn-xs hidden" type="button">Tải công cụ còn thiếu</button>
           <span class="muted">127.0.0.1:4873</span>
         </div>
       </div>
 
       <div id="updateBanner" class="setup-banner hidden" style="margin:8px 16px 0;border-color:rgba(59,130,246,0.45);background:rgba(59,130,246,0.12)">
         <div>
-          <div id="updateTitle" class="banner-title">Update available</div>
-          <div id="updateSub" class="banner-sub">A new version is ready to install.</div>
+          <div id="updateTitle" class="banner-title">Có bản cập nhật mới</div>
+          <div id="updateSub" class="banner-sub">Phiên bản mới đã sẵn sàng cài đặt.</div>
         </div>
-        <button id="installUpdateBtn" class="btn-primary btn-xs" type="button">Update &amp; Restart</button>
+        <button id="installUpdateBtn" class="btn-primary btn-xs" type="button">Cập nhật &amp; Khởi động lại</button>
       </div>
 
       <nav class="tabs">
-        <button id="tabActivity" class="tab active" type="button">Activity</button>
-        <button id="tabSettings" class="tab" type="button">Cloud &amp; Settings</button>
-        <button id="tabAi" class="tab" type="button">AI &amp; Translate</button>
+        <button id="tabActivity" class="tab active" type="button">Hoạt động</button>
+        <button id="tabSettings" class="tab" type="button">Cloud &amp; Cài đặt</button>
+        <button id="tabAi" class="tab" type="button">AI &amp; Dịch sub</button>
       </nav>
 
       <div id="toast" class="toast hidden"></div>
@@ -50,41 +50,77 @@
       <section id="viewActivity" class="view">
         <div id="setupBanner" class="setup-banner hidden">
           <div>
-            <div class="banner-title">Connect Google Drive to start</div>
-            <div class="banner-sub">1-click sign in, no terminal needed.</div>
+            <div class="banner-title">Kết nối Google Drive để bắt đầu</div>
+            <div class="banner-sub">Đăng nhập 1-click, không cần terminal.</div>
           </div>
-          <button id="bannerConnectBtn" class="btn-primary" type="button">Connect Drive</button>
+          <button id="bannerConnectBtn" class="btn-primary" type="button">Kết nối Drive</button>
         </div>
 
         <form id="quickSaveForm" class="quick-save">
           <input
             id="quickUrlInput"
             type="url"
-            placeholder="Paste a YouTube link to save..."
+            placeholder="Dán link YouTube để lưu Cloud..."
             autocomplete="off"
           />
-          <button id="quickSaveBtn" class="btn-primary" type="submit">Save</button>
+          <button id="quickSaveBtn" class="btn-primary" type="submit">Lưu Cloud</button>
         </form>
         <p id="quickSaveError" class="error-text hidden"></p>
 
-        <div class="sync-bar">
-          <span id="syncStatusText" class="muted">Cloud library: 0 videos</span>
-          <div class="btn-group">
-            <button id="backupSubsBtn" class="btn-ghost" type="button" title="Backup subtitles to Google Drive">↑ Backup Subs</button>
-            <button id="restoreSubsBtn" class="btn-ghost" type="button" title="Restore subtitles from Google Drive">↓ Restore Subs</button>
-            <button id="syncDriveBtn" class="btn-ghost" type="button">↻ Sync Drive</button>
+        <div class="sync-bar sync-strip">
+          <span id="syncStatusText" class="muted">Thư viện Cloud: <strong>0</strong> video · Lần cuối: —</span>
+          <div class="sync-actions menu-anchor">
+            <button id="syncDriveBtn" class="btn-ghost btn-xs" type="button">↻ Đồng bộ</button>
+            <button
+              id="syncMoreBtn"
+              class="btn-more"
+              type="button"
+              aria-label="Tuỳ chọn sao lưu &amp; đồng bộ"
+              aria-expanded="false"
+              aria-haspopup="menu"
+            >⋯</button>
+            <div id="syncMoreMenu" class="more-popover hidden" role="menu" aria-label="Tuỳ chọn sao lưu &amp; đồng bộ">
+              <button id="backupSubsBtn" class="menu-item" type="button" role="menuitem">
+                <span class="menu-item-left">↑ Sao lưu tất cả sub lên Drive</span>
+              </button>
+              <button id="restoreSubsBtn" class="menu-item" type="button" role="menuitem">
+                <span class="menu-item-left">↓ Khôi phục sub từ backup</span>
+              </button>
+              <div id="syncMoreSep" class="menu-sep"></div>
+              <button id="openSubFolderMenuBtn" class="menu-item" type="button" role="menuitem">
+                <span class="menu-item-left">📁 Mở thư mục sub local</span>
+              </button>
+            </div>
           </div>
         </div>
+        <div id="syncBannerSlot" class="hidden"></div>
 
-        <div class="filter-bar">
-          <button type="button" class="flt-btn active" data-filter="all">All</button>
-          <button type="button" class="flt-btn" data-filter="cloud">Cloud</button>
-          <button type="button" class="flt-btn" data-filter="translate">Translations</button>
+        <div class="toolbar">
+          <div class="filter-bar">
+            <button type="button" class="flt-btn active" data-filter="all">Tất cả <span class="cnt" data-count-for="all">0</span></button>
+            <button type="button" class="flt-btn" data-filter="cloud">Cloud <span class="cnt" data-count-for="cloud">0</span></button>
+            <button type="button" class="flt-btn" data-filter="translate">Dịch &amp; OCR <span class="cnt" data-count-for="translate">0</span></button>
+            <button type="button" class="flt-btn" data-filter="library">Thư viện Cloud <span class="cnt" data-count-for="library">0</span></button>
+          </div>
+          <div id="toolbarSortWrap" class="sort-wrap" data-sort-wrap>
+            <button
+              id="toolbarSortBtn"
+              class="sort-select"
+              type="button"
+              data-sort-toggle
+              aria-label="Sắp xếp hoạt động"
+              aria-haspopup="menu"
+              aria-expanded="false"
+            >
+              <span id="toolbarSortLabel">⇅ Mới nhất ▾</span>
+            </button>
+            <div id="toolbarSortMenu" class="sort-menu" role="menu" aria-label="Sắp xếp hoạt động"></div>
+          </div>
         </div>
         <p id="activityHint" class="hint-text hidden" style="margin-top:-4px"></p>
 
         <div id="jobsList" class="jobs-list">
-          <p class="empty">No jobs yet. Click "Save to Cloud" on YouTube or paste a link above.</p>
+          <p class="empty">Chưa có hoạt động nào.</p>
         </div>
         <section id="ocrReviewPanel" class="card ocr-review hidden" aria-label="Duyệt &amp; Sửa Sub"></section>
       </section>
@@ -535,11 +571,11 @@
       </section>
 
       <footer class="footer">
-        <span>Close window to keep running in Menu Bar</span>
+        <span>Đóng cửa sổ để tiếp tục chạy ở Menu Bar</span>
         <div class="btn-group">
-          <button id="checkUpdateBtn" class="link-btn" type="button">↻ Updates</button>
-          <button id="supportBtn" class="link-btn" type="button">☕ Support</button>
-          <button id="guideBtn" class="link-btn" type="button">Extension Guide</button>
+          <button id="checkUpdateBtn" class="link-btn" type="button">↻ Cập nhật</button>
+          <button id="supportBtn" class="link-btn" type="button">☕ Hỗ trợ</button>
+          <button id="guideBtn" class="link-btn" type="button">Hướng dẫn Extension</button>
         </div>
       </footer>
     </div>

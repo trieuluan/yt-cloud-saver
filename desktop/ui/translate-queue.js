@@ -85,10 +85,13 @@ const TranslateQueue = (() => {
   const queuedCount = (jobs) => queuedItems(jobs).length;
 
   const queuePosition = (job, jobs) => {
-    const hasRunning = (jobs || []).some((item) => statusKey(item) === 'running');
-    const queued = queuedItems(jobs).sort((a, b) => createdMs(a) - createdMs(b));
-    const idx = queued.findIndex((item) => item.id === job.id);
-    return (hasRunning ? 2 : 1) + Math.max(0, idx);
+    // Global FIFO pool (all kinds share max_concurrent): running jobs first, then queued by age.
+    const list = jobs || [];
+    const running = list.filter((item) => statusKey(item) === 'running').length;
+    const queuedBefore = list.filter(
+      (item) => statusKey(item) === 'queued' && createdMs(item) < createdMs(job),
+    ).length;
+    return running + queuedBefore + 1;
   };
 
   const relativeTime = (iso, now = Date.now()) => {
@@ -122,9 +125,15 @@ const TranslateQueue = (() => {
   };
 
   const parseStep = (text) => {
-    const match = String(text || '').match(/(?:batch|đoạn|segment|cue|bước)\s*(\d+)\s*\/\s*(\d+)/i);
+    const match = String(text || '').match(/(?:batch|chunk|đoạn|segment|cue|bước)\s*(\d+)\s*\/\s*(\d+)/i);
     if (!match) return null;
     return { step: Number(match[1]), total: Number(match[2]) };
+  };
+
+  const progressText = (text) => {
+    const match = String(text || '').match(/(?:batch|chunk|đoạn|segment|cue|bước)\s*(\d+)\s*\/\s*(\d+)(?:\s*\((\d+)%\))?/i);
+    if (!match) return '';
+    return `Đang dịch đoạn ${match[1]}/${match[2]}${match[3] ? ` (${match[3]}%)` : ''}`;
   };
 
   const progressInfo = (job) => {
@@ -133,13 +142,101 @@ const TranslateQueue = (() => {
     return { hasPct: false, pct: 0 };
   };
 
+  const STAGE_CODE_LABELS = {
+    queued: 'Đang chờ trong hàng đợi',
+    starting: 'Đang khởi tạo…',
+    downloading: 'Đang tải video…',
+    merging: 'Đang ghép video & âm thanh…',
+    embedding_subs: 'Đang gắn phụ đề vào video…',
+    uploading: 'Đang tải lên Drive…',
+    saved: 'Đã lưu lên Drive',
+    translate_start: 'Đang bắt đầu dịch…',
+    translate_done: 'Đã dịch xong',
+    failed: 'Thất bại',
+    cancelled: 'Đã huỷ',
+  };
+
   const sortLabel = (sort) => {
     const found = SORTS.find((option) => option.id === sort);
     return found ? found.label : SORTS[0].label;
   };
 
+  const translateStageText = (job, sub = null) => {
+    if (!job) return '';
+    const key = statusKey(job);
+    const kind = job.kind || 'cloud';
+    if (kind === 'translate' && key === 'done') {
+      // Real count only; no "Đã dịch xong" fallback (badge already says Hoàn tất).
+      const count = Number(sub?.lineCount ?? job.lineCount);
+      return Number.isFinite(count) && count > 0 ? `Đã dịch ${count} dòng` : '';
+    }
+    if (key === 'error') return STAGE_CODE_LABELS.failed;
+    if (key === 'cancelled') return STAGE_CODE_LABELS.cancelled;
+
+    const raw = String(job.stageText || '').trim();
+    // Live progress text outranks a stale stageCode left behind by text-only job updates.
+    if (key === 'running') {
+      const progress = progressText(raw);
+      if (progress) return progress;
+    }
+
+    const code = String(job.stageCode || '').trim();
+    if (code && STAGE_CODE_LABELS[code]) return STAGE_CODE_LABELS[code];
+
+    if (!raw) {
+      if (key === 'queued') return STAGE_CODE_LABELS.queued;
+      if (key === 'done') return STAGE_CODE_LABELS.saved;
+      return STAGE_CODE_LABELS.downloading;
+    }
+    if (/^queued\.{0,3}$/i.test(raw)) return STAGE_CODE_LABELS.queued;
+    if (/^starting\.{0,3}$/i.test(raw)) return STAGE_CODE_LABELS.starting;
+    if (/^downloading(?:\s+video)?\.{0,3}$/i.test(raw)) return STAGE_CODE_LABELS.downloading;
+    if (/^merging\.{0,3}$/i.test(raw)) return STAGE_CODE_LABELS.merging;
+    if (/^uploading\.{0,3}$/i.test(raw)) return STAGE_CODE_LABELS.uploading;
+    if (/^embedding\s+subtitles?\.{0,3}$/i.test(raw)) return STAGE_CODE_LABELS.embedding_subs;
+    if (/^saved(?:\s+to\s+drive)?$/i.test(raw)) return STAGE_CODE_LABELS.saved;
+    if (/^starting\s+translation\.{0,3}$/i.test(raw)) return STAGE_CODE_LABELS.translate_start;
+    if (/^cancelled$/i.test(raw)) return STAGE_CODE_LABELS.cancelled;
+    if (/^(?:failed|error)$/i.test(raw)) return STAGE_CODE_LABELS.failed;
+    const progress = progressText(raw);
+    if (progress) return progress;
+    return raw;
+  };
+
+  const filterCounts = (jobs = [], translations = [], savedCount = 0) => {
+    const subs = Array.isArray(translations) ? translations : [];
+    const subVideoIds = new Set(subs.map((s) => s && s.videoId).filter(Boolean));
+    const list = Array.isArray(jobs) ? jobs : [];
+    const cloud = list.filter((j) => (j.kind || 'cloud') !== 'translate').length;
+    const visibleTranslateJobs = list.filter(
+      (j) => (j.kind || 'cloud') === 'translate' && !(j.status === 'done' && j.videoId && subVideoIds.has(j.videoId)),
+    ).length;
+    const translate = visibleTranslateJobs + subs.length;
+    return {
+      all: cloud + translate,
+      cloud,
+      translate,
+      library: Math.max(0, Number(savedCount) || 0),
+    };
+  };
+
+  const tierJobs = (jobs = [], sort = 'newest') => {
+    const sorted = sortJobs(jobs, sort);
+    const active = [];
+    const queuedAndError = [];
+    const done = [];
+    for (const job of sorted) {
+      const k = statusKey(job);
+      if (k === 'running') active.push(job);
+      else if (k === 'done') done.push(job);
+      else queuedAndError.push(job);
+    }
+    return { active, queuedAndError, done };
+  };
+
   return {
     SORTS,
+    STAGE_CODE_LABELS,
     statusKey,
     statusMeta,
     sortJobs,
@@ -155,6 +252,9 @@ const TranslateQueue = (() => {
     parseStep,
     progressInfo,
     sortLabel,
+    translateStageText,
+    filterCounts,
+    tierJobs,
   };
 })();
 

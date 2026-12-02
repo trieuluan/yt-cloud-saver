@@ -19,8 +19,15 @@ const quickSaveBtn = document.getElementById('quickSaveBtn');
 const quickSaveError = document.getElementById('quickSaveError');
 const syncStatusText = document.getElementById('syncStatusText');
 const syncDriveBtn = document.getElementById('syncDriveBtn');
+const syncMoreBtn = document.getElementById('syncMoreBtn');
+const syncMoreMenu = document.getElementById('syncMoreMenu');
 const backupSubsBtn = document.getElementById('backupSubsBtn');
 const restoreSubsBtn = document.getElementById('restoreSubsBtn');
+const openSubFolderMenuBtn = document.getElementById('openSubFolderMenuBtn');
+const syncBannerSlot = document.getElementById('syncBannerSlot');
+const toolbarSortWrap = document.getElementById('toolbarSortWrap');
+const toolbarSortLabel = document.getElementById('toolbarSortLabel');
+const toolbarSortMenu = document.getElementById('toolbarSortMenu');
 const fltBtns = document.querySelectorAll('.flt-btn');
 const activityHint = document.getElementById('activityHint');
 const jobsList = document.getElementById('jobsList');
@@ -177,6 +184,11 @@ let activityFilter = 'all';
 let activitySort = 'newest';
 let latestJobs = [];
 let latestTranslations = [];
+let latestSavedCount = 0;
+let latestLastSyncedAt = null;
+let latestHasRemote = false;
+let syncProgressState = null;
+let syncErrorText = '';
 const retryPending = new Set();
 const retryErrors = new Map();
 
@@ -522,8 +534,10 @@ function renderTools(tools = {}) {
     ['ffmpeg', tools.ffmpeg],
     ['rclone', tools.rclone],
   ];
-  const allOk = items.every(([, ok]) => ok);
-  sysBtn.textContent = allOk ? 'Engine: OK ▾' : 'Engine: Missing ▾';
+  const missingCount = items.filter(([, ok]) => !ok).length;
+  const allOk = missingCount === 0;
+  sysBtn.textContent = allOk ? '✓ Công cụ sẵn sàng ▾' : `⚠ Thiếu công cụ (${missingCount}) ▾`;
+  sysBtn.classList.toggle('ok', allOk);
   sysBtn.classList.toggle('warn', !allOk);
   installToolsBtn.classList.toggle('hidden', allOk);
   if (!allOk) {
@@ -538,11 +552,176 @@ function renderTools(tools = {}) {
     .join('');
 }
 
+function renderSyncBanner() {
+  if (!syncBannerSlot) return;
+  if (syncProgressState) {
+    const done = Number(syncProgressState.done) || 0;
+    const total = Number(syncProgressState.total) || 0;
+    const progressText = total > 0
+      ? `⟳ Đang đồng bộ Drive &amp; phụ đề… <strong>${done} / ${total}</strong> video`
+      : '⟳ Đang đồng bộ Drive &amp; phụ đề…';
+    syncBannerSlot.className = 'sync-banner syncing';
+    syncBannerSlot.innerHTML = `<span>${progressText}</span>`;
+    return;
+  }
+  if (syncErrorText) {
+    syncBannerSlot.className = 'sync-banner error';
+    syncBannerSlot.innerHTML = `
+      <span>${escapeHtml(syncErrorText)}</span>
+      <button class="btn-ghost btn-xs" type="button" data-empty-sync>↻ Thử lại</button>
+    `;
+    return;
+  }
+  syncBannerSlot.className = 'hidden';
+  syncBannerSlot.innerHTML = '';
+}
+
+function updateToolbarControls(jobs = [], translations = [], hasVisibleItems = false) {
+  const counts = TranslateQueue.filterCounts(jobs, translations, latestSavedCount);
+  document.querySelectorAll('[data-count-for]').forEach((el) => {
+    const key = el.getAttribute('data-count-for');
+    if (key && Object.prototype.hasOwnProperty.call(counts, key)) {
+      el.textContent = String(counts[key]);
+    }
+  });
+  if (toolbarSortLabel) {
+    toolbarSortLabel.textContent = `⇅ ${TranslateQueue.sortLabel(activitySort)} ▾`;
+  }
+  if (toolbarSortMenu) {
+    toolbarSortMenu.innerHTML = TranslateQueue.SORTS.map((option) => {
+      const selected = option.id === activitySort;
+      return `<button class="sort-option${selected ? ' selected' : ''}" type="button" role="menuitemradio" aria-checked="${selected}" data-sort="${option.id}"><span>${escapeHtml(option.label)}</span><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="m3.5 8.5 3 3 6-7"/></svg></button>`;
+    }).join('');
+  }
+  if (toolbarSortWrap) {
+    toolbarSortWrap.classList.toggle('hidden', activityFilter === 'library' || !hasVisibleItems);
+  }
+}
+
+function renderEmptyCardHtml(filter) {
+  if (filter === 'library') {
+    return `
+      <div class="empty-card">
+        <p class="empty-title">Chưa có video nào trên Drive</p>
+        <p class="empty-desc">Lưu video từ YouTube hoặc bấm <strong>↻ Đồng bộ</strong> nếu bạn đã có video trong thư mục Drive.</p>
+        <div class="empty-actions">
+          <button class="btn-ghost btn-xs" type="button" data-empty-sync ${latestHasRemote ? '' : 'disabled'}>↻ Đồng bộ ngay</button>
+        </div>
+      </div>
+    `;
+  }
+  if (filter === 'cloud') {
+    return `
+      <div class="empty-card">
+        <p class="empty-title">Chưa có tác vụ Cloud nào</p>
+        <p class="empty-desc">Dán link YouTube ở trên để lưu về Drive, hoặc bấm <strong>Lưu Cloud</strong> trên YouTube.</p>
+        <div class="empty-actions">
+          <button class="btn-ghost btn-xs" type="button" data-empty-sync ${latestHasRemote ? '' : 'disabled'}>↻ Đồng bộ Drive</button>
+        </div>
+      </div>
+    `;
+  }
+  if (filter === 'translate') {
+    return `
+      <div class="empty-card">
+        <p class="empty-title">Chưa có tác vụ dịch hoặc phụ đề nào</p>
+        <p class="empty-desc">Bấm nút phụ đề trên YouTube để dịch hoặc khôi phục sub đã sao lưu từ Google Drive.</p>
+        <div class="empty-actions">
+          <button class="btn-ghost-subtle" type="button" data-empty-restore ${latestHasRemote ? '' : 'disabled'}>↓ Khôi phục sub từ backup</button>
+        </div>
+      </div>
+    `;
+  }
+  return `
+    <div class="empty-card">
+      <div class="empty-icon" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <path d="M12 16V4m0 12-4-4m4 4 4-4M4 20h16" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <p class="empty-title">Chưa có hoạt động nào</p>
+      <p class="empty-desc">
+        Dán link YouTube ở trên để lưu về Drive, hoặc bấm <strong>Lưu Cloud</strong> trên YouTube. Nếu đã có dữ liệu trên Drive, hãy đồng bộ hoặc khôi phục sub.
+      </p>
+      <div class="empty-actions">
+        <button class="btn-ghost btn-xs" type="button" data-empty-sync ${latestHasRemote ? '' : 'disabled'}>↻ Đồng bộ Drive</button>
+        <button class="btn-ghost-subtle" type="button" data-empty-restore ${latestHasRemote ? '' : 'disabled'}>↓ Khôi phục sub từ backup</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderCloudJobCardHtml(job) {
+  const isRunning = job.status === 'downloading' || job.status === 'uploading';
+  const isQueued = job.status === 'queued';
+  const isActive = ACTIVE_STATUSES.has(job.status);
+  const isRetryable = job.status === 'error' || job.status === 'cancelled';
+  const pct = job.status === 'done' ? 100 : isQueued ? 0 : (job.progress || 0);
+  const actionBtn = isActive
+    ? `<button class="btn-ghost btn-xs" data-cancel="${escapeHtml(job.id)}">Huỷ</button>`
+    : isRetryable
+      ? `<div class="btn-group"><button class="btn-primary btn-xs" data-retry="${escapeHtml(job.id)}">↻ Thử lại</button><button class="btn-ghost btn-xs" data-delete="${escapeHtml(job.id)}">Xoá</button></div>`
+      : `<button class="btn-ghost btn-xs" data-delete="${escapeHtml(job.id)}">Xoá</button>`;
+  const badge = '<span class="kind-pill kind-cloud">Cloud</span>';
+  const barCls = [
+    job.status === 'done' ? 'done' : isRetryable ? 'error' : '',
+    isRunning ? 'active' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const visualPct = isRunning ? Math.max(pct, 8) : pct;
+  const pulseDot = isRunning ? '<span class="pulse-dot"></span>' : '';
+  const stageLabel = TranslateQueue.translateStageText(job);
+  const metaParts = [stageLabel, job.remote || ''].filter(Boolean).map(escapeHtml).join(' · ');
+
+  return `
+    <div class="job-item">
+      <div class="job-top">
+        <div class="job-title">${badge}${escapeHtml(job.title || job.url)}</div>
+        ${actionBtn}
+      </div>
+      <div class="job-meta">${pulseDot}${metaParts}</div>
+      ${job.error ? `<div class="job-error">${escapeHtml(job.error)}</div>` : ''}
+      ${isQueued ? '' : `<div class="bar"><div class="bar-fill ${barCls}" style="width:${visualPct}%"></div></div>`}
+      ${
+        job.sizeText || job.speedText
+          ? `<div class="job-stats"><span class="size-val">${escapeHtml(job.sizeText || '')}</span><span>${escapeHtml(job.speedText || '')}</span></div>`
+          : ''
+      }
+    </div>
+  `;
+}
+
 function renderJobs(jobs = [], translations = []) {
   latestJobs = jobs;
   latestTranslations = translations;
   const activeCount = jobs.filter((j) => ACTIVE_STATUSES.has(j.status)).length;
-  tabActivity.textContent = activeCount > 0 ? `Activity (${activeCount})` : 'Activity';
+  tabActivity.innerHTML = activeCount > 0
+    ? `Hoạt động <span class="tab-count">${activeCount}</span>`
+    : 'Hoạt động';
+
+  if (activityFilter === 'library') {
+    updateToolbarControls(jobs, translations, false);
+    if (!latestSavedCount) {
+      jobsList.innerHTML = renderEmptyCardHtml('library');
+      return;
+    }
+    const lastSyncLabel = latestLastSyncedAt
+      ? TranslateQueue.relativeTime(latestLastSyncedAt) || 'vừa xong'
+      : 'Chưa đồng bộ';
+    jobsList.innerHTML = `
+      <div class="library-entry-card">
+        <div class="library-entry-top">
+          <div class="library-entry-title">Thư viện Cloud (${latestSavedCount} video)</div>
+          <button class="btn-ghost btn-xs" type="button" data-empty-sync ${latestHasRemote ? '' : 'disabled'}>↻ Đồng bộ ngay</button>
+        </div>
+        <div class="library-entry-sub">
+          Lần đồng bộ gần nhất: <strong>${escapeHtml(lastSyncLabel)}</strong>. Danh sách tìm kiếm, sắp xếp và tải video về máy từ Drive sẽ được mở ở bước tiếp theo.
+        </div>
+      </div>
+    `;
+    return;
+  }
 
   const filteredJobs = jobs.filter((j) => {
     const kind = j.kind || 'cloud';
@@ -551,65 +730,65 @@ function renderJobs(jobs = [], translations = []) {
 
   const showTranslations = activityFilter === 'all' || activityFilter === 'translate';
   const cachedItems = showTranslations ? translations : [];
+  const subVideoIds = new Set(cachedItems.map((s) => s && s.videoId).filter(Boolean));
+  const visibleJobs = filteredJobs.filter(
+    (j) => !((j.kind || 'cloud') === 'translate' && j.status === 'done' && j.videoId && subVideoIds.has(j.videoId)),
+  );
+  const hasItems = visibleJobs.length > 0 || cachedItems.length > 0;
+  updateToolbarControls(jobs, translations, hasItems);
 
-  if (!filteredJobs.length && !cachedItems.length) {
-    jobsList.innerHTML =
-      '<p class="empty">No activity yet. Click "Save to Cloud" or "CC" on YouTube.</p>';
+  if (!hasItems) {
+    jobsList.innerHTML = renderEmptyCardHtml(activityFilter);
     return;
   }
-
-  const cloudJobs = filteredJobs.filter((j) => (j.kind || 'cloud') !== 'translate');
-  const translateJobs = filteredJobs.filter((j) => (j.kind || 'cloud') === 'translate');
-
-  const jobHtml = cloudJobs
-    .map((job) => {
-      const kind = job.kind || 'cloud';
-      const isActive = ACTIVE_STATUSES.has(job.status);
-      const isRetryable = job.status === 'error' || job.status === 'cancelled';
-      const pct = job.status === 'done' ? 100 : job.progress || 0;
-      const actionBtn = isActive
-        ? `<button class="btn-ghost" data-cancel="${escapeHtml(job.id)}">Cancel</button>`
-        : isRetryable
-          ? `<div class="btn-group"><button class="btn-primary btn-xs" data-retry="${escapeHtml(job.id)}">Resume</button><button class="btn-ghost" data-delete="${escapeHtml(job.id)}">Remove</button></div>`
-          : `<button class="btn-ghost" data-delete="${escapeHtml(job.id)}">Remove</button>`;
-      const badge =
-        kind === 'translate'
-          ? '<span class="kind-pill kind-translate">Translate</span>'
-          : '<span class="kind-pill kind-cloud">Cloud</span>';
-      const barCls = [
-        job.status === 'done' ? 'done' : isRetryable ? 'error' : kind === 'translate' ? 'translate' : '',
-        isActive ? 'active' : '',
-      ]
-        .filter(Boolean)
-        .join(' ');
-      const visualPct = isActive ? Math.max(pct, 8) : pct;
-      const pulseDot = isActive
-        ? `<span class="pulse-dot${kind === 'translate' ? ' translate' : ''}"></span>`
-        : '';
-
-      return `
-        <div class="job-item">
-          <div class="job-top">
-            <div class="job-title">${badge}${escapeHtml(job.title || job.url)}</div>
-            ${actionBtn}
-          </div>
-          <div class="job-meta">${pulseDot}${escapeHtml(job.stageText || job.status)} · ${escapeHtml(job.remote || '')}</div>
-          ${job.error ? `<div class="job-error">${escapeHtml(job.error)}</div>` : ''}
-          <div class="bar"><div class="bar-fill ${barCls}" style="width:${visualPct}%"></div></div>
-          ${
-            job.sizeText || job.speedText
-              ? `<div class="job-stats"><span class="size-val">${escapeHtml(job.sizeText || '')}</span><span>${escapeHtml(job.speedText || '')}</span></div>`
-              : ''
-          }
-        </div>
-      `;
-    })
-    .join('');
 
   const openDropdownEl = jobsList.querySelector('.export-dropdown.open');
   const openDropdownKind = openDropdownEl?.getAttribute('data-kind') || null;
   const openDropdownFile = openDropdownEl?.getAttribute('data-file') || null;
 
+  const tiered = TranslateQueue.tierJobs(visibleJobs, activitySort);
+  const renderMixedJob = (job) => ((job.kind || 'cloud') === 'translate'
+    ? renderTranslateCard(job, cachedItems, visibleJobs)
+    : renderCloudJobCardHtml(job));
+
+  const tier1Html = tiered.active.length
+    ? `
+      <section class="tier-section">
+        <div class="group-head">
+          <span class="group-title">Đang thực hiện <span class="group-count">${tiered.active.length}</span></span>
+        </div>
+        ${tiered.active.map(renderMixedJob).join('')}
+      </section>
+    `
+    : '';
+
+  const tier2QueueHtml = tiered.queuedAndError.length
+    ? `
+      <section class="tier-section">
+        <div class="group-head">
+          <span class="group-title">Hàng chờ &amp; lỗi <span class="group-count">${tiered.queuedAndError.length}</span></span>
+        </div>
+        ${tiered.queuedAndError.map(renderMixedJob).join('')}
+      </section>
+    `
+    : '';
+
+  const doneCloudJobs = tiered.done.filter((j) => (j.kind || 'cloud') !== 'translate');
+  // "Đã xong gần đây" is a recency section: always the 3 newest, whatever the sort control says.
+  const visibleDoneCloud = TranslateQueue.sortJobs(doneCloudJobs, 'newest').slice(0, 3);
+  const tier2DoneHtml = visibleDoneCloud.length
+    ? `
+      <section class="tier-section">
+        <div class="group-head">
+          <span class="group-title">Đã xong gần đây <span class="group-count">${doneCloudJobs.length}</span></span>
+          ${doneCloudJobs.length > 3 ? '<span class="group-meta">Hiển thị tối đa 3 mục gần nhất</span>' : ''}
+        </div>
+        ${visibleDoneCloud.map(renderCloudJobCardHtml).join('')}
+      </section>
+    `
+    : '';
+
+  const doneTranslateOnly = tiered.done.filter((j) => (j.kind || 'cloud') === 'translate');
   const formatSubBytes = (bytes) => {
     const n = Number(bytes) || 0;
     if (!n) return '';
@@ -627,18 +806,14 @@ function renderJobs(jobs = [], translations = []) {
     return `${Math.round(diffHr / 24)} ngày trước`;
   };
 
-  const recentDoneTranslate = translateJobs.find((j) => j.status === 'done');
+  const recentDoneTranslate = jobs.find((j) => (j.kind || 'cloud') === 'translate' && j.status === 'done');
   const recentCaches = recentDoneTranslate ? OcrReview.jobCaches(recentDoneTranslate, translations) : [];
   const recentCache = recentCaches[0];
   const recentPending = recentCache
     ? (recentCache.mismatchCount || 0) + (recentCache.duplicateCount || 0) + (recentCache.noiseCount || 0)
     : 0;
-  const recentBannerHtml = recentDoneTranslate && recentCache
+  const recentBannerHtml = showTranslations && recentDoneTranslate && recentCache
     ? `
-      <div class="entry-section-label">
-        <span>Tác vụ vừa hoàn tất</span>
-        <span class="mono-time">${escapeHtml(recentDoneTranslate.finishedAt ? formatRelativeTime(recentDoneTranslate.finishedAt) : 'Vừa xong')}</span>
-      </div>
       <div class="job-banner">
         <div class="job-banner-info">
           <div class="job-banner-title">${escapeHtml(recentDoneTranslate.title || recentCache.title)}</div>
@@ -689,9 +864,9 @@ function renderJobs(jobs = [], translations = []) {
 
         const reocrOption = latestOcrStatus.ready
           ? `
-                <button type="button" class="export-option" data-reocr-sub="${escapeHtml(sub.fileName)}" title="Re-scan video frames with Hardsub & Sign OCR, run WeSpeaker, and translate">
-                  <span class="menu-item-title" style="color:#6ee7b7;">👁 Re-OCR Hardsub &amp; Signs</span>
-                  <span class="menu-item-desc">Scan video frames (${escapeHtml(latestOcrStatus.engineName)}) + WeSpeaker</span>
+                <button type="button" class="export-option" data-reocr-sub="${escapeHtml(sub.fileName)}" title="Quét lại frame video bằng Hardsub & Sign OCR">
+                  <span class="menu-item-title" style="color:#6ee7b7;">👁 Quét lại OCR</span>
+                  <span class="menu-item-desc">Quét frame (${escapeHtml(latestOcrStatus.engineName)}) + WeSpeaker</span>
                 </button>`
           : '';
         return `
@@ -708,27 +883,27 @@ function renderJobs(jobs = [], translations = []) {
         <div class="library-actions">
           ${reviewActionBtn}
           <div class="export-dropdown${isRerunOpen}" data-kind="rerun" data-file="${escapeHtml(sub.fileName)}">
-            <button type="button" class="btn-accent-ghost btn-xs" data-rerun-toggle="${escapeHtml(sub.fileName)}" title="Re-translate, Re-OCR video frames, or Force Whisper audio">↻ Re-run ▾</button>
+            <button type="button" class="btn-accent-ghost btn-xs" data-rerun-toggle="${escapeHtml(sub.fileName)}">↻ Chạy lại ▾</button>
             <div class="export-menu rerun-menu">
-              <button type="button" class="export-option" data-retranslate-sub="${escapeHtml(sub.fileName)}" title="Keep cached transcription/OCR & signs and only re-translate lines">
-                <span class="menu-item-title" style="color:#d8b4fe;">↻ Re-translate</span>
-                <span class="menu-item-desc">Keep cached text &amp; signs · AI translates again (fast)</span>
+              <button type="button" class="export-option" data-retranslate-sub="${escapeHtml(sub.fileName)}">
+                <span class="menu-item-title" style="color:#d8b4fe;">↻ Dịch lại AI</span>
+                <span class="menu-item-desc">Giữ text gốc · AI dịch lại nhanh</span>
               </button>${reocrOption}
-              <button type="button" class="export-option" data-rewhisper-sub="${escapeHtml(sub.fileName)}" title="Ignore video hardsub, download audio, force Whisper & translate">
-                <span class="menu-item-title" style="color:#7dd3fc;">🎙 Force Whisper + Translate</span>
-                <span class="menu-item-desc">Ignore video text · Force Whisper from audio</span>
+              <button type="button" class="export-option" data-rewhisper-sub="${escapeHtml(sub.fileName)}">
+                <span class="menu-item-title" style="color:#7dd3fc;">🎙 Force Whisper</span>
+                <span class="menu-item-desc">Bỏ qua chữ trên hình · Tách giọng từ audio</span>
               </button>
             </div>
           </div>
           <div class="export-dropdown${isExportOpen}" data-kind="export" data-file="${escapeHtml(sub.fileName)}">
-            <button type="button" class="btn-ghost btn-xs" data-export-toggle="${escapeHtml(sub.fileName)}">Export .srt ▾</button>
+            <button type="button" class="btn-ghost btn-xs" data-export-toggle="${escapeHtml(sub.fileName)}">↓ .srt ▾</button>
             <div class="export-menu">
-              <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="translated">Translated (${escapeHtml(sub.targetLang)})</button>
-              <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="original">Original (sub gốc)</button>
-              <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="bilingual">Bilingual (song ngữ)</button>
+              <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="translated">Bản dịch (${escapeHtml(sub.targetLang)})</button>
+              <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="original">Sub gốc</button>
+              <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="bilingual">Song ngữ</button>
             </div>
           </div>
-          <button class="btn-danger-ghost btn-xs" data-delete-sub="${escapeHtml(sub.fileName)}">Delete</button>
+          <button class="btn-danger-ghost btn-xs" data-delete-sub="${escapeHtml(sub.fileName)}">Xoá</button>
         </div>
       </div>
     `;
@@ -736,21 +911,22 @@ function renderJobs(jobs = [], translations = []) {
     )
     .join('');
 
-  const subHtml = cachedItems.length
+  const tier3Count = cachedItems.length + doneTranslateOnly.length;
+  const tier3Html = showTranslations && tier3Count > 0
     ? `
-      <div class="entry-section-label" style="margin-top:6px;">
-        <span>Thư viện phụ đề (${cachedItems.length} file)</span>
-        <span>Chọn file để rà soát hoặc sửa trực tiếp</span>
-      </div>
-      <div class="library-list">${subCardsHtml}</div>
-      <div class="action-footer library-footer">
-        <span class="file-meta">Tự động quét lỗi OCR, cue trùng và nhiễu sau mỗi job hardsub</span>
-        <button type="button" class="sub-btn sub-btn-sm" data-open-sub-folder>Mở thư mục sub</button>
-      </div>
+      <section class="tier-section">
+        <div class="group-head">
+          <span class="group-title">Cần rà soát &amp; Thư viện phụ đề <span class="group-count">${tier3Count}</span></span>
+          <button type="button" class="btn-ghost btn-xs" data-open-sub-folder>Mở thư mục sub</button>
+        </div>
+        ${recentBannerHtml}
+        ${doneTranslateOnly.map((job) => renderTranslateCard(job, cachedItems, visibleJobs)).join('')}
+        ${cachedItems.length ? `<div class="library-list">${subCardsHtml}</div>` : ''}
+      </section>
     `
     : '';
 
-  jobsList.innerHTML = jobHtml + recentBannerHtml + renderTranslateSectionHtml(translateJobs, cachedItems) + subHtml;
+  jobsList.innerHTML = tier1Html + tier2QueueHtml + tier2DoneHtml + tier3Html;
   const reopened = jobsList.querySelector('.export-dropdown.open');
   if (reopened) positionDropdownMenu(reopened);
 }
@@ -851,11 +1027,14 @@ function renderTranslateCard(job, cachedItems = [], allJobs = []) {
     ? TranslateQueue.relativeTime(job.createdAt || job.updatedAt).replace(/ trước$/, '')
     : TranslateQueue.relativeTime(job.updatedAt || job.createdAt);
 
+  const translatedStage = TranslateQueue.translateStageText(job, exportSub);
   const detail = key === 'queued'
     ? `#${TranslateQueue.queuePosition(job, allJobs)} · đã chờ ${time}`
     : key === 'running'
-      ? (step ? `Bước ${step.step}/${step.total}` : escapeHtml(job.stageText || 'Đang dịch…'))
-      : time;
+      ? (step ? `Bước ${step.step}/${step.total}` : escapeHtml(translatedStage || 'Đang dịch…'))
+      : key === 'done'
+        ? [translatedStage, time].filter(Boolean).map(escapeHtml).join(' · ')
+        : time;
 
   let action = '';
   if (key === 'running') {
@@ -1049,15 +1228,16 @@ async function loadState() {
     detectedRemotes = data.remotes || [];
 
     const hasRemote = detectedRemotes.length > 0;
+    latestHasRemote = hasRemote;
     setupBanner.classList.toggle('hidden', hasRemote);
     accountAvatar.classList.toggle('connected', hasRemote);
-    backupSubsBtn.classList.toggle('hidden', !hasRemote);
-    restoreSubsBtn.classList.toggle('hidden', !hasRemote);
-    syncDriveBtn.classList.toggle('hidden', !hasRemote);
+    if (backupSubsBtn) backupSubsBtn.disabled = !hasRemote;
+    if (restoreSubsBtn) restoreSubsBtn.disabled = !hasRemote;
+    if (syncDriveBtn) syncDriveBtn.disabled = !hasRemote && !syncProgressState;
     remotesText.textContent = hasRemote
-      ? `Connected (${detectedRemotes.join(', ')})`
-      : 'Not connected yet';
-    connectDriveBtn.textContent = hasRemote ? 'Reconnect' : 'Connect';
+      ? `Đã kết nối (${detectedRemotes.join(', ')})`
+      : 'Chưa kết nối';
+    connectDriveBtn.textContent = hasRemote ? 'Kết nối lại' : 'Kết nối';
 
     if (data.config && !configHydrated) {
       configHydrated = true;
@@ -1111,10 +1291,13 @@ async function loadState() {
     renderWhisperUI(data.whisper);
     renderVieneuUI(data.vieneu);
 
-    const count = data.savedCount || 0;
-    syncStatusText.textContent = data.lastSyncedAt
-      ? `Cloud library: ${count} video${count === 1 ? '' : 's'} synced`
-      : `Cloud library: ${count} video${count === 1 ? '' : 's'} (not synced yet)`;
+    latestSavedCount = data.savedCount || 0;
+    latestLastSyncedAt = data.lastSyncedAt || null;
+    const lastSyncLabel = latestLastSyncedAt
+      ? TranslateQueue.relativeTime(latestLastSyncedAt) || 'vừa xong'
+      : '—';
+    syncStatusText.innerHTML = `Thư viện Cloud: <strong>${latestSavedCount}</strong> video · Lần cuối: ${escapeHtml(lastSyncLabel)}`;
+    renderSyncBanner();
 
     renderSecretsBackend(data.secretsBackend);
     if (data.migratedKeys) {
@@ -1646,50 +1829,110 @@ testAiBtn.addEventListener('click', async () => {
 bannerConnectBtn.addEventListener('click', () => handleConnectDrive(bannerConnectBtn));
 connectDriveBtn.addEventListener('click', () => handleConnectDrive(connectDriveBtn));
 
-syncDriveBtn.addEventListener('click', async () => {
+function closeSyncMoreMenu() {
+  if (!syncMoreMenu || !syncMoreBtn) return;
+  syncMoreMenu.classList.add('hidden');
+  syncMoreBtn.classList.remove('is-open');
+  syncMoreBtn.setAttribute('aria-expanded', 'false');
+}
+
+const sortToggleBtn = toolbarSortWrap?.querySelector('[data-sort-toggle]') || null;
+function setSortMenuOpen(open) {
+  if (!toolbarSortWrap) return;
+  toolbarSortWrap.classList.toggle('open', open);
+  sortToggleBtn?.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+async function runSyncDrive() {
+  if (!syncDriveBtn || syncDriveBtn.disabled) return;
   syncDriveBtn.disabled = true;
-  syncDriveBtn.textContent = 'Syncing...';
+  syncDriveBtn.textContent = 'Đang đồng bộ…';
+  syncErrorText = '';
+  syncProgressState = { done: 0, total: 0 };
+  renderSyncBanner();
   try {
     await invoke('sync_cloud_ids');
+    syncProgressState = null;
     await loadState();
   } catch (err) {
-    syncStatusText.textContent = `Sync failed: ${err}`;
+    syncProgressState = null;
+    syncErrorText = `Đồng bộ thất bại: ${err}`;
+    renderSyncBanner();
   } finally {
-    syncDriveBtn.disabled = false;
-    syncDriveBtn.textContent = '↻ Sync Drive';
+    syncDriveBtn.disabled = !latestHasRemote;
+    syncDriveBtn.textContent = '↻ Đồng bộ';
   }
-});
+}
 
-backupSubsBtn.addEventListener('click', async () => {
+async function runBackupSubs() {
+  closeSyncMoreMenu();
+  if (!backupSubsBtn || backupSubsBtn.disabled) return;
   backupSubsBtn.disabled = true;
-  backupSubsBtn.textContent = 'Backing up...';
   try {
     const count = await invoke('backup_subtitles_cloud');
     activityHint.classList.remove('hidden');
-    activityHint.textContent = `Backed up ${count} subtitle file(s) to Google Drive (_ytcs_subtitles).`;
+    activityHint.textContent = `Đã sao lưu ${count} tệp phụ đề lên Google Drive (_ytcs_subtitles).`;
   } catch (err) {
     activityHint.classList.remove('hidden');
-    activityHint.textContent = `Backup failed: ${err}`;
+    activityHint.textContent = `Sao lưu thất bại: ${err}`;
   } finally {
-    backupSubsBtn.disabled = false;
-    backupSubsBtn.textContent = '↑ Backup Subs';
+    backupSubsBtn.disabled = !latestHasRemote;
   }
-});
+}
 
-restoreSubsBtn.addEventListener('click', async () => {
+async function runRestoreSubs() {
+  closeSyncMoreMenu();
+  if (!restoreSubsBtn || restoreSubsBtn.disabled) return;
   restoreSubsBtn.disabled = true;
-  restoreSubsBtn.textContent = 'Restoring...';
   try {
     const total = await invoke('restore_subtitles_cloud');
     activityHint.classList.remove('hidden');
-    activityHint.textContent = `Restored subtitles from Drive (${total} cached locally).`;
+    activityHint.textContent = `Đã khôi phục phụ đề từ Drive (${total} tệp cục bộ).`;
     await loadState();
   } catch (err) {
     activityHint.classList.remove('hidden');
-    activityHint.textContent = `Restore failed: ${err}`;
+    activityHint.textContent = `Khôi phục thất bại: ${err}`;
   } finally {
-    restoreSubsBtn.disabled = false;
-    restoreSubsBtn.textContent = '↓ Restore Subs';
+    restoreSubsBtn.disabled = !latestHasRemote;
+  }
+}
+
+syncDriveBtn?.addEventListener('click', runSyncDrive);
+backupSubsBtn?.addEventListener('click', runBackupSubs);
+restoreSubsBtn?.addEventListener('click', runRestoreSubs);
+
+syncMoreBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!syncMoreMenu) return;
+  const willOpen = syncMoreMenu.classList.contains('hidden');
+  syncMoreMenu.classList.toggle('hidden', !willOpen);
+  syncMoreBtn.classList.toggle('is-open', willOpen);
+  syncMoreBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+});
+
+openSubFolderMenuBtn?.addEventListener('click', async () => {
+  closeSyncMoreMenu();
+  try {
+    await invoke('open_subtitles_folder');
+  } catch (err) {
+    activityHint.classList.remove('hidden');
+    activityHint.textContent = `Không thể mở thư mục sub: ${err}`;
+  }
+});
+
+toolbarSortWrap?.addEventListener('click', (e) => {
+  const sortToggle = e.target.closest('[data-sort-toggle]');
+  if (sortToggle) {
+    e.stopPropagation();
+    setSortMenuOpen(!toolbarSortWrap.classList.contains('open'));
+    return;
+  }
+  const sortOption = e.target.closest('[data-sort]');
+  if (sortOption) {
+    activitySort = sortOption.getAttribute('data-sort') || 'newest';
+    setSortMenuOpen(false);
+    renderJobs(latestJobs, latestTranslations);
+    sortToggleBtn?.focus();
   }
 });
 
@@ -1822,6 +2065,14 @@ jobsList.addEventListener('click', async (e) => {
     await openOcrReview(reviewButton.dataset.ocrReview, initialState ? { initialState } : undefined);
     return;
   }
+  if (target.closest('[data-empty-sync]')) {
+    await runSyncDrive();
+    return;
+  }
+  if (target.closest('[data-empty-restore]')) {
+    await runRestoreSubs();
+    return;
+  }
   const openSubFolderBtn = target.closest('[data-open-sub-folder]');
   if (openSubFolderBtn) {
     try {
@@ -1923,12 +2174,31 @@ jobsList.addEventListener('click', async (e) => {
   }
 });
 
+syncBannerSlot?.addEventListener('click', (e) => {
+  if (e.target.closest('[data-empty-sync]')) runSyncDrive();
+});
+
 document.addEventListener('click', (e) => {
   if (!e.target.closest('.export-dropdown')) {
     jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
   }
   if (!e.target.closest('[data-sort-wrap]')) {
     jobsList.querySelectorAll('[data-sort-wrap].open').forEach((el) => el.classList.remove('open'));
+    setSortMenuOpen(false);
+  }
+  if (!e.target.closest('#syncMoreBtn') && !e.target.closest('#syncMoreMenu')) {
+    closeSyncMoreMenu();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    const focusInSyncMenu = Boolean(syncMoreMenu && syncMoreMenu.contains(document.activeElement));
+    const focusInSortMenu = Boolean(toolbarSortWrap && toolbarSortWrap.contains(document.activeElement));
+    closeSyncMoreMenu();
+    setSortMenuOpen(false);
+    if (focusInSyncMenu) syncMoreBtn?.focus();
+    else if (focusInSortMenu) sortToggleBtn?.focus();
   }
 });
 
@@ -1958,29 +2228,29 @@ supportModal.addEventListener('click', (e) => {
 async function runUpdateCheck(silent = true) {
   if (!silent) {
     checkUpdateBtn.disabled = true;
-    checkUpdateBtn.textContent = 'Checking...';
+    checkUpdateBtn.textContent = 'Đang kiểm tra…';
   }
   try {
     const info = await invoke('check_app_update');
     if (info && info.version) {
-      updateTitle.textContent = `Update available: v${info.version}`;
-      updateSub.textContent = (info.body || 'Click Update & Restart to install automatically.').split('\n')[0].slice(0, 80);
+      updateTitle.textContent = `Có bản cập nhật mới: v${info.version}`;
+      updateSub.textContent = (info.body || 'Bấm Cập nhật & Khởi động lại để cài đặt tự động.').split('\n')[0].slice(0, 80);
       updateBanner.classList.remove('hidden');
     } else if (!silent) {
-      checkUpdateBtn.textContent = 'Up to date ✓';
-      setTimeout(() => { checkUpdateBtn.textContent = '↻ Updates'; }, 2500);
+      checkUpdateBtn.textContent = 'Đã mới nhất ✓';
+      setTimeout(() => { checkUpdateBtn.textContent = '↻ Cập nhật'; }, 2500);
     }
   } catch (err) {
     if (!silent) {
-      updateTitle.textContent = 'Update check failed';
+      updateTitle.textContent = 'Kiểm tra cập nhật thất bại';
       updateSub.textContent = String(err).slice(0, 90);
       updateBanner.classList.remove('hidden');
     }
   } finally {
     if (!silent) {
       checkUpdateBtn.disabled = false;
-      if (checkUpdateBtn.textContent === 'Checking...') {
-        checkUpdateBtn.textContent = '↻ Updates';
+      if (checkUpdateBtn.textContent === 'Đang kiểm tra…') {
+        checkUpdateBtn.textContent = '↻ Cập nhật';
       }
     }
   }
@@ -1989,15 +2259,24 @@ async function runUpdateCheck(silent = true) {
 checkUpdateBtn.addEventListener('click', () => runUpdateCheck(false));
 installUpdateBtn.addEventListener('click', async () => {
   installUpdateBtn.disabled = true;
-  installUpdateBtn.textContent = 'Updating...';
+  installUpdateBtn.textContent = 'Đang cập nhật…';
   try {
     await invoke('install_app_update');
   } catch (err) {
     installUpdateBtn.disabled = false;
-    installUpdateBtn.textContent = 'Update & Restart';
-    updateSub.textContent = `Update failed: ${err}`;
+    installUpdateBtn.textContent = 'Cập nhật & Khởi động lại';
+    updateSub.textContent = `Cập nhật thất bại: ${err}`;
   }
 });
+
+if (window.__TAURI__?.event?.listen) {
+  window.__TAURI__.event.listen('cloud-sync-progress', (event) => {
+    const payload = event && event.payload;
+    if (!payload) return;
+    syncProgressState = { done: payload.done || 0, total: payload.total || 0 };
+    renderSyncBanner();
+  });
+}
 
 setTimeout(() => runUpdateCheck(true), 3500);
 

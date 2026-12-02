@@ -11,6 +11,15 @@
         ],
         "createdAt": "2026-12-01T19:21:59.081Z",
         "reason": "live job-progress indicator (app.js renderJobs pulse-dot shown only for ACTIVE_STATUSES jobs/translations) — rule's live-data carve-out; pre-existing YTCL-44 mockup / YTCL-48 progress UI, not this diff"
+      },
+      {
+        "rule": "broken-image",
+        "value": "*",
+        "files": [
+          "desktop/ui/index.html"
+        ],
+        "createdAt": "2026-12-02T07:44:02.583Z",
+        "reason": "Verified false positive 2026-12-02: momo-qr.png exists in desktop/ui; ocrZoomImage src is set at runtime by OCR zoom (hidden overlay), pre-existing pattern"
       }
     ]
   }

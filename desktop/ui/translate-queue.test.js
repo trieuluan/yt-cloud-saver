@@ -36,6 +36,19 @@ assert.deepEqual(groups.find((g) => g.key === 'queued').items.map((j) => j.id), 
 
 assert.equal(TranslateQueue.queuedCount([job(), job({ id: 'q', status: 'queued' })]), 1);
 assert.equal(TranslateQueue.queuePosition(job({ id: 'q', status: 'queued' }), [job(), job({ id: 'q', status: 'queued' })]), 2);
+// Global FIFO pool: cloud jobs also advance the position
+assert.equal(
+  TranslateQueue.queuePosition(
+    job({ id: 'q2', status: 'queued', createdAt: '2026-11-29T10:00:00Z' }),
+    [
+      job({ id: 'r1', status: 'downloading' }),
+      job({ id: 'r2', kind: 'cloud', status: 'uploading' }),
+      job({ id: 'q1', status: 'queued', createdAt: '2026-11-29T09:30:00Z' }),
+      job({ id: 'q2', status: 'queued', createdAt: '2026-11-29T10:00:00Z' }),
+    ],
+  ),
+  4,
+);
 
 assert.equal(TranslateQueue.relativeTime('2026-11-29T09:59:55Z', Date.parse('2026-11-29T10:00:00Z')), 'vừa xong');
 assert.equal(TranslateQueue.relativeTime('2026-11-29T09:57:00Z', Date.parse('2026-11-29T10:00:00Z')), '3 phút trước');
@@ -54,3 +67,40 @@ assert.deepEqual(TranslateQueue.progressInfo(job({ progress: 0 })), { hasPct: fa
 assert.deepEqual(TranslateQueue.progressInfo(job({ progress: 33 })), { hasPct: true, pct: 33 });
 assert.equal(TranslateQueue.sortLabel('name-asc'), 'Tên A–Z');
 assert.equal(TranslateQueue.sortLabel('missing'), 'Mới nhất trước');
+
+// U1: stageCode i18n + legacy fallback + done translate never keeps batch text
+assert.equal(TranslateQueue.translateStageText(job({ kind: 'cloud', stageCode: 'uploading', stageText: 'Uploading...' })), 'Đang tải lên Drive…');
+assert.equal(TranslateQueue.translateStageText(job({ kind: 'cloud', stageCode: 'saved', stageText: 'Saved to Drive' })), 'Đã lưu lên Drive');
+assert.equal(TranslateQueue.translateStageText(job({ kind: 'cloud', stageCode: undefined, stageText: 'Downloading video...' })), 'Đang tải video…');
+assert.equal(TranslateQueue.translateStageText(job({ kind: 'cloud', stageCode: undefined, stageText: 'Queued...' })), 'Đang chờ trong hàng đợi');
+assert.equal(TranslateQueue.translateStageText(job({ kind: 'translate', status: 'downloading', stageCode: undefined, stageText: 'Translating batch 2/5 (60%)' })), 'Đang dịch đoạn 2/5 (60%)');
+assert.equal(TranslateQueue.translateStageText(job({ kind: 'translate', status: 'done', stageCode: 'translate_done', stageText: 'Translating batch 5/5 (100%)' })), '');
+assert.equal(TranslateQueue.translateStageText(job({ kind: 'translate', status: 'done', stageCode: undefined, stageText: 'Translating batch 2/5 (60%)' })), '');
+assert.equal(TranslateQueue.translateStageText(job({ kind: 'translate', status: 'done', stageText: 'Translating batch 2/5 (60%)' }), { lineCount: 42 }), 'Đã dịch 42 dòng');
+assert.equal(TranslateQueue.translateStageText(job({ kind: 'translate', status: 'done', stageText: 'Translating batch 2/5 (60%)', lineCount: 7 })), 'Đã dịch 7 dòng');
+
+// U1 follow-up: terminal jobs never show stale live progress; live progress outranks stale stageCode
+assert.equal(TranslateQueue.translateStageText(job({ kind: 'translate', status: 'error', stageText: 'Translating batch 2/5 (60%)' })), 'Thất bại');
+assert.equal(TranslateQueue.translateStageText(job({ kind: 'cloud', status: 'cancelled', stageCode: 'uploading', stageText: 'Uploading...' })), 'Đã huỷ');
+assert.equal(TranslateQueue.translateStageText(job({ kind: 'translate', status: 'downloading', stageCode: 'translate_start', stageText: 'Translating chunk 2/5 (40%)' })), 'Đang dịch đoạn 2/5 (40%)');
+assert.equal(TranslateQueue.translateStageText(job({ kind: 'translate', status: 'downloading', stageCode: 'translate_start', stageText: 'Translating OCR segment 3/10 (30%)...' })), 'Đang dịch đoạn 3/10 (30%)');
+
+// U1: filterCounts & tierJobs
+const mixedJobs = [
+  job({ id: 'c1', kind: 'cloud', status: 'downloading', updatedAt: '2026-11-29T12:00:00Z' }),
+  job({ id: 'c2', kind: 'cloud', status: 'queued', updatedAt: '2026-11-29T11:00:00Z' }),
+  job({ id: 'c3', kind: 'cloud', status: 'done', updatedAt: '2026-11-29T10:00:00Z' }),
+  job({ id: 't1', kind: 'translate', videoId: 'v1', status: 'done', updatedAt: '2026-11-29T09:00:00Z' }),
+  job({ id: 't2', kind: 'translate', videoId: 'v2', status: 'error', updatedAt: '2026-11-29T08:00:00Z' }),
+];
+const subs = [{ fileName: 'v1.json', videoId: 'v1', title: 'Sub 1' }];
+assert.deepEqual(TranslateQueue.filterCounts(mixedJobs, subs, 42), {
+  all: 5, // 3 cloud + 1 visible translate (t2) + 1 sub (v1 dedupes t1)
+  cloud: 3,
+  translate: 2,
+  library: 42,
+});
+const tiered = TranslateQueue.tierJobs(mixedJobs, 'newest');
+assert.deepEqual(tiered.active.map((j) => j.id), ['c1']);
+assert.deepEqual(tiered.queuedAndError.map((j) => j.id), ['c2', 't2']);
+assert.deepEqual(tiered.done.map((j) => j.id), ['c3', 't1']);
