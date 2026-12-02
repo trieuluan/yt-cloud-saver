@@ -100,6 +100,41 @@ assert.deepEqual(TranslateQueue.filterCounts(mixedJobs, subs, 42), {
   translate: 2,
   library: 42,
 });
+
+// U2: cloudPhaseInfo — 2-phase progress, 0% (no fake 8%), retry, errorPhase, cancelled, done
+assert.deepEqual(
+  TranslateQueue.cloudPhaseInfo(job({ kind: 'cloud', status: 'downloading', phase: 'download', step: '1/2', phaseProgress: 0, progress: 0 })),
+  { phase: 'download', stepNum: 1, stepLabel: 'Bước 1/2', pct: 0, retrying: false, errorPhase: 'download' },
+);
+assert.deepEqual(
+  TranslateQueue.cloudPhaseInfo(job({ kind: 'cloud', status: 'downloading', phase: 'download', step: '1/2', phaseProgress: 48, progress: 24 })),
+  { phase: 'download', stepNum: 1, stepLabel: 'Bước 1/2', pct: 48, retrying: false, errorPhase: 'download' },
+);
+assert.deepEqual(
+  TranslateQueue.cloudPhaseInfo(job({ kind: 'cloud', status: 'uploading', phase: 'upload', step: '2/2', phaseProgress: 82, progress: 91 })),
+  { phase: 'upload', stepNum: 2, stepLabel: 'Bước 2/2', pct: 82, retrying: false, errorPhase: 'upload' },
+);
+assert.deepEqual(
+  TranslateQueue.cloudPhaseInfo(job({ kind: 'cloud', status: 'uploading', phase: 'upload', step: '2/2', phaseProgress: 61, retrying: true })),
+  { phase: 'upload', stepNum: 2, stepLabel: 'Bước 2/2', pct: 61, retrying: true, errorPhase: 'upload' },
+);
+assert.deepEqual(
+  TranslateQueue.cloudPhaseInfo(job({ kind: 'cloud', status: 'error', errorPhase: 'download', phaseProgress: 22 })),
+  { phase: 'download', stepNum: 1, stepLabel: 'Bước 1/2', pct: 22, retrying: false, errorPhase: 'download' },
+);
+assert.deepEqual(
+  TranslateQueue.cloudPhaseInfo(job({ kind: 'cloud', status: 'error', errorPhase: 'upload', phaseProgress: 61 })),
+  { phase: 'upload', stepNum: 2, stepLabel: 'Bước 2/2', pct: 61, retrying: false, errorPhase: 'upload' },
+);
+assert.deepEqual(
+  TranslateQueue.cloudPhaseInfo(job({ kind: 'cloud', status: 'cancelled', phase: 'download', step: '1/2', phaseProgress: 35 })),
+  { phase: 'download', stepNum: 1, stepLabel: 'Bước 1/2', pct: 35, retrying: false, errorPhase: 'download' },
+);
+assert.deepEqual(
+  TranslateQueue.cloudPhaseInfo(job({ kind: 'cloud', status: 'done', phaseProgress: 100 })),
+  { phase: 'download', stepNum: 1, stepLabel: 'Bước 1/2', pct: 100, retrying: false, errorPhase: 'download' },
+);
+
 const tiered = TranslateQueue.tierJobs(mixedJobs, 'newest');
 assert.deepEqual(tiered.active.map((j) => j.id), ['c1']);
 assert.deepEqual(tiered.queuedAndError.map((j) => j.id), ['c2', 't2']);

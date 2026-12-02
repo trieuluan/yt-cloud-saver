@@ -142,6 +142,37 @@ const TranslateQueue = (() => {
     return { hasPct: false, pct: 0 };
   };
 
+  const cloudPhaseInfo = (job) => {
+    const j = job || {};
+    const status = String(j.status || '').toLowerCase();
+    const rawPhase = String(j.phase || '').toLowerCase();
+    const rawErrPhase = String(j.errorPhase || '').toLowerCase();
+    const rawStep = String(j.step || '').trim();
+    const isUpload = status === 'uploading'
+      || rawErrPhase === 'upload'
+      || rawPhase === 'upload'
+      || rawStep === '2/2';
+    const phase = isUpload ? 'upload' : 'download';
+    const stepNum = isUpload ? 2 : 1;
+    const stepLabel = isUpload ? 'Bước 2/2' : 'Bước 1/2';
+
+    let pct = 0;
+    if (status === 'done') {
+      pct = 100;
+    } else if (status !== 'queued') {
+      const hasPhasePct = j.phaseProgress !== undefined && j.phaseProgress !== null && Number.isFinite(Number(j.phaseProgress));
+      const rawPct = hasPhasePct ? Number(j.phaseProgress) : Number(j.progress);
+      pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, Math.round(rawPct))) : 0;
+    }
+
+    const retrying = Boolean(j.retrying) || String(j.stageCode || '').toLowerCase() === 'retrying';
+    const errorPhase = rawErrPhase === 'upload' || (rawErrPhase !== 'download' && phase === 'upload')
+      ? 'upload'
+      : 'download';
+
+    return { phase, stepNum, stepLabel, pct, retrying, errorPhase };
+  };
+
   const STAGE_CODE_LABELS = {
     queued: 'Đang chờ trong hàng đợi',
     starting: 'Đang khởi tạo…',
@@ -251,6 +282,7 @@ const TranslateQueue = (() => {
     retryReason,
     parseStep,
     progressInfo,
+    cloudPhaseInfo,
     sortLabel,
     translateStageText,
     filterCounts,

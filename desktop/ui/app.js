@@ -191,6 +191,43 @@ let syncProgressState = null;
 let syncErrorText = '';
 const retryPending = new Set();
 const retryErrors = new Map();
+const cloudPhaseHighWater = new Map();
+
+function monotonicCloudPct(job, info) {
+  const isRunning = job.status === 'downloading' || job.status === 'uploading';
+  if (!isRunning) {
+    cloudPhaseHighWater.delete(job.id);
+    return info.pct;
+  }
+  const prev = cloudPhaseHighWater.get(job.id);
+  const pct = prev && prev.phase === info.phase ? Math.max(prev.pct, info.pct) : info.pct;
+  cloudPhaseHighWater.set(job.id, { phase: info.phase, pct });
+  return pct;
+}
+
+function renderCloudMoreMenu(job, isOpen = false) {
+  const youtubeUrl = job.url || (job.videoId ? `https://youtu.be/${job.videoId}` : '');
+  const driveUrl = job.driveUrl || '';
+  return `
+    <div class="export-dropdown${isOpen ? ' open' : ''}" data-kind="cloud-more" data-file="${escapeHtml(job.id)}">
+      <button class="icon-more-btn" type="button" data-export-toggle aria-label="Thêm thao tác cho ${escapeHtml(job.title || job.url || 'tác vụ')}">⋯</button>
+      <div class="export-menu cloud-more-menu">
+        ${
+          driveUrl
+            ? `<a class="export-option" href="${escapeHtml(driveUrl)}" target="_blank" rel="noopener noreferrer">↗ Mở trên Drive</a>`
+            : '<button class="export-option" type="button" disabled title="Chưa có liên kết Drive">↗ Mở trên Drive</button>'
+        }
+        ${
+          youtubeUrl
+            ? `<a class="export-option" href="${escapeHtml(youtubeUrl)}" target="_blank" rel="noopener noreferrer">↗ Mở trên YouTube</a>`
+            : '<button class="export-option" type="button" disabled>↗ Mở trên YouTube</button>'
+        }
+        <div class="menu-sep"></div>
+        <button class="export-option danger" type="button" data-delete="${escapeHtml(job.id)}">Xoá</button>
+      </div>
+    </div>
+  `;
+}
 
 const WHISPER_SIZES = {
   tiny: '75 MB',
@@ -651,43 +688,150 @@ function renderEmptyCardHtml(filter) {
   `;
 }
 
-function renderCloudJobCardHtml(job) {
+function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile = null) {
+  const info = TranslateQueue.cloudPhaseInfo(job);
+  const pct = monotonicCloudPct(job, info);
   const isRunning = job.status === 'downloading' || job.status === 'uploading';
   const isQueued = job.status === 'queued';
-  const isActive = ACTIVE_STATUSES.has(job.status);
-  const isRetryable = job.status === 'error' || job.status === 'cancelled';
-  const pct = job.status === 'done' ? 100 : isQueued ? 0 : (job.progress || 0);
-  const actionBtn = isActive
-    ? `<button class="btn-ghost btn-xs" data-cancel="${escapeHtml(job.id)}">Huỷ</button>`
-    : isRetryable
-      ? `<div class="btn-group"><button class="btn-primary btn-xs" data-retry="${escapeHtml(job.id)}">↻ Thử lại</button><button class="btn-ghost btn-xs" data-delete="${escapeHtml(job.id)}">Xoá</button></div>`
-      : `<button class="btn-ghost btn-xs" data-delete="${escapeHtml(job.id)}">Xoá</button>`;
-  const badge = '<span class="kind-pill kind-cloud">Cloud</span>';
-  const barCls = [
-    job.status === 'done' ? 'done' : isRetryable ? 'error' : '',
-    isRunning ? 'active' : '',
-  ]
-    .filter(Boolean)
-    .join(' ');
-  const visualPct = isRunning ? Math.max(pct, 8) : pct;
-  const pulseDot = isRunning ? '<span class="pulse-dot"></span>' : '';
-  const stageLabel = TranslateQueue.translateStageText(job);
-  const metaParts = [stageLabel, job.remote || ''].filter(Boolean).map(escapeHtml).join(' · ');
+  const isDone = job.status === 'done';
+  const isError = job.status === 'error';
+  const isCancelled = job.status === 'cancelled';
+  const isMoreOpen = openDropdownKind === 'cloud-more' && openDropdownFile === job.id;
+  const title = job.title || job.url || 'Video Cloud';
+  const relTime = TranslateQueue.relativeTime(job.updatedAt || job.createdAt);
+
+  if (isDone) {
+    const doneMeta = job.sizeText ? ` · ${escapeHtml(job.sizeText)}` : '';
+    return `
+      <div class="job-item cloud-card cloud-done">
+        <div class="cloud-done-row">
+          <span class="cloud-pill cloud-pill-done">✓ Hoàn tất</span>
+          <span class="cloud-done-title" title="${escapeHtml(title)}">${escapeHtml(title)}${doneMeta}</span>
+          ${renderCloudMoreMenu(job, isMoreOpen)}
+        </div>
+      </div>
+    `;
+  }
+
+  if (isError) {
+    const isUploadErr = info.errorPhase === 'upload';
+    const errPill = isUploadErr ? 'Lỗi upload · Bước 2/2' : 'Lỗi tải · Bước 1/2';
+    const errPrefix = isUploadErr ? 'Đã tải xong ✓ · ' : '';
+    const errDetail = escapeHtml(retryErrors.get(job.id) || job.error || 'Thất bại');
+    const timeSuffix = relTime ? ` · ${escapeHtml(relTime)}` : '';
+    return `
+      <div class="job-item cloud-card cloud-error">
+        <div class="job-top">
+          <div class="cloud-head-main">
+            <span class="cloud-pill cloud-pill-err">${errPill}</span>
+            <span class="job-title-text" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+          </div>
+          <div class="btn-group">
+            <button class="btn-primary btn-xs" type="button" data-retry="${escapeHtml(job.id)}">↻ Thử lại</button>
+            ${renderCloudMoreMenu(job, isMoreOpen)}
+          </div>
+        </div>
+        <div class="cloud-meta cloud-meta-err">${errPrefix}${errDetail}${timeSuffix}</div>
+      </div>
+    `;
+  }
+
+  if (isCancelled) {
+    const timeSuffix = relTime ? ` · ${escapeHtml(relTime)}` : '';
+    return `
+      <div class="job-item cloud-card cloud-cancelled">
+        <div class="job-top">
+          <div class="cloud-head-main">
+            <span class="cloud-pill cloud-pill-cancel">Đã huỷ</span>
+            <span class="job-title-text" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+          </div>
+          <div class="btn-group">
+            <button class="btn-ghost btn-xs" type="button" data-retry="${escapeHtml(job.id)}">↻ Chạy lại</button>
+            ${renderCloudMoreMenu(job, isMoreOpen)}
+          </div>
+        </div>
+        <div class="cloud-meta">Đã dừng ở ${info.stepLabel} · ${pct}%${timeSuffix}</div>
+      </div>
+    `;
+  }
+
+  if (isQueued) {
+    return `
+      <div class="job-item cloud-card cloud-queued">
+        <div class="job-top">
+          <div class="cloud-head-main">
+            <span class="cloud-pill cloud-pill-queue">Đang chờ</span>
+            <span class="job-title-text" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+          </div>
+          <button class="btn-ghost btn-xs" type="button" data-cancel="${escapeHtml(job.id)}">Huỷ</button>
+        </div>
+        <div class="cloud-meta">Đang chờ trong hàng đợi${job.remote ? ` · ${escapeHtml(job.remote)}` : ''}</div>
+      </div>
+    `;
+  }
+
+  // Active 2-phase card (downloading | uploading | retrying)
+  const isUpload = info.phase === 'upload';
+  const cardCls = info.retrying
+    ? 'cloud-retrying'
+    : isUpload
+      ? 'cloud-phase-upload'
+      : 'cloud-phase-download';
+  const pillCls = info.retrying
+    ? 'cloud-pill-retry'
+    : isUpload
+      ? 'cloud-pill-ul'
+      : 'cloud-pill-dl';
+  const pillText = info.retrying
+    ? `Đang thử lại… · ${info.stepLabel}`
+    : isUpload
+      ? 'Đang upload · Bước 2/2'
+      : 'Đang tải · Bước 1/2';
+
+  const dotsHtml = isUpload
+    ? '<span class="cloud-dots"><span class="cloud-dot dot-done"></span><span class="cloud-dot dot-ul active"></span></span>'
+    : '<span class="cloud-dots"><span class="cloud-dot dot-dl active"></span><span class="cloud-dot dot-idle"></span></span>';
+
+  let metaText = '';
+  if (info.retrying) {
+    const rawStage = String(job.stageText || '').trim();
+    const isGenericStage = !rawStage || /^(?:uploading|downloading|retrying(?:\s+upload|\s+download)?)\.{0,3}$/i.test(rawStage);
+    metaText = isGenericStage
+      ? `Kết nối tạm ngắt, đang nối lại (giữ ${pct}%, không lùi %)`
+      : `${escapeHtml(rawStage)} (giữ ${pct}%, không lùi %)`;
+  } else if (isUpload) {
+    metaText = `Đã tải xong ✓ → Đang đẩy lên Drive${job.remote ? ` · ${escapeHtml(job.remote)}` : ''}`;
+  } else {
+    metaText = [job.quality, job.remote].filter(Boolean).map(escapeHtml).join(' · ') || 'Đang tải video…';
+  }
+
+  const seg1Html = isUpload
+    ? '<div class="cloud-bar-seg"><div class="cloud-bar-fill phase-done" style="width:100%"></div></div>'
+    : `<div class="cloud-bar-seg"><div class="cloud-bar-fill phase-dl active" style="width:${pct}%"></div></div>`;
+  const seg2Html = isUpload
+    ? `<div class="cloud-bar-seg"><div class="cloud-bar-fill phase-ul active" style="width:${pct}%"></div></div>`
+    : '<div class="cloud-bar-seg"><div class="cloud-bar-fill" style="width:0%"></div></div>';
+
+  const leftStat = job.sizeText
+    ? `${info.stepLabel} · ${escapeHtml(job.sizeText)} · ${pct}%`
+    : `${info.stepLabel} · ${pct}%`;
+  const rightStat = job.speedText ? escapeHtml(job.speedText) : '';
 
   return `
-    <div class="job-item">
+    <div class="job-item cloud-card ${cardCls}">
       <div class="job-top">
-        <div class="job-title">${badge}${escapeHtml(job.title || job.url)}</div>
-        ${actionBtn}
+        <div class="cloud-head-main">
+          <span class="cloud-pill ${pillCls}">${pillText}</span>
+          <span class="job-title-text" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+        </div>
+        <button class="btn-ghost btn-xs" type="button" data-cancel="${escapeHtml(job.id)}">Huỷ</button>
       </div>
-      <div class="job-meta">${pulseDot}${metaParts}</div>
-      ${job.error ? `<div class="job-error">${escapeHtml(job.error)}</div>` : ''}
-      ${isQueued ? '' : `<div class="bar"><div class="bar-fill ${barCls}" style="width:${visualPct}%"></div></div>`}
-      ${
-        job.sizeText || job.speedText
-          ? `<div class="job-stats"><span class="size-val">${escapeHtml(job.sizeText || '')}</span><span>${escapeHtml(job.speedText || '')}</span></div>`
-          : ''
-      }
+      <div class="cloud-meta">${dotsHtml}<span>${metaText}</span></div>
+      <div class="cloud-bars">${seg1Html}${seg2Html}</div>
+      <div class="job-stats">
+        <span class="cloud-stat-left">${leftStat}</span>
+        <span>${rightStat}</span>
+      </div>
     </div>
   `;
 }
@@ -749,7 +893,7 @@ function renderJobs(jobs = [], translations = []) {
   const tiered = TranslateQueue.tierJobs(visibleJobs, activitySort);
   const renderMixedJob = (job) => ((job.kind || 'cloud') === 'translate'
     ? renderTranslateCard(job, cachedItems, visibleJobs)
-    : renderCloudJobCardHtml(job));
+    : renderCloudJobCardHtml(job, openDropdownKind, openDropdownFile));
 
   const tier1Html = tiered.active.length
     ? `
@@ -780,10 +924,11 @@ function renderJobs(jobs = [], translations = []) {
     ? `
       <section class="tier-section">
         <div class="group-head">
-          <span class="group-title">Đã xong gần đây <span class="group-count">${doneCloudJobs.length}</span></span>
-          ${doneCloudJobs.length > 3 ? '<span class="group-meta">Hiển thị tối đa 3 mục gần nhất</span>' : ''}
+          <span class="group-title">Đã xong gần đây <span class="group-count">${visibleDoneCloud.length}</span></span>
+          <button class="btn-ghost btn-xs" type="button" data-clear-done-cloud>Xoá tất cả đã xong</button>
         </div>
-        ${visibleDoneCloud.map(renderCloudJobCardHtml).join('')}
+        ${visibleDoneCloud.map((job) => renderCloudJobCardHtml(job, openDropdownKind, openDropdownFile)).join('')}
+        <div class="done-cloud-foot">Hiển thị tối đa 3 mục gần nhất · Tự ẩn sau 24 giờ</div>
       </section>
     `
     : '';
@@ -2080,6 +2225,20 @@ jobsList.addEventListener('click', async (e) => {
     } catch (err) {
       activityHint.classList.remove('hidden');
       activityHint.textContent = `Cannot open folder: ${err}`;
+    }
+    return;
+  }
+  const clearDoneBtn = target.closest('[data-clear-done-cloud]');
+  if (clearDoneBtn) {
+    clearDoneBtn.disabled = true;
+    try {
+      await invoke('clear_done_cloud_jobs');
+      await loadState();
+    } catch (err) {
+      activityHint.classList.remove('hidden');
+      activityHint.textContent = `Không xoá được mục đã xong: ${err}`;
+    } finally {
+      clearDoneBtn.disabled = false;
     }
     return;
   }
