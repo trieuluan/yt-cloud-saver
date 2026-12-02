@@ -169,6 +169,11 @@ Live Dubbing (Edge TTS / VieNeu-TTS + Auto Multi-Voice) & Hardsub Cover / Sign B
 # Desktop App (Tauri v2)
 cd desktop/src-tauri && cargo run
 
+# Optional macOS signed dev build/run (avoids ad-hoc CDHash changes across rebuilds)
+# See docs/macos-signing-and-dmg.md for setup and GitHub Releases DMG signing notes
+./scripts/dev-mac-signed.sh --list-identities
+YTCS_DEV_SIGN_IDENTITY="<IDENTITY_NAME_OR_SHA1>" ./scripts/dev-mac-signed.sh
+
 # Package Chrome Extension ZIP
 ./scripts/package.sh
 

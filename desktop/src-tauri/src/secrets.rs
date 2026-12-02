@@ -23,8 +23,9 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
@@ -51,15 +52,334 @@ impl Backend {
     }
 }
 
-/// Session-only RAM cache — the last fallback. Never written to disk.
-static SESSION: LazyLock<Mutex<HashMap<String, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 /// Derived vault key, cached per process (function of machine identity only).
 static VAULT_KEY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
 
 /// Keyring availability probe, cached per process (keychain access won't flip mid-run).
 static KEYRING_OK: OnceLock<bool> = OnceLock::new();
+
+static CACHE: LazyLock<SecretCache> = LazyLock::new(SecretCache::new);
+static OS_KEYRING: OsKeyringBackend = OsKeyringBackend;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum StoreRead {
+    Found(String),
+    NotFound,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreWrite {
+    Ok,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreDelete {
+    Deleted,
+    Error,
+}
+
+pub(crate) trait KeyringBackend: Send + Sync {
+    fn is_available(&self) -> bool;
+    fn service_name(&self) -> String;
+    fn get_password(&self, id: &str) -> StoreRead;
+    fn set_password(&self, id: &str, value: &str) -> StoreWrite;
+    fn delete_credential(&self, id: &str) -> StoreDelete;
+}
+
+struct OsKeyringBackend;
+
+impl KeyringBackend for OsKeyringBackend {
+    fn is_available(&self) -> bool {
+        keyring_available()
+    }
+
+    fn service_name(&self) -> String {
+        keyring_service()
+    }
+
+    fn get_password(&self, id: &str) -> StoreRead {
+        match keyring_entry(id) {
+            Ok(entry) => match entry.get_password() {
+                Ok(v) if !v.is_empty() => StoreRead::Found(v),
+                Ok(_) | Err(keyring::Error::NoEntry) => StoreRead::NotFound,
+                Err(_) => StoreRead::Error,
+            },
+            Err(_) => StoreRead::Error,
+        }
+    }
+
+    fn set_password(&self, id: &str, value: &str) -> StoreWrite {
+        match keyring_entry(id) {
+            Ok(entry) if entry.set_password(value).is_ok() => StoreWrite::Ok,
+            _ => StoreWrite::Error,
+        }
+    }
+
+    fn delete_credential(&self, id: &str) -> StoreDelete {
+        match keyring_entry(id) {
+            Ok(entry) => match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => StoreDelete::Deleted,
+                Err(_) => StoreDelete::Error,
+            },
+            Err(_) => StoreDelete::Error,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    service: String,
+    data_dir: PathBuf,
+    id: String,
+}
+
+#[derive(Default)]
+struct CacheState {
+    entries: HashMap<CacheKey, Option<String>>,
+    versions: HashMap<CacheKey, u64>,
+}
+
+pub(crate) struct SecretCache {
+    state: RwLock<CacheState>,
+    in_flight: Mutex<HashMap<CacheKey, Arc<Mutex<()>>>>,
+    /// Session-only RAM fallback (isolated per SecretCache instance). Never written to disk.
+    session: Mutex<HashMap<String, String>>,
+}
+
+struct KeyLease<'a> {
+    cache: &'a SecretCache,
+    key: CacheKey,
+    mutex: Arc<Mutex<()>>,
+}
+
+impl Drop for KeyLease<'_> {
+    fn drop(&mut self) {
+        let mut map = self.cache.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&self.key) {
+            // Only remove when this lease and the map entry are the last two Arc references.
+            if Arc::ptr_eq(existing, &self.mutex) && Arc::strong_count(existing) == 2 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl SecretCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: RwLock::new(CacheState::default()),
+            in_flight: Mutex::new(HashMap::new()),
+            session: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn acquire_lease<'a>(&'a self, key: &CacheKey) -> KeyLease<'a> {
+        let mutex = {
+            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        KeyLease {
+            cache: self,
+            key: key.clone(),
+            mutex,
+        }
+    }
+
+    fn record_set(&self, key: &CacheKey, val: Option<String>) {
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let ver = st.versions.entry(key.clone()).or_insert(0);
+        *ver = ver.wrapping_add(1);
+        st.entries.insert(key.clone(), val);
+    }
+
+    fn invalidate(&self, key: &CacheKey) {
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let ver = st.versions.entry(key.clone()).or_insert(0);
+        *ver = ver.wrapping_add(1);
+        st.entries.remove(key);
+    }
+
+    fn get_with(
+        &self,
+        backend: &dyn KeyringBackend,
+        data_dir: &Path,
+        id: &str,
+    ) -> Option<String> {
+        if let Ok(v) = std::env::var(env_var_for(id)) {
+            if !v.trim().is_empty() {
+                return Some(v);
+            }
+        }
+        let key = CacheKey {
+            service: backend.service_name(),
+            data_dir: data_dir.to_path_buf(),
+            id: id.to_string(),
+        };
+        {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = st.entries.get(&key) {
+                return cached.clone();
+            }
+        }
+
+        let lease = self.acquire_lease(&key);
+        let _key_guard = lease.mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let start_ver = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = st.entries.get(&key) {
+                return cached.clone();
+            }
+            st.versions.get(&key).copied().unwrap_or(0)
+        };
+
+        let mut saw_backend_error = false;
+        let mut resolved: Option<String> = None;
+
+        if backend.is_available() {
+            match backend.get_password(id) {
+                StoreRead::Found(v) => resolved = Some(v),
+                StoreRead::NotFound => {}
+                StoreRead::Error => saw_backend_error = true,
+            }
+        }
+
+        if resolved.is_none() {
+            match vault_get_detailed(data_dir, id) {
+                StoreRead::Found(v) => resolved = Some(v),
+                StoreRead::NotFound => {}
+                StoreRead::Error => saw_backend_error = true,
+            }
+        }
+
+        if resolved.is_none() {
+            resolved = self
+                .session
+                .lock()
+                .ok()
+                .and_then(|m| m.get(id).cloned())
+                .filter(|v| !v.is_empty());
+        }
+
+        if !saw_backend_error {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let cur_ver = st.versions.get(&key).copied().unwrap_or(0);
+            if cur_ver == start_ver {
+                st.entries.insert(key, resolved.clone());
+            } else if let Some(newer) = st.entries.get(&key) {
+                return newer.clone();
+            }
+        }
+
+        resolved
+    }
+
+    fn set_with(
+        &self,
+        backend: &dyn KeyringBackend,
+        data_dir: &Path,
+        id: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err("refusing to store empty secret".to_string());
+        }
+        let key = CacheKey {
+            service: backend.service_name(),
+            data_dir: data_dir.to_path_buf(),
+            id: id.to_string(),
+        };
+        let lease = self.acquire_lease(&key);
+        let _key_guard = lease.mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let keyring_avail = backend.is_available();
+
+        if keyring_avail && backend.set_password(id, value) == StoreWrite::Ok {
+            let _ = vault_delete_detailed(data_dir, id);
+            if let Ok(mut m) = self.session.lock() {
+                m.remove(id);
+            }
+            self.record_set(&key, Some(value.to_string()));
+            return Ok(());
+        }
+
+        if vault_put(data_dir, id, value).is_ok() {
+            if let Ok(mut m) = self.session.lock() {
+                m.remove(id);
+            }
+            if keyring_avail {
+                self.invalidate(&key);
+            } else {
+                self.record_set(&key, Some(value.to_string()));
+            }
+            return Ok(());
+        }
+
+        if let Ok(mut m) = self.session.lock() {
+            m.insert(id.to_string(), value.to_string());
+            if keyring_avail {
+                self.invalidate(&key);
+            } else {
+                self.record_set(&key, Some(value.to_string()));
+            }
+            return Ok(());
+        }
+
+        Err("no secret backend available".to_string())
+    }
+
+    fn delete_with(
+        &self,
+        backend: &dyn KeyringBackend,
+        data_dir: &Path,
+        id: &str,
+    ) -> Result<(), String> {
+        let key = CacheKey {
+            service: backend.service_name(),
+            data_dir: data_dir.to_path_buf(),
+            id: id.to_string(),
+        };
+        let lease = self.acquire_lease(&key);
+        let _key_guard = lease.mutex.lock().unwrap_or_else(|e| e.into_inner());
+
+        let keyring_delete_ok = if backend.is_available() {
+            backend.delete_credential(id) == StoreDelete::Deleted
+        } else {
+            true
+        };
+        let vault_delete_ok = vault_delete_detailed(data_dir, id);
+        if let Ok(mut m) = self.session.lock() {
+            m.remove(id);
+        }
+        if keyring_delete_ok && vault_delete_ok {
+            self.record_set(&key, None);
+        } else {
+            // Do not keep a stale cached value and do not negative-cache None on backend error.
+            self.invalidate(&key);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OVERRIDE: std::cell::RefCell<Option<(Arc<SecretCache>, Arc<dyn KeyringBackend>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_active<R>(f: impl FnOnce(&SecretCache, &dyn KeyringBackend) -> R) -> R {
+    #[cfg(test)]
+    {
+        let override_pair = TEST_OVERRIDE.with(|cell| cell.borrow().clone());
+        if let Some((cache, backend)) = override_pair {
+            return f(&cache, backend.as_ref());
+        }
+    }
+    f(&CACHE, &OS_KEYRING)
+}
 
 pub fn env_var_for(id: &str) -> String {
     if id == "whisper/cloud" {
@@ -74,28 +394,7 @@ pub fn env_var_for(id: &str) -> String {
 }
 
 pub fn get(data_dir: &Path, id: &str) -> Option<String> {
-    if let Ok(v) = std::env::var(env_var_for(id)) {
-        if !v.trim().is_empty() {
-            return Some(v);
-        }
-    }
-    if keyring_available() {
-        if let Ok(entry) = keyring_entry(id) {
-            if let Ok(v) = entry.get_password() {
-                if !v.is_empty() {
-                    return Some(v);
-                }
-            }
-        }
-    }
-    if let Some(v) = vault_get(data_dir, id) {
-        return Some(v);
-    }
-    SESSION
-        .lock()
-        .ok()
-        .and_then(|m| m.get(id).cloned())
-        .filter(|v| !v.is_empty())
+    with_active(|cache, backend| cache.get_with(backend, data_dir, id))
 }
 
 pub fn has(data_dir: &Path, id: &str) -> bool {
@@ -103,51 +402,24 @@ pub fn has(data_dir: &Path, id: &str) -> bool {
 }
 
 pub fn set(data_dir: &Path, id: &str, value: &str) -> Result<(), String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Err("refusing to store empty secret".to_string());
-    }
-    if keyring_available() {
-        if let Ok(entry) = keyring_entry(id) {
-            if entry.set_password(value).is_ok() {
-                vault_delete(data_dir, id);
-                if let Ok(mut m) = SESSION.lock() {
-                    m.remove(id);
-                }
-                return Ok(());
-            }
-        }
-    }
-    if vault_put(data_dir, id, value).is_ok() {
-        return Ok(());
-    }
-    if let Ok(mut m) = SESSION.lock() {
-        m.insert(id.to_string(), value.to_string());
-        return Ok(());
-    }
-    Err("no secret backend available".to_string())
+    with_active(|cache, backend| cache.set_with(backend, data_dir, id, value))
 }
 
 pub fn delete(data_dir: &Path, id: &str) -> Result<(), String> {
-    if let Ok(entry) = keyring_entry(id) {
-        let _ = entry.delete_credential();
-    }
-    vault_delete(data_dir, id);
-    if let Ok(mut m) = SESSION.lock() {
-        m.remove(id);
-    }
-    Ok(())
+    with_active(|cache, backend| cache.delete_with(backend, data_dir, id))
 }
 
 /// Where a newly-set secret would land. UI uses this for the weak-backend warning.
 pub fn backend(_data_dir: &Path) -> Backend {
-    if keyring_available() {
-        Backend::Keyring
-    } else if vault_key().is_some() {
-        Backend::Vault
-    } else {
-        Backend::SessionOnly
-    }
+    with_active(|_cache, backend| {
+        if backend.is_available() {
+            Backend::Keyring
+        } else if vault_key().is_some() {
+            Backend::Vault
+        } else {
+            Backend::SessionOnly
+        }
+    })
 }
 
 // --- keyring ---------------------------------------------------------------
@@ -248,16 +520,27 @@ fn vault_path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join(VAULT_FILE)
 }
 
-fn vault_load(data_dir: &Path) -> Option<HashMap<String, String>> {
-    let key = vault_key()?;
-    let raw = fs::read(vault_path(data_dir)).ok()?;
+fn vault_load_detailed(data_dir: &Path) -> Result<Option<HashMap<String, String>>, ()> {
+    let Some(key) = vault_key() else {
+        return Ok(None);
+    };
+    let raw = match fs::read(vault_path(data_dir)) {
+        Ok(r) => r,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
     if raw.len() < VAULT_MAGIC.len() + 1 + 24 + 16 || &raw[..4] != VAULT_MAGIC {
-        return None;
+        return Err(());
     }
     let nonce = XNonce::from_slice(&raw[5..29]);
     let cipher = XChaCha20Poly1305::new(Key::from_slice(&key));
-    let plain = cipher.decrypt(nonce, &raw[29..]).ok()?;
-    serde_json::from_slice(&plain).ok()
+    let plain = cipher.decrypt(nonce, &raw[29..]).map_err(|_| ())?;
+    let map = serde_json::from_slice(&plain).map_err(|_| ())?;
+    Ok(Some(map))
+}
+
+fn vault_load(data_dir: &Path) -> Option<HashMap<String, String>> {
+    vault_load_detailed(data_dir).ok().flatten()
 }
 
 fn vault_store(data_dir: &Path, map: &HashMap<String, String>) -> Result<(), String> {
@@ -283,6 +566,18 @@ fn vault_store(data_dir: &Path, map: &HashMap<String, String>) -> Result<(), Str
     fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
+fn vault_get_detailed(data_dir: &Path, id: &str) -> StoreRead {
+    match vault_load_detailed(data_dir) {
+        Ok(Some(map)) => match map.get(id) {
+            Some(v) if !v.is_empty() => StoreRead::Found(v.clone()),
+            _ => StoreRead::NotFound,
+        },
+        Ok(None) => StoreRead::NotFound,
+        Err(()) => StoreRead::Error,
+    }
+}
+
+#[cfg(test)]
 fn vault_get(data_dir: &Path, id: &str) -> Option<String> {
     vault_load(data_dir)?.get(id).cloned().filter(|v| !v.is_empty())
 }
@@ -293,15 +588,26 @@ fn vault_put(data_dir: &Path, id: &str, value: &str) -> Result<(), String> {
     vault_store(data_dir, &map)
 }
 
-fn vault_delete(data_dir: &Path, id: &str) {
+fn vault_delete_detailed(data_dir: &Path, id: &str) -> bool {
     if vault_key().is_none() {
-        return;
+        return true;
     }
-    if let Some(mut map) = vault_load(data_dir) {
-        if map.remove(id).is_some() {
-            let _ = vault_store(data_dir, &map);
+    match vault_load_detailed(data_dir) {
+        Ok(None) => true,
+        Ok(Some(mut map)) => {
+            if map.remove(id).is_some() {
+                vault_store(data_dir, &map).is_ok()
+            } else {
+                true
+            }
         }
+        Err(()) => false,
     }
+}
+
+#[cfg(test)]
+fn vault_delete(data_dir: &Path, id: &str) {
+    let _ = vault_delete_detailed(data_dir, id);
 }
 
 /// Tests that touch the fixed `whisper/cloud` id share one keyring namespace; hold this to serialize them.
@@ -385,5 +691,414 @@ mod tests {
         assert_eq!(env_var_for("ai/openai"), "YTCS_API_KEY_OPENAI");
         assert_eq!(env_var_for("ai/my custom"), "YTCS_API_KEY_MY_CUSTOM");
         assert_eq!(env_var_for("whisper/cloud"), "YTCS_WHISPER_CLOUD_API_KEY");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    pub(crate) struct FakeKeyring {
+        available: AtomicBool,
+        service: String,
+        entries: Mutex<HashMap<String, String>>,
+        reads: AtomicUsize,
+        writes: AtomicUsize,
+        deletes: AtomicUsize,
+        fail_reads: AtomicUsize,
+        fail_writes: AtomicUsize,
+        fail_deletes: AtomicUsize,
+        read_delay: Mutex<Option<Duration>>,
+        on_read: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    }
+
+    impl FakeKeyring {
+        pub(crate) fn new() -> Self {
+            Self {
+                available: AtomicBool::new(true),
+                service: format!("com.louis.yt-cloud-saver-fake-{}", uuid::Uuid::new_v4()),
+                entries: Mutex::new(HashMap::new()),
+                reads: AtomicUsize::new(0),
+                writes: AtomicUsize::new(0),
+                deletes: AtomicUsize::new(0),
+                fail_reads: AtomicUsize::new(0),
+                fail_writes: AtomicUsize::new(0),
+                fail_deletes: AtomicUsize::new(0),
+                read_delay: Mutex::new(None),
+                on_read: Mutex::new(None),
+            }
+        }
+
+        pub(crate) fn seed(&self, id: &str, value: &str) {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), value.to_string());
+        }
+
+        pub(crate) fn set_read_delay(&self, d: Duration) {
+            *self.read_delay.lock().unwrap() = Some(d);
+        }
+
+        pub(crate) fn set_on_read(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+            *self.on_read.lock().unwrap() = Some(hook);
+        }
+
+        pub(crate) fn inject_read_errors(&self, count: usize) {
+            self.fail_reads.store(count, Ordering::SeqCst);
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn inject_write_errors(&self, count: usize) {
+            self.fail_writes.store(count, Ordering::SeqCst);
+        }
+
+        pub(crate) fn inject_delete_errors(&self, count: usize) {
+            self.fail_deletes.store(count, Ordering::SeqCst);
+        }
+
+        pub(crate) fn read_count(&self) -> usize {
+            self.reads.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn write_count(&self) -> usize {
+            self.writes.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn delete_count(&self) -> usize {
+            self.deletes.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn contains(&self, id: &str) -> bool {
+            self.entries.lock().unwrap().contains_key(id)
+        }
+
+        pub(crate) fn raw_value(&self, id: &str) -> Option<String> {
+            self.entries.lock().unwrap().get(id).cloned()
+        }
+    }
+
+    fn take_injected_error(counter: &AtomicUsize) -> bool {
+        let mut cur = counter.load(Ordering::SeqCst);
+        while cur > 0 {
+            match counter.compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+        false
+    }
+
+    impl KeyringBackend for FakeKeyring {
+        fn is_available(&self) -> bool {
+            self.available.load(Ordering::SeqCst)
+        }
+
+        fn service_name(&self) -> String {
+            self.service.clone()
+        }
+
+        fn get_password(&self, id: &str) -> StoreRead {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let hook = self.on_read.lock().unwrap().clone();
+            if let Some(h) = hook {
+                h();
+            }
+            let delay = *self.read_delay.lock().unwrap();
+            if let Some(d) = delay {
+                std::thread::sleep(d);
+            }
+            if take_injected_error(&self.fail_reads) {
+                return StoreRead::Error;
+            }
+            match self.entries.lock().unwrap().get(id) {
+                Some(v) if !v.is_empty() => StoreRead::Found(v.clone()),
+                _ => StoreRead::NotFound,
+            }
+        }
+
+        fn set_password(&self, id: &str, value: &str) -> StoreWrite {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            if take_injected_error(&self.fail_writes) {
+                return StoreWrite::Error;
+            }
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), value.to_string());
+            StoreWrite::Ok
+        }
+
+        fn delete_credential(&self, id: &str) -> StoreDelete {
+            self.deletes.fetch_add(1, Ordering::SeqCst);
+            if take_injected_error(&self.fail_deletes) {
+                return StoreDelete::Error;
+            }
+            self.entries.lock().unwrap().remove(id);
+            StoreDelete::Deleted
+        }
+    }
+
+    pub(crate) struct FakeBackendGuard {
+        prev: Option<(Arc<SecretCache>, Arc<dyn KeyringBackend>)>,
+    }
+
+    impl Drop for FakeBackendGuard {
+        fn drop(&mut self) {
+            let prev = self.prev.take();
+            TEST_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = prev;
+            });
+        }
+    }
+
+    pub(crate) fn install_fake_backend(fake: Arc<FakeKeyring>) -> FakeBackendGuard {
+        install_fake_backend_with_cache(Arc::new(SecretCache::new()), fake)
+    }
+
+    pub(crate) fn install_fake_backend_with_cache(
+        cache: Arc<SecretCache>,
+        fake: Arc<FakeKeyring>,
+    ) -> FakeBackendGuard {
+        let backend: Arc<dyn KeyringBackend> = fake;
+        let prev = TEST_OVERRIDE.with(|cell| cell.borrow_mut().replace((cache, backend)));
+        FakeBackendGuard { prev }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::time::Duration;
+    use test_support::{install_fake_backend, install_fake_backend_with_cache, FakeKeyring};
+
+    fn fake_dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ytcs-cache-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn cache_hits_reduce_reads_for_present_and_missing_keys() {
+        let fake = Arc::new(FakeKeyring::new());
+        fake.seed("ai/gemini", "fake-gemini-key");
+        let _guard = install_fake_backend(fake.clone());
+        let d = fake_dir();
+
+        for _ in 0..10 {
+            assert_eq!(get(&d, "ai/gemini").as_deref(), Some("fake-gemini-key"));
+        }
+        assert_eq!(fake.read_count(), 1);
+
+        for _ in 0..10 {
+            assert_eq!(get(&d, "ai/missing"), None);
+        }
+        assert_eq!(fake.read_count(), 2);
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn set_and_delete_keep_cache_consistent_without_stale_reads() {
+        let fake = Arc::new(FakeKeyring::new());
+        let _guard = install_fake_backend(fake.clone());
+        let d = fake_dir();
+
+        assert_eq!(get(&d, "ai/openai"), None);
+        assert_eq!(fake.read_count(), 1);
+
+        set(&d, "ai/openai", "fake-1").unwrap();
+        assert_eq!(get(&d, "ai/openai").as_deref(), Some("fake-1"));
+        assert_eq!(fake.read_count(), 1);
+
+        set(&d, "ai/openai", "fake-2").unwrap();
+        assert_eq!(get(&d, "ai/openai").as_deref(), Some("fake-2"));
+        assert_eq!(fake.read_count(), 1);
+
+        assert!(set(&d, "ai/openai", "   ").is_err());
+        assert_eq!(get(&d, "ai/openai").as_deref(), Some("fake-2"));
+
+        delete(&d, "ai/openai").unwrap();
+        assert_eq!(get(&d, "ai/openai"), None);
+        assert_eq!(fake.read_count(), 1);
+        assert_eq!(fake.write_count(), 2);
+        assert_eq!(fake.delete_count(), 1);
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn backend_error_is_not_cached_and_retries_next_call() {
+        let fake = Arc::new(FakeKeyring::new());
+        fake.seed("ai/gemini", "fake-recovered");
+        fake.inject_read_errors(2);
+        let _guard = install_fake_backend(fake.clone());
+        let d = fake_dir();
+
+        assert_eq!(get(&d, "ai/gemini"), None);
+        assert_eq!(fake.read_count(), 1);
+
+        assert_eq!(get(&d, "ai/gemini"), None);
+        assert_eq!(fake.read_count(), 2);
+
+        assert_eq!(get(&d, "ai/gemini").as_deref(), Some("fake-recovered"));
+        assert_eq!(fake.read_count(), 3);
+
+        // Now cached cleanly.
+        assert_eq!(get(&d, "ai/gemini").as_deref(), Some("fake-recovered"));
+        assert_eq!(fake.read_count(), 3);
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn delete_backend_error_invalidates_without_negative_caching() {
+        let fake = Arc::new(FakeKeyring::new());
+        fake.seed("ai/gemini", "fake-1");
+        fake.inject_delete_errors(1);
+        let _guard = install_fake_backend(fake.clone());
+        let d = fake_dir();
+
+        assert_eq!(get(&d, "ai/gemini").as_deref(), Some("fake-1"));
+        assert_eq!(fake.read_count(), 1);
+
+        delete(&d, "ai/gemini").unwrap();
+        // Backend delete failed so key still exists in backend; cache must invalidate, not cache None.
+        assert_eq!(get(&d, "ai/gemini").as_deref(), Some("fake-1"));
+        assert_eq!(fake.read_count(), 2);
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn env_override_always_wins_over_cached_value() {
+        let fake = Arc::new(FakeKeyring::new());
+        fake.seed("ai/envcachetest", "fake-backend");
+        let _guard = install_fake_backend(fake.clone());
+        let d = fake_dir();
+
+        assert_eq!(get(&d, "ai/envcachetest").as_deref(), Some("fake-backend"));
+        assert_eq!(fake.read_count(), 1);
+
+        std::env::set_var("YTCS_API_KEY_ENVCACHETEST", "fake-from-env");
+        assert_eq!(get(&d, "ai/envcachetest").as_deref(), Some("fake-from-env"));
+        std::env::remove_var("YTCS_API_KEY_ENVCACHETEST");
+
+        assert_eq!(get(&d, "ai/envcachetest").as_deref(), Some("fake-backend"));
+        assert_eq!(fake.read_count(), 1);
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn concurrent_cold_reads_coalesce_to_single_backend_read() {
+        let cache = Arc::new(SecretCache::new());
+        let fake = Arc::new(FakeKeyring::new());
+        fake.seed("ai/gemini", "fake-concurrent");
+        fake.set_read_delay(Duration::from_millis(30));
+        let d = fake_dir();
+
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = cache.clone();
+            let f = fake.clone();
+            let b = barrier.clone();
+            let dir = d.clone();
+            handles.push(std::thread::spawn(move || {
+                let _g = install_fake_backend_with_cache(c, f);
+                b.wait();
+                get(&dir, "ai/gemini")
+            }));
+        }
+
+        for h in handles {
+            assert_eq!(h.join().unwrap().as_deref(), Some("fake-concurrent"));
+        }
+        assert_eq!(fake.read_count(), 1);
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn concurrent_read_and_mutation_never_leaves_stale_cache() {
+        // Case 1: cold read races with set("fake-new")
+        {
+            let cache = Arc::new(SecretCache::new());
+            let fake = Arc::new(FakeKeyring::new());
+            fake.seed("ai/gemini", "fake-old");
+            fake.set_read_delay(Duration::from_millis(30));
+            let (tx, rx) = std::sync::mpsc::channel();
+            fake.set_on_read(Arc::new(move || {
+                let _ = tx.send(());
+            }));
+            let d = fake_dir();
+
+            let c_reader = cache.clone();
+            let f_reader = fake.clone();
+            let d_reader = d.clone();
+            let reader = std::thread::spawn(move || {
+                let _g = install_fake_backend_with_cache(c_reader, f_reader);
+                get(&d_reader, "ai/gemini")
+            });
+
+            rx.recv().unwrap();
+            let c_writer = cache.clone();
+            let f_writer = fake.clone();
+            let d_writer = d.clone();
+            let writer = std::thread::spawn(move || {
+                let _g = install_fake_backend_with_cache(c_writer, f_writer);
+                set(&d_writer, "ai/gemini", "fake-new").unwrap();
+            });
+
+            let _ = reader.join().unwrap();
+            writer.join().unwrap();
+
+            let _g = install_fake_backend_with_cache(cache, fake.clone());
+            assert_eq!(get(&d, "ai/gemini").as_deref(), Some("fake-new"));
+            assert_eq!(fake.raw_value("ai/gemini").as_deref(), Some("fake-new"));
+            let _ = fs::remove_dir_all(&d);
+        }
+
+        // Case 2: cold read races with delete()
+        {
+            let cache = Arc::new(SecretCache::new());
+            let fake = Arc::new(FakeKeyring::new());
+            fake.seed("ai/gemini", "fake-old");
+            fake.set_read_delay(Duration::from_millis(30));
+            let (tx, rx) = std::sync::mpsc::channel();
+            fake.set_on_read(Arc::new(move || {
+                let _ = tx.send(());
+            }));
+            let d = fake_dir();
+
+            let c_reader = cache.clone();
+            let f_reader = fake.clone();
+            let d_reader = d.clone();
+            let reader = std::thread::spawn(move || {
+                let _g = install_fake_backend_with_cache(c_reader, f_reader);
+                get(&d_reader, "ai/gemini")
+            });
+
+            rx.recv().unwrap();
+            let c_writer = cache.clone();
+            let f_writer = fake.clone();
+            let d_writer = d.clone();
+            let writer = std::thread::spawn(move || {
+                let _g = install_fake_backend_with_cache(c_writer, f_writer);
+                delete(&d_writer, "ai/gemini").unwrap();
+            });
+
+            let _ = reader.join().unwrap();
+            writer.join().unwrap();
+
+            let _g = install_fake_backend_with_cache(cache, fake.clone());
+            assert_eq!(get(&d, "ai/gemini"), None);
+            assert!(!fake.contains("ai/gemini"));
+            let _ = fs::remove_dir_all(&d);
+        }
     }
 }

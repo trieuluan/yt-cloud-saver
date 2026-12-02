@@ -362,9 +362,28 @@ pub fn load_config(data_dir: &Path) -> AppConfig {
     cfg
 }
 
+fn has_plaintext_keys(root: &serde_json::Value) -> bool {
+    let has_non_empty = |obj: &serde_json::Value, key: &str| {
+        obj.get(key)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    if has_non_empty(root, "aiApiKey") || has_non_empty(root, "whisperCloudApiKey") {
+        return true;
+    }
+    if let Some(profiles) = root.get("aiProfiles").and_then(|v| v.as_object()) {
+        for prof in profiles.values() {
+            if has_non_empty(prof, "apiKey") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// One-shot startup migration (YTCL-50): move plaintext keys out of config.json into
 /// the secrets store, leave `hasKey` flags behind, rewrite config.json atomically.
-/// Idempotent — keys already migrated are empty strings, so nothing is written twice.
+/// Idempotent — skips secrets-store lookups when no plaintext keys remain.
 /// Returns the number of secrets moved. Never overwrites an unparseable config.
 pub fn migrate_secrets(data_dir: &Path) -> usize {
     use serde_json::Value;
@@ -376,6 +395,9 @@ pub fn migrate_secrets(data_dir: &Path) -> usize {
     let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
         return 0;
     };
+    if !has_plaintext_keys(&root) {
+        return 0;
+    }
 
     let mut moved = 0usize;
     let provider = root
@@ -385,10 +407,9 @@ pub fn migrate_secrets(data_dir: &Path) -> usize {
         .to_string();
 
     let mut touched_ids: Vec<String> = Vec::new();
-    if let Some(profiles) = root.get_mut("aiProfiles").and_then(|v| v.as_object_mut()) {
-        for (name, prof) in profiles.iter_mut() {
-            let Some(obj) = prof.as_object_mut() else { continue };
-            let legacy = obj
+    if let Some(profiles) = root.get("aiProfiles").and_then(|v| v.as_object()) {
+        for (name, prof) in profiles.iter() {
+            let legacy = prof
                 .get("apiKey")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -397,11 +418,8 @@ pub fn migrate_secrets(data_dir: &Path) -> usize {
             let id = ai_secret_id(name);
             if !legacy.is_empty() && secrets::set(data_dir, &id, &legacy).is_ok() {
                 moved += 1;
-                touched_ids.push(id.clone());
+                touched_ids.push(id);
             }
-            let has = secrets::has(data_dir, &id);
-            obj.insert("hasKey".into(), Value::Bool(has));
-            obj.remove("apiKey");
         }
     }
 
@@ -433,6 +451,16 @@ pub fn migrate_secrets(data_dir: &Path) -> usize {
 
     if moved == 0 {
         return 0;
+    }
+
+    if let Some(profiles) = root.get_mut("aiProfiles").and_then(|v| v.as_object_mut()) {
+        for (name, prof) in profiles.iter_mut() {
+            let Some(obj) = prof.as_object_mut() else { continue };
+            let id = ai_secret_id(name);
+            let has = secrets::has(data_dir, &id);
+            obj.insert("hasKey".into(), Value::Bool(has));
+            obj.remove("apiKey");
+        }
     }
 
     if let Some(obj) = root.as_object_mut() {
@@ -820,5 +848,186 @@ mod secrets_migration_tests {
 
     fn empty_patch() -> ConfigPatch {
         serde_json::from_str::<ConfigPatch>("{}").unwrap()
+    }
+}
+
+#[cfg(test)]
+mod secrets_cache_config_tests {
+    use super::*;
+    use crate::secrets::test_support::{install_fake_backend, FakeKeyring};
+    use serde_json::Value;
+    use std::sync::Arc;
+
+    fn tmp_dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ytcs-cfg-cache-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn empty_patch() -> ConfigPatch {
+        serde_json::from_str::<ConfigPatch>("{}").unwrap()
+    }
+
+    #[test]
+    fn migrate_skips_all_secret_reads_when_no_plaintext_keys() {
+        let fake = Arc::new(FakeKeyring::new());
+        let _guard = install_fake_backend(fake.clone());
+        let d = tmp_dir();
+
+        // Both v2 config and legacy-shaped config with empty/absent apiKey fields must not hit backend.
+        let v2_cfg = serde_json::json!({
+            "configVersion": 2,
+            "port": 4873,
+            "aiProvider": "gemini",
+            "aiProfiles": {
+                "gemini": { "baseUrl": "", "model": "m", "hasKey": true },
+                "openai": { "baseUrl": "", "model": "gpt", "hasKey": false },
+                "ollama": { "baseUrl": "http://127.0.0.1:11434/v1", "model": "qwen", "hasKey": false }
+            },
+            "whisperCloudHasKey": false
+        });
+        fs::write(d.join("config.json"), serde_json::to_string_pretty(&v2_cfg).unwrap()).unwrap();
+        assert_eq!(migrate_secrets(&d), 0);
+        assert_eq!(fake.read_count(), 0);
+        assert_eq!(fake.write_count(), 0);
+
+        let empty_legacy = serde_json::json!({
+            "port": 4873,
+            "aiProvider": "gemini",
+            "aiApiKey": "   ",
+            "aiProfiles": {
+                "gemini": { "baseUrl": "", "apiKey": "", "model": "m" }
+            },
+            "whisperCloudApiKey": ""
+        });
+        fs::write(d.join("config.json"), serde_json::to_string_pretty(&empty_legacy).unwrap()).unwrap();
+        assert_eq!(migrate_secrets(&d), 0);
+        assert_eq!(fake.read_count(), 0);
+        assert_eq!(fake.write_count(), 0);
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn migrate_moves_keys_strips_plaintext_is_idempotent_and_rolls_back_with_fake_backend() {
+        let fake = Arc::new(FakeKeyring::new());
+        let _guard = install_fake_backend(fake.clone());
+        let d = tmp_dir();
+
+        let legacy = serde_json::json!({
+            "port": 4873,
+            "aiProvider": "gemini",
+            "aiApiKey": "FAKE-TOP-KEY",
+            "aiProfiles": {
+                "gemini": { "baseUrl": "", "apiKey": "FAKE-GEMINI-MIG", "model": "m" },
+                "openai": { "baseUrl": "https://api.openai.com/v1", "apiKey": "FAKE-OPENAI-MIG", "model": "gpt" }
+            },
+            "whisperCloudApiKey": "FAKE-WHISPER-MIG"
+        });
+        let path = d.join("config.json");
+        fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+
+        let moved = migrate_secrets(&d);
+        assert_eq!(moved, 3);
+        assert_eq!(fake.raw_value("ai/gemini").as_deref(), Some("FAKE-GEMINI-MIG"));
+        assert_eq!(fake.raw_value("ai/openai").as_deref(), Some("FAKE-OPENAI-MIG"));
+        assert_eq!(fake.raw_value("whisper/cloud").as_deref(), Some("FAKE-WHISPER-MIG"));
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("FAKE-GEMINI-MIG"));
+        assert!(!raw.contains("FAKE-OPENAI-MIG"));
+        assert!(!raw.contains("FAKE-WHISPER-MIG"));
+        let root: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(root["configVersion"], 2);
+        assert_eq!(root["aiProfiles"]["gemini"]["hasKey"], true);
+        assert_eq!(root["aiProfiles"]["openai"]["hasKey"], true);
+        assert_eq!(root["whisperCloudHasKey"], true);
+        assert!(root.get("aiApiKey").is_none());
+        assert!(root.get("whisperCloudApiKey").is_none());
+        assert!(root["aiProfiles"]["gemini"].get("apiKey").is_none());
+
+        // Second migration run is a zero-read no-op.
+        let reads_before = fake.read_count();
+        let before = fs::read_to_string(&path).unwrap();
+        assert_eq!(migrate_secrets(&d), 0);
+        assert_eq!(fake.read_count(), reads_before);
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        // Rollback case: block atomic config write via config.json.tmp directory.
+        let rb_dir = tmp_dir();
+        fs::create_dir_all(rb_dir.join("config.json.tmp")).unwrap();
+        let rb_legacy = serde_json::json!({
+            "port": 4873,
+            "aiProvider": "customrb",
+            "aiProfiles": {
+                "customrb": { "baseUrl": "", "apiKey": "FAKE-ROLLBACK-KEY", "model": "m" }
+            }
+        });
+        fs::write(rb_dir.join("config.json"), serde_json::to_string_pretty(&rb_legacy).unwrap()).unwrap();
+        assert_eq!(migrate_secrets(&rb_dir), 0);
+        assert!(!fake.contains("ai/customrb"));
+        assert!(fs::read_to_string(rb_dir.join("config.json")).unwrap().contains("FAKE-ROLLBACK-KEY"));
+
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&rb_dir);
+    }
+
+    #[test]
+    fn repeated_load_config_dashboard_polls_use_cache_and_never_leak_secrets() {
+        let fake = Arc::new(FakeKeyring::new());
+        fake.seed("ai/gemini", "FAKE-GEMINI-TEST-KEY");
+        fake.seed("whisper/cloud", "FAKE-WHISPER-TEST-KEY");
+        let _guard = install_fake_backend(fake.clone());
+        let d = tmp_dir();
+
+        // Simulate 5 consecutive get_dashboard_state -> load_config polls.
+        let mut last_cfg = load_config(&d);
+        assert_eq!(fake.read_count(), 4); // 3 default ai_profiles + whisper/cloud
+        assert!(last_cfg.ai_profiles["gemini"].has_key);
+        assert_eq!(last_cfg.ai_profiles["gemini"].api_key, "FAKE-GEMINI-TEST-KEY");
+        assert!(last_cfg.whisper_cloud_has_key);
+        assert_eq!(last_cfg.whisper_cloud_api_key, "FAKE-WHISPER-TEST-KEY");
+
+        for _ in 0..4 {
+            last_cfg = load_config(&d);
+        }
+        assert_eq!(fake.read_count(), 4);
+
+        let serialized = serde_json::to_string(&last_cfg).unwrap();
+        assert!(!serialized.contains("FAKE-GEMINI-TEST-KEY"));
+        assert!(!serialized.contains("FAKE-WHISPER-TEST-KEY"));
+        assert!(!serialized.contains("apiKey"));
+
+        // Mutating key via save_config updates cache in place with 0 extra backend reads.
+        let mut patch_profiles = HashMap::new();
+        patch_profiles.insert(
+            "gemini".to_string(),
+            AiProfile {
+                base_url: String::new(),
+                api_key: "FAKE-GEMINI-UPDATED".to_string(),
+                model: "gemini-2.5-flash".to_string(),
+                has_key: true,
+            },
+        );
+        let saved = save_config(
+            &d,
+            ConfigPatch {
+                ai_profiles: Some(patch_profiles),
+                ..empty_patch()
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.ai_profiles["gemini"].api_key, "FAKE-GEMINI-UPDATED");
+
+        let reloaded = load_config(&d);
+        assert_eq!(reloaded.ai_profiles["gemini"].api_key, "FAKE-GEMINI-UPDATED");
+        assert_eq!(fake.read_count(), 4);
+
+        let on_disk = fs::read_to_string(config_path(&d)).unwrap();
+        assert!(!on_disk.contains("FAKE-GEMINI-UPDATED"));
+        assert!(!on_disk.contains("FAKE-WHISPER-TEST-KEY"));
+        assert!(!serde_json::to_string(&reloaded).unwrap().contains("FAKE-GEMINI-UPDATED"));
+
+        let _ = fs::remove_dir_all(&d);
     }
 }
