@@ -4,7 +4,7 @@ use crate::tools::{
     CloudFileInfo,
 };
 use crate::translate::{iso639_2_lang_code, translate_video_subtitles, write_srt_file};
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -18,6 +18,25 @@ use tokio::sync::{oneshot, Mutex};
 use uuid::Uuid;
 
 const MAX_HISTORY: usize = 100;
+const DONE_CLOUD_LIMIT: usize = 3;
+
+fn is_done_cloud(job: &Job) -> bool {
+    job.kind == "cloud" && job.status == "done"
+}
+
+fn recent_done_cloud_ids(jobs: &[Job], now: DateTime<Utc>) -> HashSet<&str> {
+    let mut done: Vec<(DateTime<Utc>, &str)> = jobs
+        .iter()
+        .filter(|j| is_done_cloud(j))
+        .filter_map(|j| {
+            let at = DateTime::parse_from_rfc3339(&j.updated_at).ok()?.with_timezone(&Utc);
+            (now - at < TimeDelta::hours(24)).then_some((at, j.id.as_str()))
+        })
+        .collect();
+    done.sort_by(|a, b| b.0.cmp(&a.0));
+    done.into_iter().take(DONE_CLOUD_LIMIT).map(|(_, id)| id).collect()
+}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -621,6 +640,36 @@ impl JobManager {
 
     pub async fn list(&self) -> Vec<Job> {
         self.inner.lock().await.jobs.clone()
+    }
+
+    pub async fn list_visible(&self) -> Vec<Job> {
+        let state = self.inner.lock().await;
+        let keep = recent_done_cloud_ids(&state.jobs, Utc::now());
+        state
+            .jobs
+            .iter()
+            .filter(|j| !is_done_cloud(j) || keep.contains(j.id.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    pub async fn clear_done_cloud_jobs(&self) -> Result<usize, String> {
+        let mut state = self.inner.lock().await;
+        let remaining: Vec<Job> = state.jobs.iter().filter(|job| !is_done_cloud(job)).cloned().collect();
+        let removed = state.jobs.len() - remaining.len();
+        if removed > 0 {
+            fs::create_dir_all(&self.data_dir).map_err(|error| error.to_string())?;
+            let json = serde_json::to_vec_pretty(&remaining[..remaining.len().min(MAX_HISTORY)])
+                .map_err(|error| error.to_string())?;
+            let temp = self.data_dir.join(format!("jobs-{}.tmp", Uuid::new_v4()));
+            let result = fs::write(&temp, json).and_then(|()| fs::rename(&temp, Self::jobs_path(&self.data_dir)));
+            if let Err(error) = result {
+                let _ = fs::remove_file(&temp);
+                return Err(error.to_string());
+            }
+            state.jobs = remaining;
+        }
+        Ok(removed)
     }
 
     pub async fn get(&self, id: &str) -> Option<Job> {
@@ -1522,6 +1571,8 @@ mod library_tests {
             noise_count: 0,
             reviewed_count: 0,
             size_bytes: 64,
+            is_old_version: false,
+            is_draft: false,
         }
     }
 
@@ -1628,5 +1679,78 @@ mod library_tests {
         .await
         .unwrap();
         assert_eq!(failed, (1, None));
+    }
+}
+
+#[cfg(test)]
+mod done_limit_tests {
+    use super::*;
+
+    fn cloud_job(id: &str, kind: &str, status: &str, updated_at: DateTime<Utc>) -> Job {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "kind": kind, "url": "https://example.invalid/video",
+            "videoId": id, "title": id, "channelName": "", "timestamp": 0,
+            "quality": "1080p", "remote": "", "status": status, "progress": 100,
+            "stageText": "", "fileName": null, "error": null,
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": updated_at.to_rfc3339()
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn done_cloud_jobs_limit_ttl_and_clear() {
+        let dir = std::env::temp_dir().join(format!("ytcs-done-limit-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let manager = JobManager::new(dir.clone(), dir.join("bin"));
+        let now = Utc::now();
+        let expired = cloud_job("expired", "cloud", "done", now - TimeDelta::hours(24));
+        assert!(recent_done_cloud_ids(&[expired], now).is_empty());
+        {
+            let mut state = manager.inner.lock().await;
+            state.jobs.push(cloud_job("c1", "cloud", "done", now - TimeDelta::hours(1)));
+            state.jobs.push(cloud_job("c2", "cloud", "done", now - TimeDelta::hours(2)));
+            state.jobs.push(cloud_job("c3", "cloud", "done", now - TimeDelta::hours(3)));
+            state.jobs.push(cloud_job("c4", "cloud", "done", now - TimeDelta::hours(4)));
+            state.jobs.push(cloud_job("c30", "cloud", "done", now - TimeDelta::hours(30)));
+            state.jobs.push(cloud_job("t1", "translate", "done", now - TimeDelta::hours(1)));
+            state.jobs.push(cloud_job("run", "cloud", "downloading", now));
+        }
+        let mut visible: Vec<String> = manager.list_visible().await.into_iter().map(|j| j.id).collect();
+        visible.sort();
+        assert_eq!(visible, vec!["c1", "c2", "c3", "run", "t1"]);
+        assert_eq!(manager.clear_done_cloud_jobs().await.unwrap(), 5);
+        let persisted = JobManager::load_history(&dir);
+        assert_eq!(persisted.len(), 2);
+        assert!(persisted.iter().all(|job| !is_done_cloud(job)));
+        let mut left: Vec<String> = manager.list().await.into_iter().map(|j| j.id).collect();
+        left.sort();
+        assert_eq!(left, vec!["run", "t1"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn clear_done_cloud_jobs_preserves_state_on_write_failure() {
+        let dir = std::env::temp_dir().join(format!("ytcs-done-error-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let invalid_dir = dir.join("not-a-directory");
+        fs::write(&invalid_dir, b"unchanged").unwrap();
+        let manager = JobManager::new(invalid_dir.clone(), dir.join("bin"));
+        manager.inner.lock().await.jobs.push(cloud_job("done", "cloud", "done", Utc::now()));
+        assert!(manager.clear_done_cloud_jobs().await.is_err());
+        assert_eq!(manager.list().await[0].id, "done");
+        assert_eq!(fs::read(&invalid_dir).unwrap(), b"unchanged");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn clear_done_cloud_jobs_preserves_state_on_rename_failure() {
+        let dir = std::env::temp_dir().join(format!("ytcs-done-rename-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("jobs.json")).unwrap();
+        let manager = JobManager::new(dir.clone(), dir.join("bin"));
+        manager.inner.lock().await.jobs.push(cloud_job("done", "cloud", "done", Utc::now()));
+        assert!(manager.clear_done_cloud_jobs().await.is_err());
+        assert_eq!(manager.list().await[0].id, "done");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

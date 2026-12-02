@@ -74,7 +74,7 @@ async fn get_dashboard_state(state: State<'_, AppState>) -> Result<DashboardStat
     let (tools, remotes, jobs, saved) = tokio::join!(
         check_tools(&state.bin_dir),
         list_remotes(&state.bin_dir),
-        state.jobs.list(),
+        state.jobs.list_visible(),
         state.jobs.get_saved_ids()
     );
     let whisper = check_whisper_status(&state.data_dir, &state.bin_dir);
@@ -424,6 +424,11 @@ async fn retry_job(state: State<'_, AppState>, id: String) -> Result<Option<Job>
 }
 
 #[tauri::command]
+async fn clear_done_cloud_jobs(state: State<'_, AppState>) -> Result<usize, String> {
+    state.jobs.clear_done_cloud_jobs().await
+}
+
+#[tauri::command]
 async fn export_subtitle_srt(
     state: State<'_, AppState>,
     file_name: String,
@@ -761,6 +766,7 @@ pub fn run() {
             cancel_job,
             delete_job,
             retry_job,
+            clear_done_cloud_jobs,
             export_subtitle_srt,
             get_ocr_review,
             get_queue_decisions,

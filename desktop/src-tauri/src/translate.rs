@@ -2,9 +2,10 @@ use crate::config::{load_config, AppConfig};
 use crate::tools::{build_env_path, find_binary, whisper_model_path};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
@@ -923,6 +924,8 @@ pub struct SubtitleSummary {
     pub noise_count: usize,
     pub reviewed_count: usize,
     pub size_bytes: u64,
+    pub is_old_version: bool,
+    pub is_draft: bool,
 }
 
 fn cache_path(data_dir: &Path, video_id: &str, target_lang: &str) -> PathBuf {
@@ -4076,7 +4079,7 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
     let Ok(entries) = fs::read_dir(dir) else {
         return vec![];
     };
-    let mut out = vec![];
+    let mut out: Vec<(SubtitleSummary, Option<SystemTime>, bool)> = vec![];
     for entry in entries.flatten() {
         let p = entry.path();
         if p.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -4128,7 +4131,9 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
             }
         }
         let size_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(raw.len() as u64);
-        out.push(SubtitleSummary {
+        let modified = fs::metadata(&p).and_then(|m| m.modified()).ok();
+        let is_draft = mismatch_count + duplicate_count + noise_count > 0;
+        out.push((SubtitleSummary {
             file_name,
             title: if bundle.title.is_empty() {
                 bundle.video_id.clone()
@@ -4146,8 +4151,32 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
             noise_count,
             reviewed_count,
             size_bytes,
-        });
+            is_old_version: false,
+            is_draft,
+        }, modified, is_draft));
     }
+    let mut group_len: HashMap<String, usize> = HashMap::new();
+    let mut newest: HashMap<String, Option<SystemTime>> = HashMap::new();
+    for (summary, modified, is_draft) in &out {
+        *group_len.entry(summary.video_id.clone()).or_default() += 1;
+        if *is_draft {
+            continue;
+        }
+        let slot = newest.entry(summary.video_id.clone()).or_default();
+        *slot = (*slot).max(*modified);
+    }
+    let mut out: Vec<SubtitleSummary> = out
+        .into_iter()
+        .map(|(mut summary, modified, is_draft)| {
+            if group_len[&summary.video_id] > 1 {
+                summary.is_old_version = !is_draft
+                    && newest
+                        .get(&summary.video_id)
+                        .is_some_and(|latest| modified < *latest);
+            }
+            summary
+        })
+        .collect();
     out.sort_by(|a, b| a.title.cmp(&b.title));
     out
 }
@@ -5511,5 +5540,96 @@ mod tests {
         assert_eq!(iso639_2_lang_code("English"), "eng");
         assert_eq!(iso639_2_lang_code("Japanese"), "jpn");
         assert_eq!(iso639_2_lang_code("UnknownLang"), "und");
+    }
+}
+
+#[cfg(test)]
+mod version_label_tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn fixture_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ytcs-version-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("subtitles")).unwrap();
+        dir
+    }
+
+    fn write_bundle(dir: &Path, file_name: &str, partial: bool, modified_secs: u64) {
+        let path = dir.join("subtitles").join(file_name);
+        let partial_field = if partial { ",\"partial\":true" } else { "" };
+        let raw = format!(
+            r#"{{"videoId":"abc","targetLang":"vi","source":"whisper"{partial_field},"cues":[]}}"#
+        );
+        fs::write(&path, raw).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(modified_secs))
+            .unwrap();
+    }
+
+    fn find<'a>(list: &'a [SubtitleSummary], file_name: &str) -> &'a SubtitleSummary {
+        list.iter().find(|s| s.file_name == file_name).unwrap()
+    }
+
+    #[test]
+    fn single_version_gets_no_label() {
+        let dir = fixture_dir("single");
+        write_bundle(&dir, "abc_vi.json", false, 1000);
+        let list = list_cached_subtitles(&dir);
+        let item = find(&list, "abc_vi.json");
+        assert!(!item.is_old_version && !item.is_draft);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn older_version_is_old_newest_is_normal() {
+        let dir = fixture_dir("old");
+        write_bundle(&dir, "abc_vi.json", false, 1000);
+        write_bundle(&dir, "abc_en.json", false, 2000);
+        let list = list_cached_subtitles(&dir);
+        let old = find(&list, "abc_vi.json");
+        let new = find(&list, "abc_en.json");
+        assert!(old.is_old_version && !old.is_draft);
+        assert!(!new.is_old_version && !new.is_draft);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_review_is_draft_and_resolved_is_not() {
+        let dir = fixture_dir("draft");
+        write_bundle(&dir, "abc_vi.json", true, 3000);
+        write_bundle(&dir, "abc_en.json", false, 2000);
+        let path = dir.join("subtitles/abc_vi.json");
+        let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        document["cues"] = json!([{
+            "startMs": 0, "endMs": 1000, "original": "noise subtitle", "translated": "sub",
+            "ocrReview": {"suggestion": {"kind": "trim", "keep": "subtitle", "locked": false, "stableFrames": 2, "reason": "noise"}}
+        }]);
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let list = list_cached_subtitles(&dir);
+        let draft = find(&list, "abc_vi.json");
+        let old = find(&list, "abc_en.json");
+        assert!(draft.is_draft && !draft.is_old_version);
+        assert!(!old.is_old_version && !old.is_draft);
+        document["cues"][0]["ocrReview"]["decision"] = json!("kept");
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert!(!find(&list_cached_subtitles(&dir), "abc_vi.json").is_draft);
+        document["cues"][0]["ocrReview"]["decision"] = Value::Null;
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        fs::remove_file(dir.join("subtitles/abc_en.json")).unwrap();
+        assert!(find(&list_cached_subtitles(&dir), "abc_vi.json").is_draft);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partial_without_pending_review_is_not_draft() {
+        let dir = fixture_dir("partial");
+        write_bundle(&dir, "abc_vi.json", true, 3000);
+        write_bundle(&dir, "abc_en.json", false, 2000);
+        assert!(!find(&list_cached_subtitles(&dir), "abc_vi.json").is_draft);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
