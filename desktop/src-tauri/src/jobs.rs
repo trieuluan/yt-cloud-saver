@@ -39,6 +39,45 @@ fn recent_done_cloud_ids(jobs: &[Job], now: DateTime<Utc>) -> HashSet<&str> {
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct JobConfigSnapshot {
+    target_lang: String,
+    ocr_gap_fill_whisper: bool,
+    use_speaker_diarization: bool,
+    ocr_mode: String,
+    whisper_mode: String,
+    ocr_suggestions: bool,
+    ai_provider: String,
+    ai_model: String,
+    whisper_model: String,
+    rclone_remote: String,
+    quality: String,
+}
+
+fn safe_remote(remote: &str) -> String {
+    match remote.find([',', '{']) {
+        Some(i) if remote[i..].contains(':') => format!("{}:", &remote[..i]),
+        _ => remote.to_string(),
+    }
+}
+
+impl Default for JobConfigSnapshot {
+    fn default() -> Self { Self::from(&AppConfig::default()) }
+}
+
+impl From<&AppConfig> for JobConfigSnapshot {
+    fn from(c: &AppConfig) -> Self {
+        Self {
+            target_lang: c.target_lang.clone(), ocr_gap_fill_whisper: c.ocr_gap_fill_whisper,
+            use_speaker_diarization: c.use_speaker_diarization, ocr_mode: c.ocr_mode.clone(),
+            whisper_mode: c.whisper_mode.clone(), ocr_suggestions: c.ocr_suggestions,
+            ai_provider: c.ai_provider.clone(), ai_model: c.ai_profiles.get(&c.ai_provider).map(|p| p.model.clone()).unwrap_or_else(|| c.ai_model.clone()),
+            whisper_model: c.whisper_model.clone(), rclone_remote: safe_remote(&c.rclone_remote), quality: c.quality.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
     pub id: String,
@@ -67,9 +106,38 @@ pub struct Job {
     pub phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_snapshot: Option<JobConfigSnapshot>,
+    #[serde(default)]
+    pub phase_progress: u8,
+    #[serde(default)]
+    pub phase_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub retrying: bool,
+    #[serde(default)]
+    pub error_phase: Option<String>,
     pub error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn execution_config(job: &Job, current: &AppConfig) -> AppConfig {
+    let mut cfg = current.clone();
+    if let Some(s) = &job.config_snapshot {
+        cfg.target_lang = s.target_lang.clone();
+        cfg.ocr_gap_fill_whisper = s.ocr_gap_fill_whisper;
+        cfg.use_speaker_diarization = s.use_speaker_diarization;
+        cfg.ocr_mode = s.ocr_mode.clone();
+        cfg.whisper_mode = s.whisper_mode.clone();
+        cfg.ocr_suggestions = s.ocr_suggestions;
+        cfg.ai_provider = s.ai_provider.clone();
+        cfg.ai_model = s.ai_model.clone();
+        if let Some(profile) = cfg.ai_profiles.get_mut(&s.ai_provider) { profile.model = s.ai_model.clone(); }
+        cfg.whisper_model = s.whisper_model.clone();
+        cfg.rclone_remote = s.rclone_remote.clone();
+        cfg.quality = s.quality.clone();
+    }
+    cfg
 }
 
 fn default_job_kind() -> String {
@@ -89,6 +157,125 @@ enum JobStage {
 mod retry_tests {
     use super::*;
 
+    fn fixture() -> Job {
+        serde_json::from_value(serde_json::json!({"id":"test","url":"https://example.invalid","title":"test","channelName":"","timestamp":0,"quality":"720","remote":"test:","status":"queued","progress":0,"stageText":"","fileName":null,"error":null,"createdAt":"2026-01-01","updatedAt":"2026-01-01"})).unwrap()
+    }
+    fn manager() -> Arc<JobManager> {
+        let dir = std::env::temp_dir().join(format!("ytcs-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        JobManager::new(dir.clone(), dir.join("bin"))
+    }
+    async fn add(m: &JobManager) { m.inner.lock().await.jobs.push(fixture()); }
+    async fn phase(m: &JobManager, status: &str, pct: u8) {
+        m.update_job("test", Some(status), Some(pct), None, None, None).await;
+    }
+    async fn failure(status: &str, expected: &str) {
+        let m = manager(); add(&m).await; phase(&m, status, 20).await;
+        m.update_job("test", Some("error"), None, None, None, Some("failure".into())).await;
+        assert_eq!(m.get("test").await.unwrap().error_phase.as_deref(), Some(expected));
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+    #[tokio::test] async fn cloud_error_phase_download() { failure("downloading", "download").await; }
+    #[tokio::test] async fn cloud_error_phase_upload() { failure("uploading", "upload").await; }
+    #[tokio::test] async fn cloud_retry_keeps_percent() {
+        let m = manager(); add(&m).await; phase(&m, "uploading", 42).await;
+        assert!(m.mark_upload_retry("test", "retrying upload").await.is_some());
+        phase(&m, "uploading", 20).await;
+        let job = m.get("test").await.unwrap(); assert!(job.retrying); assert_eq!(job.phase_progress, 42);
+        phase(&m, "uploading", 43).await; assert!(!m.get("test").await.unwrap().retrying);
+        m.mark_upload_retry("test", "restart").await; phase(&m, "done", 100).await;
+        assert!(!m.get("test").await.unwrap().retrying);
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+    #[test] fn cloud_uses_snapshot_after_settings_change() {
+        let mut old = AppConfig::default(); old.rclone_remote = "old:".into(); old.quality = "720".into();
+        let mut job = fixture(); job.config_snapshot = Some(JobConfigSnapshot::from(&old));
+        let mut current = old.clone(); current.rclone_remote = "new:".into(); current.quality = "1080".into();
+        let got = execution_config(&job, &current); assert_eq!(got.rclone_remote, "old:"); assert_eq!(got.quality, "720");
+        job.config_snapshot = None; let got = execution_config(&job, &current); assert_eq!(got.rclone_remote, "new:"); assert_eq!(got.quality, "1080");
+    }
+    #[test] fn job_snapshot_survives_jobs_json_roundtrip() {
+        let mut job = fixture(); let mut config = AppConfig::default(); config.quality = "720".into();
+        job.config_snapshot = Some(JobConfigSnapshot::from(&config));
+        let raw = serde_json::to_string(&vec![job]).unwrap();
+        let jobs: Vec<Job> = serde_json::from_str(&raw).unwrap(); assert_eq!(jobs[0].config_snapshot.as_ref().unwrap().quality, "720");
+    }
+    #[test] fn snapshot_provider_and_remote_redaction() {
+        let mut config = AppConfig::default(); config.ai_provider = "gemini".into();
+        config.ai_profiles.get_mut("gemini").unwrap().model = "chosen".into();
+        config.ai_profiles.get_mut("openai").unwrap().model = "other".into();
+        config.rclone_remote = "drive,token=secret:".into();
+        let snapshot = JobConfigSnapshot::from(&config);
+        assert_eq!(snapshot.ai_model, "chosen"); assert_eq!(snapshot.rclone_remote, "drive:");
+        assert!(!serde_json::to_string(&snapshot).unwrap().contains("secret"));
+        assert_eq!(safe_remote("drive{token=secret}:folder"), "drive:");
+    }
+    #[tokio::test] async fn cloud_phase_total_bytes_fixed() {
+        let m = manager(); add(&m).await; phase(&m, "downloading", 10).await;
+        let mut progress = DownloadProgress::default();
+        progress.observe("[download] Destination: video");
+        progress.observe("[download] 10% of 1.00MiB");
+        m.set_phase_total("test", progress.total_bytes().unwrap()).await;
+        m.set_phase_total("test", 999).await;
+        assert_eq!(m.get("test").await.unwrap().phase_total_bytes, Some(1048576));
+        phase(&m, "uploading", 0).await;
+        let file = m.data_dir.join("sample"); fs::write(&file, [0u8; 123]).unwrap();
+        m.set_phase_total("test", fs::metadata(file).unwrap().len()).await;
+        m.set_phase_total("test", 999).await;
+        assert_eq!(m.get("test").await.unwrap().phase_total_bytes, Some(123));
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+    #[test] fn cloud_multi_stream_total_bytes() {
+        let mut p = DownloadProgress::default();
+        p.observe("[download] Downloading format 1 of 2"); p.observe("[download] Destination: video");
+        p.observe("[download] 50% of 1.00MiB at 1MiB/s"); assert_eq!(p.total_bytes(), None);
+        p.observe("[download] Destination: audio"); p.observe("[download] 50% of 500.00KiB");
+        assert_eq!(p.total_bytes(), Some(1048576 + 512000));
+    }
+    #[tokio::test] async fn dump_cloud_job_examples() {
+        let m = manager(); add(&m).await;
+        phase(&m, "downloading", 30).await; println!("DOWNLOAD\n{}", serde_json::to_string_pretty(&m.get("test").await.unwrap()).unwrap());
+        phase(&m, "uploading", 40).await; println!("UPLOAD\n{}", serde_json::to_string_pretty(&m.get("test").await.unwrap()).unwrap());
+        m.mark_upload_retry("test", "retrying").await; println!("RETRY\n{}", serde_json::to_string_pretty(&m.get("test").await.unwrap()).unwrap());
+        m.update_job("test", Some("error"), None, None, None, Some("upload failed".into())).await;
+        println!("ERROR\n{}", serde_json::to_string_pretty(&m.get("test").await.unwrap()).unwrap());
+        { let mut state = m.inner.lock().await; state.jobs[0] = fixture(); }
+        phase(&m, "uploading", 40).await; let job = m.cancel("test").await.unwrap();
+        println!("CANCEL\n{}", serde_json::to_string_pretty(&job).unwrap());
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn legacy_job_phase_cancel_and_snapshot() {
+        let dir = std::env::temp_dir().join(format!("ytcs-phase-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let manager = JobManager::new(dir.clone(), dir.join("bin"));
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "id":"legacy", "url":"https://example.invalid", "title":"test", "channelName":"",
+            "timestamp":0, "quality":"720", "remote":"test:", "status":"queued", "progress":0,
+            "stageText":"", "fileName":null, "error":null, "createdAt":"2026-01-01", "updatedAt":"2026-01-01"
+        })).unwrap();
+        assert!(job.config_snapshot.is_none());
+        manager.inner.lock().await.jobs.push(job);
+        manager.update_job("legacy", Some("downloading"), Some(30), None, None, None).await;
+        manager.update_job("legacy", None, Some(10), None, None, None).await;
+        assert_eq!(manager.get("legacy").await.unwrap().phase_progress, 30);
+        manager.update_job("legacy", Some("uploading"), Some(20), None, None, None).await;
+        let before = manager.cancel("legacy").await.unwrap();
+        manager.update_job("legacy", Some("error"), Some(90), None, None, Some("late".into())).await;
+        let after = manager.get("legacy").await.unwrap();
+        assert_eq!(after.status, "cancelled");
+        assert_eq!(after.phase.as_deref(), Some("upload"));
+        assert_eq!(after.phase_progress, before.phase_progress);
+        let mut config = AppConfig::default();
+        config.ai_api_key = "secret-fixture".into();
+        config.ai_base_url = "https://example.invalid/?token=secret-fixture".into();
+        let snapshot = serde_json::to_string(&JobConfigSnapshot::from(&config)).unwrap();
+        assert!(!snapshot.contains("secret-fixture"));
+        assert!(!snapshot.contains("baseUrl"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn retry_translation_preserves_job_and_target() {
         let dir = std::env::temp_dir().join(format!("ytcs-retry-test-{}", Uuid::new_v4()));
@@ -102,11 +289,15 @@ mod retry_tests {
             "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
         })).unwrap();
         manager.inner.lock().await.jobs.push(job.clone());
+        let mut config = AppConfig::default();
+        config.ai_provider = "ollama".into();
+        fs::write(dir.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
         let result = manager.retry("retry").await.unwrap().unwrap();
-        assert_eq!(result.id, job.id);
+        assert_ne!(result.id, job.id);
         assert_eq!(result.quality, "Japanese");
+        assert_eq!(result.remote, "ollama");
         assert_eq!(result.status, "downloading");
-        assert_eq!(manager.list().await.len(), 1);
+        assert_eq!(manager.list().await.len(), 2);
         assert!(manager.retry("retry").await.is_err());
         let mut invalid = job;
         invalid.id = "invalid".into();
@@ -228,6 +419,7 @@ struct DownloadProgress {
     stream_current: usize,
     stream_seen: bool,
     overall: Option<u8>,
+    stream_sizes: Vec<Option<u64>>,
 }
 
 impl DownloadProgress {
@@ -245,6 +437,14 @@ impl DownloadProgress {
             self.stream_seen = true;
         }
         let pct = parse_ytdlp_percent(line)?;
+        if let Some(size) = line.split_once(" of ").and_then(|(_, rest)| {
+            let size = rest.split_whitespace().next()?.trim_start_matches('~');
+            let split = size.find(|c: char| c.is_ascii_alphabetic())?;
+            parse_size_text(&format!("{} {}", &size[..split], &size[split..]))
+        }) {
+            self.stream_sizes.resize(self.stream_current + 1, None);
+            self.stream_sizes[self.stream_current].get_or_insert(size);
+        }
         let total = self.total();
         let stream_pct = if self.stream_total.is_some() {
             ((pct as usize + self.stream_current * 100) / total) as u8
@@ -253,6 +453,12 @@ impl DownloadProgress {
         };
         self.overall = Some(self.overall.unwrap_or(0).max(stream_pct));
         self.overall
+    }
+
+    fn total_bytes(&self) -> Option<u64> {
+        let total = self.stream_total?;
+        if self.stream_sizes.len() < total { return None; }
+        self.stream_sizes[..total].iter().try_fold(0u64, |sum, size| sum.checked_add((*size)?))
     }
 
     fn step(&self) -> usize {
@@ -724,6 +930,11 @@ impl JobManager {
             speed_text: None,
             phase: None,
             step: None,
+            config_snapshot: Some(JobConfigSnapshot::from(&config)),
+            phase_progress: 0,
+            phase_total_bytes: None,
+            retrying: false,
+            error_phase: None,
             error: None,
             created_at: now.clone(),
             updated_at: now,
@@ -774,6 +985,11 @@ impl JobManager {
             speed_text: None,
             phase: None,
             step: None,
+            config_snapshot: Some(JobConfigSnapshot::from(&config)),
+            phase_progress: 0,
+            phase_total_bytes: None,
+            retrying: false,
+            error_phase: None,
             error: None,
             created_at: now.clone(),
             updated_at: now,
@@ -843,7 +1059,7 @@ impl JobManager {
                     .await;
                     let dir = mgr.data_dir.clone();
                     let bin = mgr.bin_dir.clone();
-                    let remote = load_config(&dir).rclone_remote;
+                    let remote = config.rclone_remote.clone();
                     tokio::spawn(async move {
                         let _ = crate::translate::backup_subtitles_to_cloud(&dir, &bin, &remote).await;
                     });
@@ -911,13 +1127,17 @@ impl JobManager {
             let mut config = load_config(&self.data_dir);
             config.target_lang = old.quality.clone();
             config.retry_target_lang = Some(old.quality.clone());
-            let job = &mut state.jobs[index];
+            let mut job = old.clone();
+            job.id = Uuid::new_v4().to_string();
+            job.remote = config.ai_provider.clone();
+            job.config_snapshot = Some(JobConfigSnapshot::from(&config));
             job.status = "downloading".into();
             job.progress = 5;
             job.stage_code = Some("translate_start".to_string());
             job.error = None;
-            job.updated_at = Utc::now().to_rfc3339();
-            let job = job.clone();
+            job.created_at = Utc::now().to_rfc3339();
+            job.updated_at = job.created_at.clone();
+            state.jobs.insert(0, job.clone());
             self.persist_locked(&state.jobs);
             drop(state);
             self.start_translation(job.clone(), config, job.title.clone());
@@ -945,11 +1165,27 @@ impl JobManager {
     async fn update_job(&self, id: &str, status: Option<&str>, progress: Option<u8>, stage: Option<JobStage>, file_name: Option<String>, error: Option<String>) {
         let mut state = self.inner.lock().await;
         if let Some(job) = state.jobs.iter_mut().find(|j| j.id == id) {
+            if job.status == "cancelled" { return; }
             if let Some(s) = status {
+                if job.kind == "cloud" && (s == "downloading" || s == "uploading") {
+                    let phase = if s == "downloading" { "download" } else { "upload" };
+                    if job.phase.as_deref() != Some(phase) {
+                        job.phase = Some(phase.into());
+                        job.phase_progress = 0;
+                        job.phase_total_bytes = None;
+                        job.retrying = false;
+                    }
+                }
+                if s == "error" { job.error_phase = job.phase.clone(); job.retrying = false; }
+                if s == "done" { job.retrying = false; }
                 job.status = s.to_string();
             }
             if let Some(p) = progress {
                 job.progress = p;
+                if job.kind == "cloud" {
+                    if p > job.phase_progress { job.retrying = false; }
+                    job.phase_progress = job.phase_progress.max(p);
+                }
             }
             match stage {
                 Some(JobStage::Code(code)) => job.stage_code = Some(code.to_string()),
@@ -977,6 +1213,7 @@ impl JobManager {
     ) {
         let mut state = self.inner.lock().await;
         if let Some(job) = state.jobs.iter_mut().find(|j| j.id == id) {
+            if job.status == "cancelled" { return; }
             if size_text.is_some() || speed_text.is_some() {
                 job.size_text = size_text;
                 job.speed_text = speed_text;
@@ -1017,7 +1254,7 @@ impl JobManager {
 
             for job in to_start {
                 let mgr = Arc::clone(self);
-                let cfg = config.clone();
+                let cfg = execution_config(&job, &config);
                 tokio::spawn(async move {
                     mgr.run_job(job, cfg).await;
                 });
@@ -1263,6 +1500,9 @@ impl JobManager {
             let mut progress = DownloadProgress::default();
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(pct) = progress.observe(&line) {
+                    if let Some(size) = progress.total_bytes() {
+                        self.set_phase_total(&job.id, size).await;
+                    }
                     let step = format!("{}/{}", progress.step(), progress.total());
                     self.update_job(
                         &job.id,
@@ -1326,11 +1566,30 @@ impl JobManager {
         fallback.ok_or_else(|| "Download finished but output file was not found".to_string())
     }
 
+    async fn set_phase_total(&self, id: &str, bytes: u64) {
+        let mut state = self.inner.lock().await;
+        if let Some(job) = state.jobs.iter_mut().find(|j| j.id == id && j.status != "cancelled") {
+            job.phase_total_bytes.get_or_insert(bytes);
+        }
+        self.persist_locked(&state.jobs);
+    }
+
+    async fn mark_upload_retry(&self, id: &str, line: &str) -> Option<&'static str> {
+        let event = upload_retry_event(line)?;
+        let mut state = self.inner.lock().await;
+        if let Some(job) = state.jobs.iter_mut().find(|j| j.id == id && j.status != "cancelled") {
+            job.retrying = true;
+        }
+        self.persist_locked(&state.jobs);
+        Some(event)
+    }
+
     async fn upload_to_cloud(&self, job: &Job, file_path: &Path) -> Result<(), String> {
         let rclone = find_binary("rclone", &self.bin_dir)
             .ok_or_else(|| "rclone is not installed".to_string())?;
         let total_bytes = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
         if total_bytes > 0 {
+            self.set_phase_total(&job.id, total_bytes).await;
             self.update_job_stats(
                 &job.id,
                 Some(format!("0 B / {}", format_bytes(total_bytes))),
@@ -1369,7 +1628,7 @@ impl JobManager {
             while let Ok(Some(line)) = lines.next_line().await {
                 stderr_tail.push_str(&line);
                 stderr_tail.push('\n');
-                if let Some(event) = upload_retry_event(&line) {
+                if let Some(event) = self.mark_upload_retry(&job.id, &line).await {
                     self.append_upload_retry_log(job, event).await;
                 }
                 if stderr_tail.len() > 2000 {
@@ -1550,6 +1809,11 @@ mod library_tests {
             speed_text: None,
             phase: None,
             step: None,
+            config_snapshot: None,
+            phase_progress: 0,
+            phase_total_bytes: None,
+            retrying: false,
+            error_phase: None,
             error: None,
             created_at: "2026-12-01T00:00:00Z".to_string(),
             updated_at: "2026-12-01T00:00:00Z".to_string(),

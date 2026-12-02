@@ -2790,7 +2790,7 @@ where
             }
         }
 
-        let latest_cfg = reload_translation_config(data_dir, config);
+        let latest_cfg = config;
         let (speaker_hints, seg_gap_used) = if let Some(ref aud_path) = audio_source {
             postprocess_ocr_segment_audio(
                 data_dir,
@@ -3315,7 +3315,7 @@ where
     let mut translated_all: Vec<SubtitleCue> = existing_partial.map(|b| b.cues).unwrap_or_default();
 
     if translated_all.len() < raw_all.len() {
-        let latest_cfg = reload_translation_config(data_dir, config);
+        let latest_cfg = config;
         let start_idx = translated_all.len();
         on_progress(
             22,
@@ -3362,7 +3362,7 @@ where
         );
         let offset_ms = (chunk_idx as u64) * chunk_ms;
 
-        let latest_cfg = reload_translation_config(data_dir, config);
+        let latest_cfg = config;
         let needs_pcm_wav =
             is_cloud && (config.skip_music_whisper || latest_cfg.use_speaker_diarization);
         let temp_pcm_wav = if needs_pcm_wav {
@@ -3506,7 +3506,7 @@ where
         };
         cleanup_whisper_cues(&mut chunk_cues);
 
-        let latest_cfg = reload_translation_config(data_dir, config);
+        let latest_cfg = config;
         let speaker_hints = if latest_cfg.use_speaker_diarization
             && crate::diarize::ensure_wespeaker_model(data_dir)
                 .await
@@ -3855,15 +3855,6 @@ pub async fn resolve_youtube_title_if_missing(video_id: &str, title: String) -> 
     title
 }
 
-fn reload_translation_config(data_dir: &Path, config: &AppConfig) -> AppConfig {
-    let mut latest = load_config(data_dir);
-    if let Some(target) = &config.retry_target_lang {
-        latest.target_lang = target.clone();
-        latest.retry_target_lang = Some(target.clone());
-    }
-    latest
-}
-
 pub async fn translate_video_subtitles<F>(
     data_dir: &Path,
     bin_dir: &Path,
@@ -3956,7 +3947,7 @@ where
     let _ = fs::remove_file(&bak_path);
 
     // If extract_raw_cues already translated each chunk progressively, skip re-translating already translated cues
-    let latest_cfg = reload_translation_config(data_dir, config);
+    let latest_cfg = config;
     let already_done = cues.iter().all(|c| !c.translated.is_empty())
         && signs.iter().all(|s| !s.translated.is_empty());
     if already_done && (!cues.is_empty() || !signs.is_empty()) {
@@ -5040,20 +5031,24 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn retry_target_survives_config_reload() {
-        let dir = std::env::temp_dir().join(format!("ytcs-retry-config-{}", uuid::Uuid::new_v4()));
+    #[tokio::test]
+    async fn translation_keeps_snapshot_when_settings_change_mid_job() {
+        let dir = std::env::temp_dir().join(format!("ytcs-snapshot-{}", uuid::Uuid::new_v4()));
         let mut config = AppConfig::default();
-        config.retry_target_lang = Some("Japanese".into());
-        assert_eq!(
-            reload_translation_config(&dir, &config).target_lang,
-            "Japanese"
-        );
-        config.retry_target_lang = None;
-        assert_eq!(
-            reload_translation_config(&dir, &config).target_lang,
-            AppConfig::default().target_lang
-        );
+        config.target_lang = "Japanese".into();
+        let mut cue = mk_cue(0, 1000, "original");
+        cue.translated = "translated".into();
+        save_raw_cache(&dir, "fixture", "fixture", &[cue], false, 0, 0);
+        let result = translate_video_subtitles(&dir, &dir, &config, "url", "fixture", "title", |_, _| {
+            let mut updated = config.clone();
+            updated.target_lang = "English".into();
+            fs::write(dir.join("config.json"), serde_json::to_vec(&updated).unwrap()).unwrap();
+        }).await.unwrap();
+        assert_eq!(load_config(&dir).target_lang, "English");
+        assert_eq!(result.target_lang, "Japanese");
+        assert!(load_cached_subtitles(&dir, "fixture", "Japanese").is_some());
+        assert!(load_cached_subtitles(&dir, "fixture", "English").is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
