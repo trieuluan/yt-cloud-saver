@@ -3,7 +3,7 @@ use crate::tools::{
     build_env_path, find_binary, scan_remote_videos, scan_subtitle_video_ids, verify_remote_ready,
     CloudFileInfo,
 };
-use crate::translate::{iso639_2_lang_code, translate_video_subtitles, write_srt_file};
+use crate::translate::{iso639_2_lang_code, translate_video_subtitles, write_srt_file, TranslateEvent};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -43,6 +43,7 @@ fn recent_done_cloud_ids(jobs: &[Job], now: DateTime<Utc>) -> HashSet<&str> {
 pub struct JobConfigSnapshot {
     target_lang: String,
     ocr_gap_fill_whisper: bool,
+    use_whisper_fallback: bool,
     use_speaker_diarization: bool,
     ocr_mode: String,
     whisper_mode: String,
@@ -69,10 +70,327 @@ impl From<&AppConfig> for JobConfigSnapshot {
     fn from(c: &AppConfig) -> Self {
         Self {
             target_lang: c.target_lang.clone(), ocr_gap_fill_whisper: c.ocr_gap_fill_whisper,
+            use_whisper_fallback: c.use_whisper_fallback,
             use_speaker_diarization: c.use_speaker_diarization, ocr_mode: c.ocr_mode.clone(),
             whisper_mode: c.whisper_mode.clone(), ocr_suggestions: c.ocr_suggestions,
             ai_provider: c.ai_provider.clone(), ai_model: c.ai_profiles.get(&c.ai_provider).map(|p| p.model.clone()).unwrap_or_else(|| c.ai_model.clone()),
             whisper_model: c.whisper_model.clone(), rclone_remote: safe_remote(&c.rclone_remote), quality: c.quality.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslationTrack {
+    pub id: String,
+    pub processed_ms: u64,
+    pub total_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "PhaseValue")]
+pub struct TranslationPhase {
+    pub id: String,
+    pub status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PhaseValue { Legacy(String), Current { id: String, status: String } }
+
+impl From<PhaseValue> for TranslationPhase {
+    fn from(value: PhaseValue) -> Self {
+        match value {
+            PhaseValue::Legacy(id) => Self { id, status: "pending".into() },
+            PhaseValue::Current { id, status } => Self { id, status },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslationState {
+    #[serde(skip)]
+    pub phase: String,
+    #[serde(skip)]
+    pub step: Option<String>,
+    pub phases: Vec<TranslationPhase>,
+    pub tracks: Vec<TranslationTrack>,
+    pub steps: Vec<String>,
+    pub providers: HashMap<String, String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TranslationSource {
+    Ocr,
+    Whisper,
+    YoutubeCc,
+}
+
+type Step = String;
+type Providers = HashMap<String, String>;
+
+fn planned_source_from_snapshot(
+    s: &JobConfigSnapshot,
+    ocr_ready: bool,
+    source_override: Option<&str>,
+    raw_cache: Option<(&str, bool)>,
+) -> TranslationSource {
+    if let Some((raw_source, partial)) = raw_cache {
+        if !partial {
+            if raw_source.starts_with("hardsub-ocr") {
+                return TranslationSource::Ocr;
+            }
+            if raw_source.contains("whisper") {
+                return TranslationSource::Whisper;
+            }
+            if raw_source == "youtube-cc" {
+                return TranslationSource::YoutubeCc;
+            }
+        } else if source_override.is_none() && raw_source == "whisper" {
+            return TranslationSource::Whisper;
+        }
+    }
+    if source_override == Some("whisper") {
+        return TranslationSource::Whisper;
+    }
+    if source_override == Some("ocr") {
+        return TranslationSource::Ocr;
+    }
+    if s.ocr_mode != "off" && (s.ocr_mode == "ocr_only" || ocr_ready) {
+        TranslationSource::Ocr
+    } else {
+        TranslationSource::Whisper
+    }
+}
+
+fn planned_translation_source(data_dir: &Path, video_id: &str, s: &JobConfigSnapshot) -> TranslationSource {
+    let ocr_ready = crate::ocr::is_ocr_ready(data_dir);
+    let source_override = crate::translate::peek_source_override(data_dir, video_id);
+    let raw_cache = crate::translate::peek_raw_cache_source(data_dir, video_id);
+    planned_source_from_snapshot(
+        s,
+        ocr_ready,
+        source_override.as_deref(),
+        raw_cache.as_ref().map(|(src, partial)| (src.as_str(), *partial)),
+    )
+}
+
+fn allowlisted_whisper_label(s: &JobConfigSnapshot) -> String {
+    let label = |value: &str, allowed: &[&str]| {
+        if allowed.contains(&value) { value.to_string() } else { "other".into() }
+    };
+    if s.whisper_mode == "cloud" {
+        "Whisper Cloud".into()
+    } else {
+        format!("Whisper {}", label(&s.whisper_model, &["tiny", "base", "small", "medium", "large"]))
+    }
+}
+
+fn safe_model_label(model: &str) -> Option<&str> {
+    let m = model.trim();
+    if !m.is_empty()
+        && m.len() <= 64
+        && m.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b':' | b'/'))
+    {
+        Some(m)
+    } else {
+        None
+    }
+}
+
+fn build_steps_and_providers(s: &JobConfigSnapshot, source: TranslationSource) -> (Vec<Step>, Providers) {
+    let mut steps = Vec::new();
+    let mut providers = HashMap::new();
+    // Provider identifiers are allowlisted: arbitrary configuration may contain credentials.
+    let label = |value: &str, allowed: &[&str]| if allowed.contains(&value) { value.to_string() } else { "other".into() };
+    let base_provider = if s.ai_provider == "gemini" && s.ai_model.starts_with("gemini-2.5") {
+        "Gemini 2.5".into()
+    } else {
+        label(&s.ai_provider, &["gemini", "openai", "ollama", "openrouter", "anthropic"])
+    };
+    let translate_provider = if base_provider == "other" {
+        base_provider
+    } else if let Some(model) = safe_model_label(&s.ai_model) {
+        format!("{base_provider} ({model})")
+    } else {
+        base_provider
+    };
+    providers.insert("translate".into(), translate_provider);
+
+    match source {
+        TranslationSource::Whisper => {
+            steps.push("download_audio".into());
+            if s.use_speaker_diarization { steps.push("diarization".into()); }
+            steps.push("whisper".into());
+            steps.push("translate".into());
+            steps.push("write_sub".into());
+            providers.insert("whisper".into(), allowlisted_whisper_label(s));
+        }
+        TranslationSource::Ocr => {
+            steps.push("download_video".into());
+            let need_audio = s.use_speaker_diarization || (s.ocr_gap_fill_whisper && s.use_whisper_fallback);
+            if need_audio { steps.push("download_audio".into()); }
+            if s.use_speaker_diarization { steps.push("diarization".into()); }
+            steps.push("ocr".into());
+            if s.ocr_gap_fill_whisper && s.use_whisper_fallback {
+                steps.push("gap_fill_whisper".into());
+                providers.insert("whisper".into(), allowlisted_whisper_label(s));
+            }
+            if s.ocr_suggestions { steps.push("ocr_suggestions".into()); }
+            steps.push("translate".into());
+            steps.push("write_sub".into());
+            providers.insert("ocr".into(), if cfg!(target_os = "macos") { "Apple Vision".into() } else { "PP-OCRv4".into() });
+        }
+        TranslationSource::YoutubeCc => {
+            steps.push("translate".into());
+            steps.push("write_sub".into());
+        }
+    }
+    (steps, providers)
+}
+
+fn default_translation_phases() -> Vec<TranslationPhase> {
+    ["prepare", "process", "complete"].into_iter().enumerate().map(|(i, id)| TranslationPhase {
+        id: id.into(), status: if i == 0 { "active" } else { "pending" }.into(),
+    }).collect()
+}
+
+fn macro_phase_index(phase: &str, step: &str, track: Option<&str>) -> usize {
+    match phase {
+        "complete" => 2,
+        "process" | "translate" => 1,
+        "prepare" => 0,
+        _ => {
+            if track.is_some() || matches!(step, "ocr" | "ocr_complete" | "whisper" | "transcription_complete" | "ocr_suggestions" | "translate" | "translation_complete") {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+impl TranslationState {
+    fn from_source(s: &JobConfigSnapshot, source: TranslationSource) -> Self {
+        let (steps, providers) = build_steps_and_providers(s, source);
+        Self {
+            phase: "prepare".into(),
+            step: None,
+            phases: default_translation_phases(),
+            tracks: vec![],
+            steps,
+            providers,
+        }
+    }
+
+    fn for_job(data_dir: &Path, video_id: &str, s: &JobConfigSnapshot) -> Self {
+        let source = planned_translation_source(data_dir, video_id, s);
+        Self::from_source(s, source)
+    }
+
+    fn observe(&mut self, event: &TranslateEvent) {
+        if self.phases.is_empty() || self.phases.iter().any(|p| p.id != "prepare" && p.id != "process" && p.id != "complete") {
+            self.phases = default_translation_phases();
+        }
+        let next = macro_phase_index(event.phase, event.step, event.track);
+        let current = match self.phase.as_str() { "complete" => 2, "process" | "translate" => 1, _ => 0 };
+        if next >= current {
+            self.phase = ["prepare", "process", "complete"][next].into();
+            self.step = Some(event.step.into());
+            for (i, phase) in self.phases.iter_mut().enumerate() {
+                phase.status = if i < next || (next == 2 && i == 2) {
+                    "done"
+                } else if i == next {
+                    "active"
+                } else {
+                    "pending"
+                }.into();
+            }
+        }
+
+        if event.step == "youtube_cc" {
+            self.steps = vec!["translate".into(), "write_sub".into()];
+            self.providers.remove("ocr");
+            self.providers.remove("whisper");
+        }
+
+        // Auto-fallback from OCR to Whisper mid-job: if OCR never produced a track and Whisper starts, switch steps to Whisper.
+        if event.track == Some("whisper") && !self.tracks.iter().any(|t| t.id == "ocr") && self.steps.iter().any(|s| s == "ocr") {
+            let mut updated = Vec::new();
+            for step in &self.steps {
+                match step.as_str() {
+                    "download_video" | "gap_fill_whisper" | "ocr_suggestions" => {}
+                    "ocr" => {
+                        if !updated.iter().any(|s| s == "download_audio") {
+                            updated.push("download_audio".into());
+                        }
+                        updated.push("whisper".into());
+                    }
+                    _ => updated.push(step.clone()),
+                }
+            }
+            self.steps = updated;
+            self.providers.remove("ocr");
+        }
+
+        let is_ocr_job = self.tracks.iter().any(|t| t.id == "ocr") || self.steps.iter().any(|s| s == "ocr");
+        let is_whisper_job = !is_ocr_job && (
+            event.track == Some("whisper")
+                || self.tracks.iter().any(|t| t.id == "whisper")
+                || self.steps.iter().any(|s| s == "whisper")
+        );
+
+        let raw_track = match event.track {
+            Some("subtitle") => Some("translate"),
+            Some(id @ ("ocr" | "whisper" | "translate")) => Some(id),
+            _ => None,
+        };
+        let target_track = if is_whisper_job && (raw_track.is_some() || (event.phase == "complete" && self.tracks.iter().any(|t| t.id == "whisper"))) {
+            Some("whisper")
+        } else {
+            raw_track
+        };
+
+        if let Some(id) = target_track {
+            if !self.tracks.iter().any(|t| t.id == id) {
+                let total_ms = self.tracks.iter().find_map(|track| track.total_ms);
+                self.tracks.push(TranslationTrack { id: id.into(), processed_ms: 0, total_ms, pending_ms: None });
+            }
+        }
+        if let Some(duration) = event.total_duration_ms.filter(|d| *d > 0) {
+            for track in &mut self.tracks { track.total_ms.get_or_insert(duration.max(track.processed_ms)); }
+        }
+        if let Some(id) = target_track {
+            let ocr_ms = if is_ocr_job {
+                self.tracks.iter().find(|t| t.id == "ocr").map(|t| t.processed_ms)
+            } else {
+                None
+            };
+            if let Some(track) = self.tracks.iter_mut().find(|t| t.id == id) {
+                if let Some(ms) = event.cue_end_ms {
+                    let ms = track.total_ms.map_or(ms, |duration| ms.min(duration));
+                    if is_ocr_job && id == "translate" {
+                        track.pending_ms = Some(track.pending_ms.unwrap_or(0).max(ms));
+                        track.processed_ms = track.processed_ms.max(ms.min(ocr_ms.unwrap_or(0)));
+                        // Whisper 1-track processedMs tracks cues that completed both transcription and translation;
+                        // do not advance to raw_all (100%) while translation batches are still running.
+                    } else if is_whisper_job && matches!(event.step, "transcription_complete" | "cache_loaded") && event.phase != "complete" {
+                        // Whisper 1-track processedMs tracks cues that completed both transcription and translation;
+                        // do not advance to raw_all (100%) while translation batches are still running.
+                    } else {
+                        track.processed_ms = track.processed_ms.max(ms);
+                    }
+                }
+            }
+        }
+        if is_ocr_job && target_track == Some("ocr") {
+            let ocr_ms = self.tracks.iter().find(|t| t.id == "ocr").map_or(0, |t| t.processed_ms);
+            if let Some(track) = self.tracks.iter_mut().find(|t| t.id == "translate") {
+                track.processed_ms = track.processed_ms.max(track.pending_ms.unwrap_or(0).min(ocr_ms));
+            }
         }
     }
 }
@@ -108,6 +426,14 @@ pub struct Job {
     pub step: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_snapshot: Option<JobConfigSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phases: Option<Vec<TranslationPhase>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracks: Option<Vec<TranslationTrack>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub providers: Option<HashMap<String, String>>,
     #[serde(default)]
     pub phase_progress: u8,
     #[serde(default)]
@@ -126,6 +452,7 @@ fn execution_config(job: &Job, current: &AppConfig) -> AppConfig {
     if let Some(s) = &job.config_snapshot {
         cfg.target_lang = s.target_lang.clone();
         cfg.ocr_gap_fill_whisper = s.ocr_gap_fill_whisper;
+        cfg.use_whisper_fallback = s.use_whisper_fallback;
         cfg.use_speaker_diarization = s.use_speaker_diarization;
         cfg.ocr_mode = s.ocr_mode.clone();
         cfg.whisper_mode = s.whisper_mode.clone();
@@ -185,6 +512,270 @@ mod retry_tests {
         phase(&m, "uploading", 43).await; assert!(!m.get("test").await.unwrap().retrying);
         m.mark_upload_retry("test", "restart").await; phase(&m, "done", 100).await;
         assert!(!m.get("test").await.unwrap().retrying);
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+    #[test] fn dump_translate_job_examples() {
+        for (name, ocr_mode, gap, diarization, suggestions) in [
+            ("ocr_translate_running", "auto", true, false, false),
+            ("whisper_running", "off", false, false, false),
+            ("gap_fill_off_diarization_on", "auto", false, true, false),
+        ] {
+            let mut s = JobConfigSnapshot::default();
+            s.ocr_mode = ocr_mode.into();
+            s.ocr_gap_fill_whisper = gap;
+            s.use_speaker_diarization = diarization;
+            s.ocr_suggestions = suggestions;
+            let source = if ocr_mode == "off" { TranslationSource::Whisper } else { TranslationSource::Ocr };
+            let mut state = TranslationState::from_source(&s, source);
+            if source == TranslationSource::Whisper {
+                state.observe(&TranslateEvent { progress: 45, stage_text: "Whisper chunk 1/1 (45%)".into(), stage_code: "recognizing", phase: "process", track: Some("whisper"), step: "transcription_complete", cue_end_ms: Some(900_000), total_duration_ms: Some(900_000) });
+                state.observe(&TranslateEvent { progress: 65, stage_text: "Translating chunk 1/1 (65%)".into(), stage_code: "translating", phase: "process", track: Some("translate"), step: "translation_complete", cue_end_ms: Some(320_000), total_duration_ms: Some(900_000) });
+            } else {
+                state.observe(&TranslateEvent { progress: 40, stage_text: "Scanning Hardsub segment 1/2...".into(), stage_code: "recognizing", phase: "process", track: Some("ocr"), step: "ocr_complete", cue_end_ms: Some(490_000), total_duration_ms: Some(900_000) });
+                state.observe(&TranslateEvent { progress: 60, stage_text: "Translating OCR segment 1/2 (60%)...".into(), stage_code: "translating", phase: "process", track: Some("translate"), step: "translation_complete", cue_end_ms: Some(320_000), total_duration_ms: Some(900_000) });
+            }
+            let mut job = fixture();
+            job.kind = "translate".into();
+            job.status = "downloading".into();
+            job.progress = 60;
+            job.stage_code = Some("translating".into());
+            job.stage_text = "Translating...".into();
+            job.phase = Some(state.phase);
+            job.step = state.step;
+            job.phases = Some(state.phases);
+            job.tracks = Some(state.tracks);
+            job.steps = Some(state.steps);
+            job.providers = Some(state.providers);
+            job.config_snapshot = Some(s);
+            println!("{}: {}", name, serde_json::to_string_pretty(&job).unwrap());
+        }
+    }
+    #[test] fn steps_snapshot_combinations() {
+        let mut s = JobConfigSnapshot::default();
+        s.ocr_mode = "auto".into();
+        s.ocr_gap_fill_whisper = false; s.use_speaker_diarization = true; s.ocr_suggestions = false;
+        assert_eq!(build_steps_and_providers(&s, TranslationSource::Ocr).0, ["download_video", "download_audio", "diarization", "ocr", "translate", "write_sub"]);
+
+        s.use_speaker_diarization = false;
+        assert_eq!(build_steps_and_providers(&s, TranslationSource::Ocr).0, ["download_video", "ocr", "translate", "write_sub"]);
+        assert_eq!(build_steps_and_providers(&s, TranslationSource::Whisper).0, ["download_audio", "whisper", "translate", "write_sub"]);
+        assert_eq!(build_steps_and_providers(&s, TranslationSource::YoutubeCc).0, ["translate", "write_sub"]);
+
+        s.use_speaker_diarization = true; s.ocr_gap_fill_whisper = true; s.ocr_suggestions = true;
+        s.ai_provider = "gemini".into(); s.ai_model = "gemini-2.5-flash".into(); s.whisper_model = "small".into();
+        let (steps, providers) = build_steps_and_providers(&s, TranslationSource::Ocr);
+        assert_eq!(steps, ["download_video", "download_audio", "diarization", "ocr", "gap_fill_whisper", "ocr_suggestions", "translate", "write_sub"]);
+        assert_eq!(providers["ocr"], if cfg!(target_os = "macos") { "Apple Vision" } else { "PP-OCRv4" });
+        assert_eq!(providers["translate"], "Gemini 2.5 (gemini-2.5-flash)");
+        assert_eq!(providers["whisper"], "Whisper small");
+        s.ai_model = "bad?key=secret".into();
+        assert_eq!(build_steps_and_providers(&s, TranslationSource::Ocr).1["translate"], "gemini");
+    }
+    #[test] fn translation_before_ocr_is_clamped_and_catches_up() {
+        let mut state = TranslationState::from_source(&JobConfigSnapshot::default(), TranslationSource::Ocr);
+        let event = |track, ms| TranslateEvent { progress: 50, stage_text: String::new(), stage_code: "progress", phase: "process", track: Some(track), step: "progress", cue_end_ms: Some(ms), total_duration_ms: Some(1000) };
+        state.observe(&event("translate", 900));
+        assert_eq!(state.tracks[0].processed_ms, 0);
+        state.observe(&event("ocr", 500));
+        assert_eq!(state.tracks[0].processed_ms, 500);
+        state.observe(&event("ocr", 100));
+        assert_eq!(state.tracks[0].processed_ms, 500);
+        state.observe(&event("ocr", 950));
+        assert_eq!(state.tracks[0].processed_ms, 900);
+    }
+    #[test] fn translation_snapshot_json_and_invariants() {
+        let mut config = AppConfig::default();
+        config.ocr_gap_fill_whisper = true;
+        config.use_speaker_diarization = false;
+        config.ocr_suggestions = true;
+        config.ai_api_key = "secret-fixture".into();
+        let mut snapshot = TranslationState::from_source(&JobConfigSnapshot::from(&config), TranslationSource::Ocr);
+        let event = |phase, track, ms, duration| TranslateEvent {
+            progress: 50, stage_text: String::new(), stage_code: "progress", phase,
+            track: Some(track), step: "progress", cue_end_ms: Some(ms), total_duration_ms: duration,
+        };
+        snapshot.observe(&event("prepare", "ocr", 800, None));
+        assert_eq!(snapshot.phases[0].status, "active");
+        assert_eq!(snapshot.phases[1].status, "pending");
+        assert_eq!(snapshot.tracks[0].total_ms, None);
+        snapshot.observe(&event("process", "ocr", 100, Some(1000)));
+        snapshot.observe(&event("process", "subtitle", 900, None));
+        assert_eq!(snapshot.phases[0].status, "done");
+        assert_eq!(snapshot.phases[1].status, "active");
+        assert_eq!(snapshot.phases[2].status, "pending");
+        assert_eq!(snapshot.tracks[0].processed_ms, 800);
+        assert_eq!(snapshot.tracks[1].processed_ms, 800);
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["phases"][0]["status"], "done");
+        assert_eq!(json["phases"][1]["status"], "active");
+        assert_eq!(json["tracks"][0]["processedMs"], 800);
+        assert!(json["steps"].as_array().unwrap().contains(&serde_json::json!("gap_fill_whisper")));
+        assert!(!json["steps"].as_array().unwrap().contains(&serde_json::json!("diarization")));
+        assert!(!json.to_string().contains("secret-fixture"));
+        let mut legacy = fixture();
+        assert!(legacy.tracks.is_none());
+        legacy.tracks = Some(snapshot.tracks);
+        let restored: Job = serde_json::from_str(&serde_json::to_string(&legacy).unwrap()).unwrap();
+        assert_eq!(restored.tracks.unwrap()[1].processed_ms, 800);
+    }
+    #[tokio::test] async fn translation_phase_and_tracks_are_monotonic() {
+        let m = manager();
+        let mut job = fixture();
+        job.kind = "translate".into(); job.status = "downloading".into();
+        let snapshot = JobConfigSnapshot::default();
+        let state = TranslationState::from_source(&snapshot, TranslationSource::Ocr);
+        job.config_snapshot = Some(snapshot);
+        job.phase = Some(state.phase); job.phases = Some(state.phases); job.tracks = Some(state.tracks);
+        job.steps = Some(state.steps); job.providers = Some(state.providers);
+        m.inner.lock().await.jobs.push(job);
+        let event = |phase, track, step, ms| TranslateEvent { progress: 30, stage_text: "legacy".into(), stage_code: step, phase, track, step, cue_end_ms: ms, total_duration_ms: Some(900_000) };
+        m.update_translation("test", event("prepare", None, "download_video", None)).await;
+        let prep = m.get("test").await.unwrap();
+        assert_eq!(prep.phase.as_deref(), Some("prepare"));
+        assert_eq!(prep.phases.as_ref().unwrap()[0].status, "active");
+        assert_eq!(prep.phases.as_ref().unwrap()[1].status, "pending");
+
+        // Concurrent middle phase: OCR 490k/900k then translate 320k stays in "process", never marks recognition done.
+        m.update_translation("test", event("process", Some("ocr"), "ocr_complete", Some(490_000))).await;
+        m.update_translation("test", event("process", Some("translate"), "translation_complete", Some(320_000))).await;
+        let mid = m.get("test").await.unwrap();
+        assert_eq!(mid.phase.as_deref(), Some("process"));
+        assert_eq!(mid.phases.as_ref().unwrap()[0].status, "done");
+        assert_eq!(mid.phases.as_ref().unwrap()[1].status, "active");
+        assert_eq!(mid.phases.as_ref().unwrap()[2].status, "pending");
+        assert_eq!(mid.tracks.as_ref().unwrap()[0].processed_ms, 490_000);
+        assert_eq!(mid.tracks.as_ref().unwrap()[1].processed_ms, 320_000);
+
+        // Next OCR event & out-of-order prepare event must not regress phase.
+        m.update_translation("test", event("process", Some("ocr"), "ocr_complete", Some(700_000))).await;
+        m.update_translation("test", event("prepare", None, "prepare", None)).await;
+        let next = m.get("test").await.unwrap();
+        assert_eq!(next.phase.as_deref(), Some("process"));
+        assert_eq!(next.step.as_deref(), Some("ocr_complete"));
+        assert_eq!(next.tracks.as_ref().unwrap()[0].processed_ms, 700_000);
+        assert_eq!(next.tracks.as_ref().unwrap()[1].processed_ms, 320_000);
+        assert_eq!(next.phases.as_ref().unwrap()[1].status, "active");
+        assert_eq!(next.phases.as_ref().unwrap()[2].status, "pending");
+
+        // Only actual finalize moves to complete.
+        m.update_translation("test", event("complete", None, "complete", Some(900_000))).await;
+        let done = m.get("test").await.unwrap();
+        assert_eq!(done.phase.as_deref(), Some("complete"));
+        assert_eq!(done.phases.unwrap()[2].status, "done");
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+    #[tokio::test] async fn production_whisper_single_track_and_not_clamped() {
+        let m = manager();
+        let mut cfg = AppConfig::default();
+        cfg.ocr_mode = "off".into();
+        cfg.ocr_gap_fill_whisper = true;
+        cfg.ocr_suggestions = false;
+        let snapshot = JobConfigSnapshot::from(&cfg);
+        let state = TranslationState::for_job(&m.data_dir, "vid-w", &snapshot);
+        assert_eq!(state.steps, ["download_audio", "whisper", "translate", "write_sub"]);
+        assert!(!state.providers.contains_key("ocr"));
+        assert!(state.providers.contains_key("whisper"));
+        let mut job = fixture();
+        job.kind = "translate".into(); job.status = "downloading".into();
+        job.config_snapshot = Some(snapshot);
+        job.phase = Some(state.phase); job.phases = Some(state.phases); job.tracks = Some(state.tracks);
+        job.steps = Some(state.steps); job.providers = Some(state.providers);
+        m.inner.lock().await.jobs.push(job);
+        m.update_translation("test", TranslateEvent {
+            progress: 40, stage_text: "Whisper chunk 1/1 (40%)".into(), stage_code: "recognizing",
+            phase: "process", track: Some("whisper"), step: "transcription_complete",
+            cue_end_ms: Some(900_000), total_duration_ms: None,
+        }).await;
+        let mid = m.get("test").await.unwrap();
+        assert_eq!(mid.phase.as_deref(), Some("process"));
+        assert_eq!(mid.tracks.as_ref().unwrap().len(), 1);
+        assert_eq!(mid.tracks.as_ref().unwrap()[0].id, "whisper");
+        // Recognition finished (900_000 raw), but translation hasn't finished yet -> processed_ms must NOT jump to 900_000!
+        assert_eq!(mid.tracks.as_ref().unwrap()[0].processed_ms, 0);
+        assert_eq!(mid.tracks.as_ref().unwrap()[0].total_ms, None);
+        m.update_translation("test", TranslateEvent {
+            progress: 70, stage_text: "Translating chunk 1/1 (70%)".into(), stage_code: "translating",
+            phase: "process", track: Some("translate"), step: "translation_complete",
+            cue_end_ms: Some(320_000), total_duration_ms: Some(900_000),
+        }).await;
+        let after = m.get("test").await.unwrap();
+        assert_eq!(after.phase.as_deref(), Some("process"));
+        assert_eq!(after.phases.as_ref().unwrap()[0].status, "done");
+        assert_eq!(after.phases.as_ref().unwrap()[1].status, "active");
+        assert_eq!(after.tracks.as_ref().unwrap().len(), 1);
+        assert_eq!(after.tracks.as_ref().unwrap()[0].id, "whisper");
+        assert_eq!(after.tracks.as_ref().unwrap()[0].processed_ms, 320_000);
+        assert_eq!(after.tracks.as_ref().unwrap()[0].total_ms, Some(900_000));
+        m.update_translation("test", TranslateEvent {
+            progress: 100, stage_text: "Done".into(), stage_code: "done",
+            phase: "complete", track: None, step: "complete",
+            cue_end_ms: Some(900_000), total_duration_ms: Some(900_000),
+        }).await;
+        let done = m.get("test").await.unwrap();
+        assert_eq!(done.tracks.as_ref().unwrap()[0].processed_ms, 900_000);
+        assert!(done.phases.as_ref().unwrap().iter().all(|p| p.status == "done"));
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+    #[tokio::test] async fn production_youtube_cc_runtime_fallback_not_clamped() {
+        let m = manager();
+        let snapshot = JobConfigSnapshot::default();
+        let state = TranslationState::from_source(&snapshot, TranslationSource::Ocr);
+        let mut job = fixture();
+        job.kind = "translate".into(); job.status = "downloading".into();
+        job.config_snapshot = Some(snapshot);
+        job.phase = Some(state.phase); job.phases = Some(state.phases); job.tracks = Some(state.tracks);
+        job.steps = Some(state.steps); job.providers = Some(state.providers);
+        m.inner.lock().await.jobs.push(job);
+        m.update_translation("test", TranslateEvent::stage(50, "extract", "preparing", "youtube_cc", "Using YouTube captions...")).await;
+        m.update_translation("test", TranslateEvent {
+            progress: 75, stage_text: "Translating batch 1/2 (75%)".into(), stage_code: "translating",
+            phase: "translate", track: Some("translate"), step: "translation_complete",
+            cue_end_ms: Some(420_000), total_duration_ms: None,
+        }).await;
+        let mid = m.get("test").await.unwrap();
+        assert_eq!(mid.steps.as_ref().unwrap(), &["translate", "write_sub"]);
+        assert!(!mid.providers.as_ref().unwrap().contains_key("ocr"));
+        assert_eq!(mid.tracks.as_ref().unwrap()[0].id, "translate");
+        assert_eq!(mid.tracks.as_ref().unwrap()[0].processed_ms, 420_000);
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+    #[tokio::test] async fn production_analyzing_noise_and_cache_resume() {
+        let m = manager();
+        let mut cfg = AppConfig::default();
+        cfg.ocr_mode = "ocr_only".into();
+        cfg.ocr_gap_fill_whisper = false;
+        cfg.use_speaker_diarization = true;
+        cfg.ocr_suggestions = false;
+        let snapshot = JobConfigSnapshot::from(&cfg);
+        let state = TranslationState::for_job(&m.data_dir, "vid-n", &snapshot);
+        assert_eq!(state.steps, ["download_video", "download_audio", "diarization", "ocr", "translate", "write_sub"]);
+        let mut job = fixture();
+        job.kind = "translate".into(); job.status = "downloading".into();
+        job.config_snapshot = Some(snapshot);
+        job.phase = Some(state.phase); job.phases = Some(state.phases); job.tracks = Some(state.tracks);
+        job.steps = Some(state.steps); job.providers = Some(state.providers);
+        m.inner.lock().await.jobs.push(job);
+        // When ocrSuggestions is false, analyzing_noise is suppressed to recognizing.
+        m.update_translation("test", TranslateEvent::stage(30, "extract", "analyzing_noise", "ocr_suggestions", "Analyzing...")).await;
+        assert_eq!(m.get("test").await.unwrap().stage_code.as_deref(), Some("recognizing"));
+        // Cache resume (raw whisper) keeps 1 track and completes cleanly.
+        m.update_translation("test", TranslateEvent {
+            progress: 50, stage_text: "Loaded cached transcription, resuming translation...".into(),
+            stage_code: "preparing", phase: "extract", track: Some("ocr"), step: "cache_loaded",
+            cue_end_ms: Some(450_000), total_duration_ms: None,
+        }).await;
+        m.update_translation("test", TranslateEvent {
+            progress: 100, stage_text: "Done".into(), stage_code: "done",
+            phase: "complete", track: None, step: "complete", cue_end_ms: Some(450_000), total_duration_ms: None,
+        }).await;
+        m.update_job("test", Some("done"), Some(100), Some(JobStage::Code("translate_done")), None, None).await;
+        let done = m.get("test").await.unwrap();
+        assert_eq!(done.status, "done");
+        assert_eq!(done.phase.as_deref(), Some("complete"));
+        assert_eq!(done.stage_code.as_deref(), Some("translate_done"));
+        assert_eq!(done.tracks.as_ref().unwrap()[0].processed_ms, 450_000);
+        assert_eq!(done.tracks.as_ref().unwrap()[0].total_ms, None);
+        assert!(done.phases.unwrap().iter().all(|p| p.status == "done"));
         fs::remove_dir_all(&m.data_dir).unwrap();
     }
     #[test] fn cloud_uses_snapshot_after_settings_change() {
@@ -931,6 +1522,7 @@ impl JobManager {
             phase: None,
             step: None,
             config_snapshot: Some(JobConfigSnapshot::from(&config)),
+            phases: None, tracks: None, steps: None, providers: None,
             phase_progress: 0,
             phase_total_bytes: None,
             retrying: false,
@@ -966,6 +1558,8 @@ impl JobManager {
         }
 
         let now = Utc::now().to_rfc3339();
+        let snapshot = JobConfigSnapshot::from(&config);
+        let translation = TranslationState::for_job(&self.data_dir, &video_id, &snapshot);
         let job = Job {
             id: Uuid::new_v4().to_string(),
             kind: "translate".to_string(),
@@ -983,9 +1577,11 @@ impl JobManager {
             file_name: None,
             size_text: None,
             speed_text: None,
-            phase: None,
-            step: None,
-            config_snapshot: Some(JobConfigSnapshot::from(&config)),
+            phase: Some(translation.phase),
+            step: translation.step,
+            config_snapshot: Some(snapshot),
+            phases: Some(translation.phases), tracks: Some(translation.tracks),
+            steps: Some(translation.steps), providers: Some(translation.providers),
             phase_progress: 0,
             phase_total_bytes: None,
             retrying: false,
@@ -1015,28 +1611,22 @@ impl JobManager {
                 st.cancels.insert(job_id.clone(), tx);
             }
 
-            let mgr_prog = Arc::clone(&mgr);
-            let jid_prog = job_id.clone();
-            let handle = tokio::runtime::Handle::current();
-
-            let res = tokio::select! {
-                _ = &mut rx => Err("Cancelled".to_string()),
-                r = translate_video_subtitles(
-                    &mgr.data_dir,
-                    &mgr.bin_dir,
-                    &config,
-                    &url,
-                    &video_id,
-                    &title,
-                    |pct, text| {
-                        let m = Arc::clone(&mgr_prog);
-                        let id = jid_prog.clone();
-                        handle.spawn(async move {
-                            m.update_job(&id, None, Some(pct), Some(JobStage::Text(text)), None, None).await;
-                        });
-                    },
-                ) => r,
+            let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+            let pipeline = translate_video_subtitles(
+                &mgr.data_dir, &mgr.bin_dir, &config, &url, &video_id, &title,
+                |event| { let _ = events_tx.send(event); },
+            );
+            tokio::pin!(pipeline);
+            let res = loop {
+                tokio::select! {
+                    _ = &mut rx => break Err("Cancelled".to_string()),
+                    Some(event) = events_rx.recv() => mgr.update_translation(&job_id, event).await,
+                    result = &mut pipeline => break result,
+                }
             };
+            while let Ok(event) = events_rx.try_recv() {
+                mgr.update_translation(&job_id, event).await;
+            }
 
             {
                 let mut st = mgr.inner.lock().await;
@@ -1130,7 +1720,16 @@ impl JobManager {
             let mut job = old.clone();
             job.id = Uuid::new_v4().to_string();
             job.remote = config.ai_provider.clone();
-            job.config_snapshot = Some(JobConfigSnapshot::from(&config));
+            let snapshot = JobConfigSnapshot::from(&config);
+            let vid = job.video_id.as_deref().unwrap_or("");
+            let translation = TranslationState::for_job(&self.data_dir, vid, &snapshot);
+            job.config_snapshot = Some(snapshot);
+            job.phases = Some(translation.phases); job.tracks = Some(translation.tracks);
+            job.steps = Some(translation.steps); job.providers = Some(translation.providers);
+            job.phase = Some(translation.phase);
+            job.step = translation.step;
+            job.error_phase = None;
+            job.stage_text.clear();
             job.status = "downloading".into();
             job.progress = 5;
             job.stage_code = Some("translate_start".to_string());
@@ -1160,6 +1759,43 @@ impl JobManager {
             })
             .await,
         ))
+    }
+
+    async fn update_translation(&self, id: &str, event: TranslateEvent) {
+        let mut state = self.inner.lock().await;
+        if let Some(job) = state.jobs.iter_mut().find(|j| j.id == id && is_active(&j.status)) {
+            job.progress = job.progress.max(event.progress.min(100));
+            let mut translation = TranslationState {
+                phase: job.phase.take().unwrap_or_else(|| "prepare".into()),
+                step: job.step.take(),
+                phases: job.phases.take().unwrap_or_else(default_translation_phases),
+                tracks: job.tracks.take().unwrap_or_default(),
+                steps: job.steps.take().unwrap_or_default(),
+                providers: job.providers.take().unwrap_or_default(),
+            };
+            translation.observe(&event);
+            if translation.steps.iter().any(|s| s == "whisper") && !translation.providers.contains_key("whisper") {
+                if let Some(snapshot) = job.config_snapshot.as_ref() {
+                    translation.providers.insert("whisper".into(), allowlisted_whisper_label(snapshot));
+                }
+            }
+            job.phase = Some(translation.phase);
+            job.step = translation.step;
+            job.phases = Some(translation.phases);
+            job.tracks = Some(translation.tracks);
+            job.steps = Some(translation.steps);
+            job.providers = Some(translation.providers);
+            let allow_noise = job.config_snapshot.as_ref().is_some_and(|s| s.ocr_suggestions);
+            let stage_code = if event.stage_code == "analyzing_noise" && !allow_noise {
+                "recognizing"
+            } else {
+                event.stage_code
+            };
+            job.stage_code = Some(stage_code.into());
+            job.stage_text = event.stage_text.clone();
+            job.updated_at = Utc::now().to_rfc3339();
+            self.persist_locked(&state.jobs);
+        }
     }
 
     async fn update_job(&self, id: &str, status: Option<&str>, progress: Option<u8>, stage: Option<JobStage>, file_name: Option<String>, error: Option<String>) {
@@ -1373,7 +2009,7 @@ impl JobManager {
                     &job.url,
                     vid,
                     &job.title,
-                    |_, _| {},
+                    |_| {},
                 )
                 .await
                 {
@@ -1810,6 +2446,7 @@ mod library_tests {
             phase: None,
             step: None,
             config_snapshot: None,
+            phases: None, tracks: None, steps: None, providers: None,
             phase_progress: 0,
             phase_total_bytes: None,
             retrying: false,

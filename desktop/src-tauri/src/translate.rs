@@ -50,9 +50,16 @@ impl SubtitleCue {
             .ok_or("Cue has no OCR suggestion")?;
         let duplicate_decision = matches!(
             decision,
-            Some(OcrDecision::KeepFirst | OcrDecision::KeepSecond | OcrDecision::Merge | OcrDecision::KeepBoth)
+            Some(
+                OcrDecision::KeepFirst
+                    | OcrDecision::KeepSecond
+                    | OcrDecision::Merge
+                    | OcrDecision::KeepBoth
+            )
         );
-        if decision.is_some() && (review.suggestion.kind == SuggestionKind::Duplicate) != duplicate_decision {
+        if decision.is_some()
+            && (review.suggestion.kind == SuggestionKind::Duplicate) != duplicate_decision
+        {
             return Err("Suggestion cannot use this decision".to_string());
         }
         if decision == Some(OcrDecision::Accepted) {
@@ -162,7 +169,11 @@ pub async fn apply_ocr_text(
     if cue.start_ms != expected_start_ms || cue.original != expected_original {
         return Err("Cue changed; reload the review".to_string());
     }
-    if cue.ocr_review.as_ref().is_none_or(|review| review.suggestion.locked) {
+    if cue
+        .ocr_review
+        .as_ref()
+        .is_none_or(|review| review.suggestion.locked)
+    {
         return Err("OCR suggestion cannot be applied".to_string());
     }
     let line = IndexedSubtitleLine {
@@ -349,9 +360,13 @@ pub fn commit_ocr_review_changes(
         for change in &changes {
             let cue = cues.get(change.cue_index).ok_or("Cue not found")?;
             if cue.get("startMs").and_then(Value::as_u64) != Some(change.expected_start_ms)
-                || cue.get("original").and_then(Value::as_str) != Some(change.expected_original.as_str())
+                || cue.get("original").and_then(Value::as_str)
+                    != Some(change.expected_original.as_str())
             {
-                return Err(format!("Cue #{} changed; reload the review", change.cue_index + 1));
+                return Err(format!(
+                    "Cue #{} changed; reload the review",
+                    change.cue_index + 1
+                ));
             }
 
             match change.action.as_str() {
@@ -367,7 +382,10 @@ pub fn commit_ocr_review_changes(
                     }
                     if let Some(trans) = change.translated.as_deref() {
                         if !trans.trim().is_empty() {
-                            obj.insert("translated".into(), Value::String(trans.trim().to_string()));
+                            obj.insert(
+                                "translated".into(),
+                                Value::String(trans.trim().to_string()),
+                            );
                         }
                     }
                     if let Some(review) = obj.get_mut("ocrReview").and_then(Value::as_object_mut) {
@@ -387,9 +405,16 @@ pub fn commit_ocr_review_changes(
                     remove_indices.insert(change.cue_index);
                 }
                 "merge" => {
-                    let prev_idx = change.cue_index.checked_sub(1).ok_or("Missing previous cue for merge")?;
+                    let prev_idx = change
+                        .cue_index
+                        .checked_sub(1)
+                        .ok_or("Missing previous cue for merge")?;
                     let keep_idx = change.keep_index.unwrap_or(change.cue_index);
-                    let drop_idx = if keep_idx == change.cue_index { prev_idx } else { change.cue_index };
+                    let drop_idx = if keep_idx == change.cue_index {
+                        prev_idx
+                    } else {
+                        change.cue_index
+                    };
                     let obj = cues
                         .get_mut(keep_idx)
                         .and_then(Value::as_object_mut)
@@ -407,7 +432,10 @@ pub fn commit_ocr_review_changes(
                     }
                     if let Some(trans) = change.translated.as_deref() {
                         if !trans.trim().is_empty() {
-                            obj.insert("translated".into(), Value::String(trans.trim().to_string()));
+                            obj.insert(
+                                "translated".into(),
+                                Value::String(trans.trim().to_string()),
+                            );
                         }
                     }
                     if let Some(review) = obj.get_mut("ocrReview").and_then(Value::as_object_mut) {
@@ -416,7 +444,10 @@ pub fn commit_ocr_review_changes(
                     remove_indices.insert(drop_idx);
                 }
                 "keep_first" | "keep_second" => {
-                    let prev_idx = change.cue_index.checked_sub(1).ok_or("Missing previous cue")?;
+                    let prev_idx = change
+                        .cue_index
+                        .checked_sub(1)
+                        .ok_or("Missing previous cue")?;
                     let (keep_idx, drop_idx) = if change.action == "keep_first" {
                         (prev_idx, change.cue_index)
                     } else {
@@ -445,7 +476,8 @@ pub fn commit_ocr_review_changes(
     let data = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
     atomic_cache_write(&path, &data)?;
 
-    let bundle: SubtitleBundle = serde_json::from_slice(&data).map_err(|error| error.to_string())?;
+    let bundle: SubtitleBundle =
+        serde_json::from_slice(&data).map_err(|error| error.to_string())?;
     let downloads = std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join("Downloads"))
         .unwrap_or_else(std::env::temp_dir);
@@ -956,6 +988,17 @@ fn write_source_override(data_dir: &Path, video_id: &str, mode: &str) {
         let _ = fs::create_dir_all(parent);
     }
     let _ = fs::write(p, mode);
+}
+
+pub(crate) fn peek_source_override(data_dir: &Path, video_id: &str) -> Option<String> {
+    fs::read_to_string(source_override_path(data_dir, video_id))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn peek_raw_cache_source(data_dir: &Path, video_id: &str) -> Option<(String, bool)> {
+    load_raw_cache(data_dir, video_id).map(|r| (r.source, r.partial))
 }
 
 fn take_source_override(data_dir: &Path, video_id: &str) -> Option<String> {
@@ -1790,7 +1833,7 @@ async fn translate_batch_exact(
     Ok(())
 }
 
-async fn translate_cue_batches(
+async fn translate_cue_batches<F: Fn(TranslateEvent)>(
     cues: &mut [SubtitleCue],
     translated_all: &mut Vec<SubtitleCue>,
     data_dir: &Path,
@@ -1799,6 +1842,9 @@ async fn translate_cue_batches(
     latest_cfg: &AppConfig,
     memory: &mut TranslationMemory,
     speaker_hints: Option<&[String]>,
+    on_event: &F,
+    progress: u8,
+    total_duration_ms: Option<u64>,
 ) -> Result<(), String> {
     let title_opt = (!title.trim().is_empty()).then_some(title);
     for (b_idx, batch) in cues.chunks_mut(TRANSLATE_BATCH_SIZE).enumerate() {
@@ -1843,6 +1889,14 @@ async fn translate_cue_batches(
             cues: translated_all.clone(),
         };
         save_cached_subtitles(data_dir, &mut partial_bundle);
+        on_event(TranslateEvent::milestone(
+            progress,
+            "process",
+            Some("translate"),
+            "translation_complete",
+            &translated_all,
+            total_duration_ms,
+        ));
     }
     Ok(())
 }
@@ -2702,10 +2756,10 @@ async fn run_progressive_ocr_and_translate<F>(
     title: &str,
     tmp_dir: &Path,
     force_ocr: bool,
-    on_progress: &F,
+    on_event: &F,
 ) -> Result<Option<ExtractedRawBundle>, String>
 where
-    F: Fn(u8, String),
+    F: Fn(TranslateEvent),
 {
     let Some(session) = crate::ocr::pipeline::prepare_video_ocr_session(
         data_dir,
@@ -2715,7 +2769,7 @@ where
         video_id,
         tmp_dir,
         force_ocr,
-        on_progress,
+        on_event,
     )
     .await?
     else {
@@ -2725,13 +2779,20 @@ where
     let need_audio = config.use_speaker_diarization
         || (config.ocr_gap_fill_whisper && config.use_whisper_fallback);
     let audio_source = if need_audio {
-        on_progress(16, "Fetching compressed audio for WeSpeaker...".to_string());
+        on_event(TranslateEvent::stage(
+            16,
+            "prepare",
+            "downloading_audio",
+            "download_audio",
+            "Fetching compressed audio for WeSpeaker...",
+        ));
         download_compressed_audio_for_ocr(ytdlp, ffmpeg, bin_dir, config, url, video_id, tmp_dir)
             .await
     } else {
         None
     };
 
+    let total_duration_ms = session.duration_ms;
     let total_segs = session.segments.len().max(1);
     let engine_name = session.engine_name.clone();
     let hardsub_box = Some(session.locked_roi.hardsub_box);
@@ -2759,13 +2820,16 @@ where
             &mut last_progress,
             18 + (((seg_idx * 78) / total_segs) as u8).min(78),
         );
-        on_progress(
+        on_event(TranslateEvent::stage(
             scan_pct,
+            "process",
+            "recognizing",
+            "ocr",
             format!(
                 "Scanning Hardsub ({engine_name}) segment {}/{total_segs}...",
                 seg_idx + 1
             ),
-        );
+        ));
 
         let (mut seg_cues, mut seg_signs) = crate::ocr::pipeline::scan_video_ocr_segment(
             data_dir,
@@ -2776,8 +2840,19 @@ where
             seg_idx,
             seg_start_sec,
             seg_len_sec,
+            scan_pct,
+            on_event,
         )
         .await?;
+
+        on_event(TranslateEvent::milestone(
+            scan_pct,
+            "process",
+            Some("ocr"),
+            "ocr_complete",
+            &seg_cues,
+            total_duration_ms,
+        ));
 
         // Seamlessly merge a subtitle cue that straddles the segment boundary
         if let (Some(prev_last), Some(first_new)) = (translated_all.last_mut(), seg_cues.first()) {
@@ -2818,13 +2893,16 @@ where
             &mut last_progress,
             (scan_pct + (38 / (total_segs as u8).max(1)).max(2)).min(97),
         );
-        on_progress(
+        on_event(TranslateEvent::stage(
             tr_pct,
+            "process",
+            "translating",
+            "translate",
             format!(
                 "Translating OCR segment {}/{total_segs} ({tr_pct}%)...",
                 seg_idx + 1
             ),
-        );
+        ));
 
         if !seg_signs.is_empty() {
             translate_signs_and_enrich_glossary(
@@ -2885,6 +2963,14 @@ where
                 cues: translated_all.clone(),
             };
             save_cached_subtitles(data_dir, &mut partial_bundle);
+            on_event(TranslateEvent::milestone(
+                tr_pct,
+                "process",
+                Some("translate"),
+                "translation_complete",
+                &translated_all,
+                total_duration_ms,
+            ));
         }
 
         // Even if a segment had only signs and 0 dialogue cues, persist partial bundle
@@ -2912,14 +2998,17 @@ where
             &mut last_progress,
             (22 + (((seg_idx + 1) * 75) / total_segs) as u8).min(98),
         );
-        on_progress(
+        on_event(TranslateEvent::stage(
             done_seg_pct,
+            "process",
+            "translating",
+            "translate",
             format!(
                 "Live ready: segment {}/{total_segs} translated ({} lines)",
                 seg_idx + 1,
                 translated_all.len()
             ),
-        );
+        ));
     }
 
     let _ = fs::remove_dir_all(tmp_dir);
@@ -2960,10 +3049,10 @@ async fn extract_raw_cues<F>(
     url: &str,
     video_id: &str,
     title: &str,
-    on_progress: &F,
+    on_event: &F,
 ) -> Result<ExtractedRawBundle, String>
 where
-    F: Fn(u8, String),
+    F: Fn(TranslateEvent),
 {
     let ytdlp =
         find_binary("yt-dlp", bin_dir).ok_or_else(|| "yt-dlp is not installed".to_string())?;
@@ -3061,7 +3150,7 @@ where
             title,
             &tmp_dir,
             force_ocr,
-            on_progress,
+            on_event,
         )
         .await
         {
@@ -3076,10 +3165,13 @@ where
                     let _ = fs::remove_dir_all(&tmp_dir);
                     return Err(err);
                 }
-                on_progress(
+                on_event(TranslateEvent::stage(
                     18,
+                    "prepare",
+                    "preparing",
+                    "prepare",
                     format!("OCR skipped ({err}), falling back to Whisper STT..."),
-                );
+                ));
             }
         }
     }
@@ -3112,6 +3204,7 @@ where
 
     let ffmpeg = find_binary("ffmpeg", bin_dir)
         .ok_or_else(|| "ffmpeg is required for whisper transcription".to_string())?;
+    let mut total_duration_ms = None;
     let mut chunk_files = if existing_raw.is_some() {
         list_chunk_audio(&tmp_dir, is_cloud)
     } else {
@@ -3141,7 +3234,13 @@ where
         }
         dl_args.push(url.to_string());
 
-        on_progress(6, "Downloading audio...".to_string());
+        on_event(TranslateEvent::stage(
+            6,
+            "prepare",
+            "downloading_audio",
+            "download_audio",
+            "Downloading audio...",
+        ));
         let mut dl_child = Command::new(&ytdlp)
             .args(&dl_args)
             .env("PATH", build_env_path(bin_dir))
@@ -3163,7 +3262,13 @@ where
                         {
                             if let Ok(val) = num.parse::<f64>() {
                                 let p = 6 + ((val.clamp(0.0, 100.0) * 0.14) as u8);
-                                on_progress(p, format!("Downloading audio {}%", val.round() as u8));
+                                on_event(TranslateEvent::stage(
+                                    p,
+                                    "prepare",
+                                    "downloading_audio",
+                                    "download_audio",
+                                    format!("Downloading audio {}%", val.round() as u8),
+                                ));
                             }
                         }
                     }
@@ -3179,7 +3284,23 @@ where
         let mut drive_fallback_ok = false;
 
         if dl_out.status.success() && audio_raw.is_file() {
-            on_progress(20, "Preparing audio chunks...".to_string());
+            if let Ok(probe) = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-i", &audio_raw.to_string_lossy()])
+                .output()
+                .await
+            {
+                let (duration, _, _) = crate::ocr::pipeline::parse_ffmpeg_probe_stderr(
+                    &String::from_utf8_lossy(&probe.stderr),
+                );
+                total_duration_ms = (duration > 0).then_some(duration);
+            }
+            on_event(TranslateEvent::stage(
+                20,
+                "prepare",
+                "preparing",
+                "prepare",
+                "Preparing audio chunks...",
+            ));
             let mut ff_args = vec![
                 "-y".to_string(),
                 "-i".to_string(),
@@ -3224,10 +3345,13 @@ where
 
             // Fallback: if this video is already saved on Google Drive, extract audio from local stream
             let stream_url = format!("http://127.0.0.1:{}/stream/{}", config.port, video_id);
-            on_progress(
+            on_event(TranslateEvent::stage(
                 15,
-                "YouTube audio blocked, trying Google Drive stream...".to_string(),
-            );
+                "prepare",
+                "downloading_audio",
+                "download_audio",
+                "YouTube audio blocked, trying Google Drive stream...",
+            ));
             let mut ff_args = vec![
                 "-y".to_string(),
                 "-i".to_string(),
@@ -3271,10 +3395,13 @@ where
             });
         }
     } else {
-        on_progress(
+        on_event(TranslateEvent::stage(
             20,
-            "Resuming Whisper from remaining audio chunks...".to_string(),
-        );
+            "prepare",
+            "preparing",
+            "prepare",
+            "Resuming Whisper from remaining audio chunks...",
+        ));
     }
 
     let model_name = if config.whisper_model.is_empty() {
@@ -3314,13 +3441,26 @@ where
         .unwrap_or_default();
     let mut translated_all: Vec<SubtitleCue> = existing_partial.map(|b| b.cues).unwrap_or_default();
 
+    if existing_raw.is_some() && !raw_all.is_empty() {
+        on_event(TranslateEvent::milestone(
+            20,
+            "prepare",
+            Some("whisper"),
+            "cache_loaded",
+            &raw_all,
+            total_duration_ms,
+        ));
+    }
     if translated_all.len() < raw_all.len() {
         let latest_cfg = config;
         let start_idx = translated_all.len();
-        on_progress(
+        on_event(TranslateEvent::stage(
             22,
-            "Resuming translation of already transcribed chunk...".to_string(),
-        );
+            "process",
+            "translating",
+            "translate",
+            "Resuming translation of already transcribed chunk...",
+        ));
         translate_cue_batches(
             &mut raw_all[start_idx..],
             &mut translated_all,
@@ -3330,6 +3470,9 @@ where
             &latest_cfg,
             &mut memory,
             None,
+            on_event,
+            22,
+            total_duration_ms,
         )
         .await?;
     }
@@ -3353,13 +3496,16 @@ where
         let chunk_idx = parse_chunk_index(chunk_wav).unwrap_or(idx);
         let base_pct = 20 + (((chunk_idx * 75) / total_chunks.max(1)) as u8);
         let mode_label = if is_cloud { "Whisper Cloud" } else { "Whisper" };
-        on_progress(
+        on_event(TranslateEvent::stage(
             base_pct,
+            "process",
+            "recognizing",
+            "whisper",
             format!(
                 "{mode_label} chunk {}/{total_chunks} ({base_pct}%)",
                 chunk_idx + 1
             ),
-        );
+        ));
         let offset_ms = (chunk_idx as u64) * chunk_ms;
 
         let latest_cfg = config;
@@ -3551,6 +3697,14 @@ where
         let _ = fs::remove_file(chunk_wav);
 
         raw_all.extend(chunk_cues.clone());
+        on_event(TranslateEvent::milestone(
+            base_pct,
+            "process",
+            Some("whisper"),
+            "transcription_complete",
+            &raw_all,
+            total_duration_ms,
+        ));
         let completed_chunks = chunk_idx + 1;
         save_raw_cache(
             data_dir,
@@ -3563,13 +3717,16 @@ where
         );
 
         let tr_pct = 20 + ((((chunk_idx * 75) + 40) / total_chunks.max(1)) as u8).min(78);
-        on_progress(
+        on_event(TranslateEvent::stage(
             tr_pct,
+            "process",
+            "translating",
+            "translate",
             format!(
                 "Translating chunk {}/{total_chunks} ({tr_pct}%)",
                 chunk_idx + 1
             ),
-        );
+        ));
         translate_cue_batches(
             &mut chunk_cues,
             &mut translated_all,
@@ -3579,6 +3736,9 @@ where
             &latest_cfg,
             &mut memory,
             speaker_hints.as_deref(),
+            on_event,
+            tr_pct,
+            total_duration_ms,
         )
         .await?;
     }
@@ -3855,6 +4015,59 @@ pub async fn resolve_youtube_title_if_missing(video_id: &str, title: String) -> 
     title
 }
 
+#[derive(Debug, Clone)]
+pub struct TranslateEvent {
+    pub progress: u8,
+    pub stage_text: String,
+    pub stage_code: &'static str,
+    pub phase: &'static str,
+    pub track: Option<&'static str>,
+    pub step: &'static str,
+    pub cue_end_ms: Option<u64>,
+    pub total_duration_ms: Option<u64>,
+}
+
+impl TranslateEvent {
+    pub fn stage(
+        progress: u8,
+        phase: &'static str,
+        stage_code: &'static str,
+        step: &'static str,
+        stage_text: impl Into<String>,
+    ) -> Self {
+        Self {
+            progress,
+            stage_text: stage_text.into(),
+            stage_code,
+            phase,
+            track: None,
+            step,
+            cue_end_ms: None,
+            total_duration_ms: None,
+        }
+    }
+
+    fn milestone(
+        progress: u8,
+        phase: &'static str,
+        track: Option<&'static str>,
+        step: &'static str,
+        cues: &[SubtitleCue],
+        total_duration_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            progress,
+            stage_text: String::new(),
+            stage_code: match step { "ocr_complete" | "transcription_complete" => "recognizing", "translation_complete" => "translating", "complete" | "cache_loaded" if phase == "complete" => "done", _ => "preparing" },
+            phase,
+            track,
+            step,
+            cue_end_ms: cues.iter().map(|cue| cue.end_ms).max(),
+            total_duration_ms,
+        }
+    }
+}
+
 pub async fn translate_video_subtitles<F>(
     data_dir: &Path,
     bin_dir: &Path,
@@ -3865,10 +4078,30 @@ pub async fn translate_video_subtitles<F>(
     on_progress: F,
 ) -> Result<SubtitleBundle, String>
 where
-    F: Fn(u8, String),
+    F: Fn(TranslateEvent),
 {
+    let callback = &on_progress;
+    let last_text = std::sync::Mutex::new(String::new());
+    let emit = |mut event: TranslateEvent| {
+        let mut guard = last_text.lock().unwrap();
+        if event.stage_text.is_empty() {
+            event.stage_text = guard.clone();
+        } else {
+            *guard = event.stage_text.clone();
+        }
+        drop(guard);
+        callback(event);
+    };
     if let Some(cached) = load_cached_subtitles(data_dir, video_id, &config.target_lang) {
         if !cached.partial {
+            emit(TranslateEvent::milestone(
+                100,
+                "complete",
+                None,
+                "cache_loaded",
+                &cached.cues,
+                None,
+            ));
             return Ok(cached);
         }
     }
@@ -3883,10 +4116,21 @@ where
     let (source, ocr_engine, hardsub_box, mut cues, mut signs, mut extracted_memory) =
         match load_raw_cache(data_dir, video_id) {
             Some(raw) if !raw.partial => {
-                on_progress(
+                emit(TranslateEvent::stage(
                     50,
-                    "Loaded cached transcription, resuming translation...".to_string(),
-                );
+                    "prepare",
+                    "preparing",
+                    "cache_loaded",
+                    "Loaded cached transcription, resuming translation...",
+                ));
+                emit(TranslateEvent::milestone(
+                    50,
+                    "prepare",
+                    if raw.source.starts_with("hardsub-ocr") { Some("ocr") } else if raw.source.contains("whisper") { Some("whisper") } else { None },
+                    "cache_loaded",
+                    &raw.cues,
+                    None,
+                ));
                 (
                     raw.source,
                     raw.ocr_engine,
@@ -3897,7 +4141,13 @@ where
                 )
             }
             _ => {
-                on_progress(5, "Checking subtitles & video frames...".to_string());
+                emit(TranslateEvent::stage(
+                    5,
+                    "prepare",
+                    "preparing",
+                    "prepare",
+                    "Checking subtitles & video frames...",
+                ));
                 match extract_raw_cues(
                     data_dir,
                     bin_dir,
@@ -3905,7 +4155,7 @@ where
                     url,
                     video_id,
                     title,
-                    &on_progress,
+                    &emit,
                 )
                 .await
                 {
@@ -3945,6 +4195,15 @@ where
             }
         };
     let _ = fs::remove_file(&bak_path);
+    if source == "youtube-cc" {
+        emit(TranslateEvent::stage(
+            50,
+            "prepare",
+            "preparing",
+            "youtube_cc",
+            "Using YouTube captions...",
+        ));
+    }
 
     // If extract_raw_cues already translated each chunk progressively, skip re-translating already translated cues
     let latest_cfg = config;
@@ -3968,6 +4227,14 @@ where
         };
         save_cached_subtitles(data_dir, &mut bundle);
         let _ = fs::remove_file(raw_cache_path(data_dir, video_id));
+        emit(TranslateEvent::milestone(
+            100,
+            "complete",
+            None,
+            "complete",
+            &bundle.cues,
+            None,
+        ));
         return Ok(bundle);
     }
 
@@ -3985,13 +4252,16 @@ where
 
     // Translate on-screen signs & character nameplates FIRST so Glossary has exact character names
     if signs.iter().any(|s| s.translated.is_empty()) {
-        on_progress(
+        emit(TranslateEvent::stage(
             53,
+            "process",
+            "translating",
+            "translate",
             format!(
                 "Translating {} on-screen signs & character names...",
                 signs.len()
             ),
-        );
+        ));
         translate_signs_and_enrich_glossary(&latest_cfg, &mut signs, Some(title), &mut memory)
             .await?;
     }
@@ -4004,10 +4274,13 @@ where
     for (b_idx, chunk) in remaining.chunks_mut(TRANSLATE_BATCH_SIZE).enumerate() {
         let done_cues = resume_from + b_idx * TRANSLATE_BATCH_SIZE;
         let pct = 55 + (((done_cues * 40) / total_cues) as u8);
-        on_progress(
+        emit(TranslateEvent::stage(
             pct,
+            "process",
+            "translating",
+            "translate",
             format!("Translating batch {}/{total_batches} ({pct}%)", b_idx + 1),
-        );
+        ));
         let prev_context = build_prev_context(&translated_all, &memory);
         translate_batch_exact(
             &latest_cfg,
@@ -4043,6 +4316,14 @@ where
             cues: translated_all.clone(),
         };
         save_cached_subtitles(data_dir, &mut partial_bundle);
+        emit(TranslateEvent::milestone(
+            pct,
+            "process",
+            Some("translate"),
+            "translation_complete",
+            &translated_all,
+            None,
+        ));
     }
 
     let mut bundle = SubtitleBundle {
@@ -4062,6 +4343,14 @@ where
     };
     save_cached_subtitles(data_dir, &mut bundle);
     let _ = fs::remove_file(raw_cache_path(data_dir, video_id));
+    emit(TranslateEvent::milestone(
+        100,
+        "complete",
+        None,
+        "complete",
+        &bundle.cues,
+        None,
+    ));
     Ok(bundle)
 }
 
@@ -4101,11 +4390,16 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
                 .as_deref()
                 .map(|keep| {
                     let norm_keep = keep.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let norm_orig = cue.original.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let norm_orig = cue
+                        .original
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     !norm_keep.is_empty() && norm_keep != norm_orig
                 })
                 .unwrap_or(false);
-            let is_dup = review.suggestion.kind == crate::ocr::suggestion::SuggestionKind::Duplicate;
+            let is_dup =
+                review.suggestion.kind == crate::ocr::suggestion::SuggestionKind::Duplicate;
             let is_trim = review.suggestion.kind == crate::ocr::suggestion::SuggestionKind::Trim;
             let is_uncertain =
                 review.suggestion.kind == crate::ocr::suggestion::SuggestionKind::Uncertain;
@@ -4121,30 +4415,36 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
                 mismatch_count += 1;
             }
         }
-        let size_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(raw.len() as u64);
+        let size_bytes = fs::metadata(&p)
+            .map(|m| m.len())
+            .unwrap_or(raw.len() as u64);
         let modified = fs::metadata(&p).and_then(|m| m.modified()).ok();
         let is_draft = mismatch_count + duplicate_count + noise_count > 0;
-        out.push((SubtitleSummary {
-            file_name,
-            title: if bundle.title.is_empty() {
-                bundle.video_id.clone()
-            } else {
-                bundle.title
+        out.push((
+            SubtitleSummary {
+                file_name,
+                title: if bundle.title.is_empty() {
+                    bundle.video_id.clone()
+                } else {
+                    bundle.title
+                },
+                video_id: bundle.video_id,
+                target_lang: bundle.target_lang,
+                source: bundle.source,
+                ocr_engine: bundle.ocr_engine,
+                line_count: bundle.cues.len(),
+                sign_count: bundle.signs.len(),
+                mismatch_count,
+                duplicate_count,
+                noise_count,
+                reviewed_count,
+                size_bytes,
+                is_old_version: false,
+                is_draft,
             },
-            video_id: bundle.video_id,
-            target_lang: bundle.target_lang,
-            source: bundle.source,
-            ocr_engine: bundle.ocr_engine,
-            line_count: bundle.cues.len(),
-            sign_count: bundle.signs.len(),
-            mismatch_count,
-            duplicate_count,
-            noise_count,
-            reviewed_count,
-            size_bytes,
-            is_old_version: false,
+            modified,
             is_draft,
-        }, modified, is_draft));
+        ));
     }
     let mut group_len: HashMap<String, usize> = HashMap::new();
     let mut newest: HashMap<String, Option<SystemTime>> = HashMap::new();
@@ -4434,7 +4734,11 @@ fn duplicate_resolutions(cues: &[SubtitleCue]) -> (Vec<bool>, BTreeMap<usize, (u
                 dropped[index] = true;
                 merged.insert(
                     index - 1,
-                    (first.start_ms, first.end_ms.max(cue.end_ms), first.original.as_str()),
+                    (
+                        first.start_ms,
+                        first.end_ms.max(cue.end_ms),
+                        first.original.as_str(),
+                    ),
                 );
             }
             _ => {}
@@ -5039,11 +5343,18 @@ mod tests {
         let mut cue = mk_cue(0, 1000, "original");
         cue.translated = "translated".into();
         save_raw_cache(&dir, "fixture", "fixture", &[cue], false, 0, 0);
-        let result = translate_video_subtitles(&dir, &dir, &config, "url", "fixture", "title", |_, _| {
-            let mut updated = config.clone();
-            updated.target_lang = "English".into();
-            fs::write(dir.join("config.json"), serde_json::to_vec(&updated).unwrap()).unwrap();
-        }).await.unwrap();
+        let result =
+            translate_video_subtitles(&dir, &dir, &config, "url", "fixture", "title", |_| {
+                let mut updated = config.clone();
+                updated.target_lang = "English".into();
+                fs::write(
+                    dir.join("config.json"),
+                    serde_json::to_vec(&updated).unwrap(),
+                )
+                .unwrap();
+            })
+            .await
+            .unwrap();
         assert_eq!(load_config(&dir).target_lang, "English");
         assert_eq!(result.target_lang, "Japanese");
         assert!(load_cached_subtitles(&dir, "fixture", "Japanese").is_some());
@@ -5162,8 +5473,28 @@ mod tests {
         .to_string();
         fs::write(&path, &raw).unwrap();
         let token = cache_token(raw.as_bytes());
-        assert!(write_applied_cue(&root, "fixture.json", 0, 0, "噪声完整字幕内容", "stale", "完整字幕内容", "Nội dung đầy đủ").is_err());
-        write_applied_cue(&root, "fixture.json", 0, 0, "噪声完整字幕内容", &token, "完整字幕内容", "Nội dung đầy đủ").unwrap();
+        assert!(write_applied_cue(
+            &root,
+            "fixture.json",
+            0,
+            0,
+            "噪声完整字幕内容",
+            "stale",
+            "完整字幕内容",
+            "Nội dung đầy đủ"
+        )
+        .is_err());
+        write_applied_cue(
+            &root,
+            "fixture.json",
+            0,
+            0,
+            "噪声完整字幕内容",
+            &token,
+            "完整字幕内容",
+            "Nội dung đầy đủ",
+        )
+        .unwrap();
         let bundle = get_cached_ocr_review(&root, "fixture.json").unwrap();
         assert_eq!(bundle.cues[0].original, "完整字幕内容");
         assert_eq!(bundle.cues[0].translated, "Nội dung đầy đủ");

@@ -16,6 +16,7 @@ pub struct OcrVideoSession {
     pub locked_roi: LockedRoiInfo,
     /// `(start_sec, len_sec)` — Segment 0 is a fast 180s (3-min) opening chunk on long videos!
     pub segments: Vec<(f64, f64)>,
+    pub duration_ms: Option<u64>,
 }
 
 /// Builds segment slices `(start_sec, duration_sec)`.
@@ -34,7 +35,11 @@ pub fn build_segment_plan(dur_sec: f64) -> Vec<(f64, f64)> {
     while cur < total - 0.5 {
         let rem = total - cur;
         // Merge tiny trailing remainder (<90s) into the last segment
-        let len = if rem <= std_seg + 90.0 { rem.ceil() } else { std_seg };
+        let len = if rem <= std_seg + 90.0 {
+            rem.ceil()
+        } else {
+            std_seg
+        };
         plan.push((cur, len));
         cur += len;
     }
@@ -462,20 +467,14 @@ pub fn merge_roi_frames_into_cues(
                         if norm.is_empty() || is_noise_or_watermark_token(&norm) {
                             continue;
                         }
-                        if b.confidence >= 0.25
-                            && char_similarity(&prev.original, &b.text) >= 0.8
-                        {
+                        if b.confidence >= 0.25 && char_similarity(&prev.original, &b.text) >= 0.8 {
                             gap_evidence = true;
                             frame_evidence = true;
                         } else if b.confidence >= 0.45 {
                             gap_clear = false;
                         }
                     }
-                    empty_frames = if frame_evidence {
-                        0
-                    } else {
-                        empty_frames + 1
-                    };
+                    empty_frames = if frame_evidence { 0 } else { empty_frames + 1 };
                     gap_clear &= empty_frames <= 1;
                 }
             }
@@ -528,10 +527,10 @@ async fn download_lowres_video_for_ocr<F>(
     url: &str,
     video_id: &str,
     tmp_dir: &Path,
-    on_progress: &F,
+    on_event: &F,
 ) -> Result<PathBuf, String>
 where
-    F: Fn(u8, String),
+    F: Fn(crate::translate::TranslateEvent),
 {
     let video_path = tmp_dir.join("ocr_video.mp4");
     if video_path.is_file() {
@@ -554,7 +553,13 @@ where
     }
     args.push(url.to_string());
 
-    on_progress(6, "Downloading lightweight H.264 video stream for OCR...".to_string());
+    on_event(crate::translate::TranslateEvent::stage(
+        6,
+        "prepare",
+        "downloading_video",
+        "download_video",
+        "Downloading lightweight H.264 video stream for OCR...",
+    ));
     let mut child = Command::new(ytdlp)
         .args(&args)
         .env("PATH", build_env_path(bin_dir))
@@ -576,10 +581,13 @@ where
                     {
                         if let Ok(val) = num.parse::<f64>() {
                             let p = 6 + ((val.clamp(0.0, 100.0) * 0.08) as u8);
-                            on_progress(
+                            on_event(crate::translate::TranslateEvent::stage(
                                 p,
+                                "prepare",
+                                "downloading_video",
+                                "download_video",
                                 format!("Downloading OCR video stream {}%", val.round() as u8),
-                            );
+                            ));
                         }
                     }
                 }
@@ -597,10 +605,13 @@ where
     }
 
     let stream_url = format!("http://127.0.0.1:{}/stream/{}", config.port, video_id);
-    on_progress(
+    on_event(crate::translate::TranslateEvent::stage(
         12,
-        "Trying Cloud video stream for Hardsub OCR...".to_string(),
-    );
+        "prepare",
+        "downloading_video",
+        "download_video",
+        "Trying Cloud video stream for Hardsub OCR...",
+    ));
     let ff_out = Command::new(ffmpeg)
         .args([
             "-y",
@@ -663,15 +674,15 @@ pub async fn prepare_video_ocr_session<F>(
     video_id: &str,
     tmp_dir: &Path,
     force_ocr: bool,
-    on_progress: &F,
+    on_event: &F,
 ) -> Result<Option<OcrVideoSession>, String>
 where
-    F: Fn(u8, String),
+    F: Fn(crate::translate::TranslateEvent),
 {
     let ytdlp =
         find_binary("yt-dlp", bin_dir).ok_or_else(|| "yt-dlp is not installed".to_string())?;
     let ffmpeg =
-        find_binary("ffmpeg", bin_dir).ok_or_else(|| "ffmpeg is not installed".to_string())?;
+        find_binary("ffmpeg", bin_dir).ok_or_else(|| "ffmpeg is required for Hardsub Video OCR".to_string())?;
 
     let video_path = download_lowres_video_for_ocr(
         &ytdlp,
@@ -681,7 +692,7 @@ where
         url,
         video_id,
         tmp_dir,
-        on_progress,
+        on_event,
     )
     .await?;
 
@@ -694,7 +705,13 @@ where
     let (duration_ms, vid_w, vid_h) = parse_ffmpeg_probe_stderr(&meta_stderr);
     let dur_sec = ((duration_ms as f64) / 1000.0).max(8.0);
 
-    on_progress(15, "Probing video frames for Hardsub...".to_string());
+    on_event(crate::translate::TranslateEvent::stage(
+        15,
+        "prepare",
+        "probing_video",
+        "ocr",
+        "Probing video frames for Hardsub...",
+    ));
     let probe_dir = tmp_dir.join("ocr_probe");
     let _ = fs::remove_dir_all(&probe_dir);
     fs::create_dir_all(&probe_dir).map_err(|e| e.to_string())?;
@@ -807,10 +824,13 @@ where
         (None, eng) => {
             if !force_ocr && config.ocr_mode != "ocr_only" {
                 let _ = fs::remove_file(&video_path);
-                on_progress(
+                on_event(crate::translate::TranslateEvent::stage(
                     18,
-                    "No Hardsub detected on video — falling back to Whisper STT...".to_string(),
-                );
+                    "prepare",
+                    "preparing",
+                    "prepare",
+                    "No Hardsub detected on video — falling back to Whisper STT...",
+                ));
                 return Ok(None);
             }
             (
@@ -833,12 +853,13 @@ where
         engine_name,
         locked_roi,
         segments: build_segment_plan(dur_sec),
+        duration_ms: (duration_ms > 0).then_some(duration_ms),
     }))
 }
 
 /// Scans a single `(seg_start_sec, seg_len_sec)` slice using a SINGLE-PASS `ffmpeg` decode
 /// (extracting both `4 fps` ROI and `1 fps` Scene Signs simultaneously when enabled) + Pixel-Diff Gate.
-pub async fn scan_video_ocr_segment(
+pub async fn scan_video_ocr_segment<F>(
     data_dir: &Path,
     ffmpeg: &Path,
     config: &AppConfig,
@@ -847,7 +868,12 @@ pub async fn scan_video_ocr_segment(
     seg_idx: usize,
     seg_start_sec: f64,
     seg_len_sec: f64,
-) -> Result<(Vec<SubtitleCue>, Vec<SignCue>), String> {
+    scan_pct: u8,
+    on_event: &F,
+) -> Result<(Vec<SubtitleCue>, Vec<SignCue>), String>
+where
+    F: Fn(crate::translate::TranslateEvent),
+{
     let seg_offset_ms = (seg_start_sec * 1000.0).round() as u64;
     let seg_dir = tmp_dir.join(format!("ocr_seg_{seg_idx:03}"));
     let _ = fs::remove_dir_all(&seg_dir);
@@ -1031,7 +1057,21 @@ pub async fn scan_video_ocr_segment(
     .map_err(|e| format!("OCR segment worker failed: {e}"))??;
 
     let mut cues = merge_roi_frames_into_cues(&seg_roi_frames, 250);
-    add_roi_suggestions(&mut cues, &seg_roi_frames, session.locked_roi, config.ocr_suggestions);
+    if config.ocr_suggestions && (!cues.is_empty() || !full_files.is_empty()) {
+        on_event(crate::translate::TranslateEvent::stage(
+            scan_pct,
+            "process",
+            "analyzing_noise",
+            "ocr_suggestions",
+            "Analyzing OCR noise & suggestions...",
+        ));
+    }
+    add_roi_suggestions(
+        &mut cues,
+        &seg_roi_frames,
+        session.locked_roi,
+        config.ocr_suggestions,
+    );
     if config.ocr_suggestions && !full_files.is_empty() {
         let _ = crate::ocr::evidence::persist_segment_evidence(
             data_dir,
@@ -1057,31 +1097,50 @@ pub async fn scan_video_ocr_segment(
 
 const ADJACENT_DUPLICATE_GAP_MS: u64 = 1000;
 
-fn add_roi_suggestions(cues: &mut [SubtitleCue], frames: &[(u64, Vec<OcrTextBox>)], roi: LockedRoiInfo, enabled: bool) {
+fn add_roi_suggestions(
+    cues: &mut [SubtitleCue],
+    frames: &[(u64, Vec<OcrTextBox>)],
+    roi: LockedRoiInfo,
+    enabled: bool,
+) {
     use crate::ocr::suggestion::suggest;
-    if !enabled { return; }
+    if !enabled {
+        return;
+    }
     for cue in cues.iter_mut() {
-        let matching: Vec<_> = frames.iter().filter(|(time, _)| *time >= cue.start_ms && *time < cue.end_ms).collect();
+        let matching: Vec<_> = frames
+            .iter()
+            .filter(|(time, _)| *time >= cue.start_ms && *time < cue.end_ms)
+            .collect();
         let sample_indexes = if matching.len() >= 3 {
             vec![0, matching.len() / 2, matching.len() - 1]
         } else {
             (0..matching.len()).collect()
         };
-        let samples = sample_indexes.into_iter().map(|index| {
-            matching[index].1.iter().cloned().map(|mut item| {
-                item.y = roi.y_top + item.y * roi.height;
-                item.height *= roi.height;
-                item
-            }).collect()
-        }).collect::<Vec<Vec<OcrTextBox>>>();
+        let samples = sample_indexes
+            .into_iter()
+            .map(|index| {
+                matching[index]
+                    .1
+                    .iter()
+                    .cloned()
+                    .map(|mut item| {
+                        item.y = roi.y_top + item.y * roi.height;
+                        item.height *= roi.height;
+                        item
+                    })
+                    .collect()
+            })
+            .collect::<Vec<Vec<OcrTextBox>>>();
         let suggestion = suggest(&cue.original, &samples);
-        cue.ocr_review = Some(crate::translate::OcrReview { suggestion, decision: None });
+        cue.ocr_review = Some(crate::translate::OcrReview {
+            suggestion,
+            decision: None,
+        });
     }
     for index in 1..cues.len() {
         let duplicate = cues[index].original == cues[index - 1].original
-            && cues[index]
-                .start_ms
-                .saturating_sub(cues[index - 1].end_ms)
+            && cues[index].start_ms.saturating_sub(cues[index - 1].end_ms)
                 <= ADJACENT_DUPLICATE_GAP_MS;
         if duplicate {
             if let Some(review) = cues[index].ocr_review.as_mut() {
@@ -1100,9 +1159,23 @@ mod tests {
     #[test]
     fn ocr_review_roi_preserves_original_and_short_cue() {
         let mut cues = merge_roi_frames_into_cues(&[], 250);
-        cues.push(SubtitleCue { start_ms: 0, end_ms: 500, original: "没生气".into(), translated: "Không giận".into(), speaker: None, ocr_review: None });
+        cues.push(SubtitleCue {
+            start_ms: 0,
+            end_ms: 500,
+            original: "没生气".into(),
+            translated: "Không giận".into(),
+            speaker: None,
+            ocr_review: None,
+        });
         let before = serde_json::to_value(&cues[0]).unwrap();
-        let roi = LockedRoiInfo { y_top: 0.75, height: 0.25, hardsub_box: HardsubBox { bottom_pct: 0.0, height_pct: 25.0 } };
+        let roi = LockedRoiInfo {
+            y_top: 0.75,
+            height: 0.25,
+            hardsub_box: HardsubBox {
+                bottom_pct: 0.0,
+                height_pct: 25.0,
+            },
+        };
         add_roi_suggestions(&mut cues, &[], roi, false);
         assert_eq!(serde_json::to_value(&cues[0]).unwrap(), before);
         add_roi_suggestions(&mut cues, &[], roi, true);
@@ -1114,57 +1187,160 @@ mod tests {
     #[test]
     fn ocr_review_roi_preserves_background_and_sign_suggestions() {
         let mut cues = vec![
-            SubtitleCue { start_ms: 0, end_ms: 250, original: "Sate Day".into(), translated: "Sate Day".into(), speaker: None, ocr_review: None },
-            SubtitleCue { start_ms: 500, end_ms: 750, original: "测试文字".into(), translated: "test".into(), speaker: None, ocr_review: None },
+            SubtitleCue {
+                start_ms: 0,
+                end_ms: 250,
+                original: "Sate Day".into(),
+                translated: "Sate Day".into(),
+                speaker: None,
+                ocr_review: None,
+            },
+            SubtitleCue {
+                start_ms: 500,
+                end_ms: 750,
+                original: "测试文字".into(),
+                translated: "test".into(),
+                speaker: None,
+                ocr_review: None,
+            },
         ];
-        let sign_boxes = (0..4).map(|index| {
-            let mut item = mk_box("测试文字", 1.0, 0.5);
-            item.y = 0.1 + index as f32 * 0.2;
-            item.height = 0.05;
-            item.width = 0.1;
-            item
-        }).collect::<Vec<_>>();
+        let sign_boxes = (0..4)
+            .map(|index| {
+                let mut item = mk_box("测试文字", 1.0, 0.5);
+                item.y = 0.1 + index as f32 * 0.2;
+                item.height = 0.05;
+                item.width = 0.1;
+                item
+            })
+            .collect::<Vec<_>>();
         let frames = vec![
             (0, vec![mk_box("Sate Day", 1.0, 0.5)]),
             (100, vec![mk_box("UNVEST", 1.0, 0.5)]),
             (500, sign_boxes),
         ];
-        let roi = LockedRoiInfo { y_top: 0.0, height: 1.0, hardsub_box: HardsubBox { bottom_pct: 0.0, height_pct: 25.0 } };
+        let roi = LockedRoiInfo {
+            y_top: 0.0,
+            height: 1.0,
+            hardsub_box: HardsubBox {
+                bottom_pct: 0.0,
+                height_pct: 25.0,
+            },
+        };
         add_roi_suggestions(&mut cues, &frames, roi, true);
-        assert_eq!(cues[0].ocr_review.as_ref().unwrap().suggestion.kind, crate::ocr::suggestion::SuggestionKind::Background);
-        assert_eq!(cues[1].ocr_review.as_ref().unwrap().suggestion.kind, crate::ocr::suggestion::SuggestionKind::Sign);
+        assert_eq!(
+            cues[0].ocr_review.as_ref().unwrap().suggestion.kind,
+            crate::ocr::suggestion::SuggestionKind::Background
+        );
+        assert_eq!(
+            cues[1].ocr_review.as_ref().unwrap().suggestion.kind,
+            crate::ocr::suggestion::SuggestionKind::Sign
+        );
     }
 
     #[test]
     fn ocr_review_marks_adjacent_duplicate_cue_at_1000ms_gap() {
         let mut cues = vec![
-            SubtitleCue { start_ms: 0, end_ms: 500, original: "不见不散".into(), translated: String::new(), speaker: None, ocr_review: None },
-            SubtitleCue { start_ms: 1500, end_ms: 2000, original: "不见不散".into(), translated: String::new(), speaker: None, ocr_review: None },
-            SubtitleCue { start_ms: 3001, end_ms: 3501, original: "不见不散".into(), translated: String::new(), speaker: None, ocr_review: None },
+            SubtitleCue {
+                start_ms: 0,
+                end_ms: 500,
+                original: "不见不散".into(),
+                translated: String::new(),
+                speaker: None,
+                ocr_review: None,
+            },
+            SubtitleCue {
+                start_ms: 1500,
+                end_ms: 2000,
+                original: "不见不散".into(),
+                translated: String::new(),
+                speaker: None,
+                ocr_review: None,
+            },
+            SubtitleCue {
+                start_ms: 3001,
+                end_ms: 3501,
+                original: "不见不散".into(),
+                translated: String::new(),
+                speaker: None,
+                ocr_review: None,
+            },
         ];
-        let roi = LockedRoiInfo { y_top: 0.75, height: 0.25, hardsub_box: HardsubBox { bottom_pct: 0.0, height_pct: 25.0 } };
+        let roi = LockedRoiInfo {
+            y_top: 0.75,
+            height: 0.25,
+            hardsub_box: HardsubBox {
+                bottom_pct: 0.0,
+                height_pct: 25.0,
+            },
+        };
 
         add_roi_suggestions(&mut cues, &[], roi, true);
 
         let duplicate_reason = "Cue trùng với cue liền trước";
         // gap = 1500 - 500 = 1000ms → within threshold, second cue of the pair is marked.
-        assert_eq!(cues[1].ocr_review.as_ref().unwrap().suggestion.reason, duplicate_reason);
-        assert_eq!(cues[1].ocr_review.as_ref().unwrap().suggestion.kind, crate::ocr::suggestion::SuggestionKind::Duplicate);
-        assert!(cues[1].ocr_review.as_ref().unwrap().suggestion.keep.is_none());
+        assert_eq!(
+            cues[1].ocr_review.as_ref().unwrap().suggestion.reason,
+            duplicate_reason
+        );
+        assert_eq!(
+            cues[1].ocr_review.as_ref().unwrap().suggestion.kind,
+            crate::ocr::suggestion::SuggestionKind::Duplicate
+        );
+        assert!(cues[1]
+            .ocr_review
+            .as_ref()
+            .unwrap()
+            .suggestion
+            .keep
+            .is_none());
         // First cue of the pair keeps its own suggestion.
-        assert_ne!(cues[0].ocr_review.as_ref().unwrap().suggestion.reason, duplicate_reason);
+        assert_ne!(
+            cues[0].ocr_review.as_ref().unwrap().suggestion.reason,
+            duplicate_reason
+        );
         // gap = 3001 - 2000 = 1001ms → beyond threshold, not a duplicate pair.
-        assert_ne!(cues[2].ocr_review.as_ref().unwrap().suggestion.reason, duplicate_reason);
+        assert_ne!(
+            cues[2].ocr_review.as_ref().unwrap().suggestion.reason,
+            duplicate_reason
+        );
     }
 
     #[test]
     fn ocr_review_ignores_adjacent_cues_with_different_text() {
         let mut cues = vec![
-            SubtitleCue { start_ms: 0, end_ms: 500, original: "不见不散".into(), translated: String::new(), speaker: None, ocr_review: None },
-            SubtitleCue { start_ms: 600, end_ms: 1100, original: "让项目组明天对接".into(), translated: String::new(), speaker: None, ocr_review: None },
-            SubtitleCue { start_ms: 1200, end_ms: 1700, original: "你刚才不是说她不在乎物质吗".into(), translated: String::new(), speaker: None, ocr_review: None },
+            SubtitleCue {
+                start_ms: 0,
+                end_ms: 500,
+                original: "不见不散".into(),
+                translated: String::new(),
+                speaker: None,
+                ocr_review: None,
+            },
+            SubtitleCue {
+                start_ms: 600,
+                end_ms: 1100,
+                original: "让项目组明天对接".into(),
+                translated: String::new(),
+                speaker: None,
+                ocr_review: None,
+            },
+            SubtitleCue {
+                start_ms: 1200,
+                end_ms: 1700,
+                original: "你刚才不是说她不在乎物质吗".into(),
+                translated: String::new(),
+                speaker: None,
+                ocr_review: None,
+            },
         ];
-        let roi = LockedRoiInfo { y_top: 0.75, height: 0.25, hardsub_box: HardsubBox { bottom_pct: 0.0, height_pct: 25.0 } };
+        let roi = LockedRoiInfo {
+            y_top: 0.75,
+            height: 0.25,
+            hardsub_box: HardsubBox {
+                bottom_pct: 0.0,
+                height_pct: 25.0,
+            },
+        };
 
         add_roi_suggestions(&mut cues, &[], roi, true);
 
@@ -1221,14 +1397,30 @@ mod tests {
     #[test]
     fn test_merge_real_vision_frames() {
         for (fixture, text) in [
-            (include_str!("fixtures/vision-084750.json"), "我拼了命也要赚钱养她"),
-            (include_str!("fixtures/vision-157000.json"), "我的表在车祸中碎了"),
-            (include_str!("fixtures/vision-271000.json"), "你不会是谈恋爱了吧"),
-            (include_str!("fixtures/vision-775000.json"), "直接一张端城票送原主"),
+            (
+                include_str!("fixtures/vision-084750.json"),
+                "我拼了命也要赚钱养她",
+            ),
+            (
+                include_str!("fixtures/vision-157000.json"),
+                "我的表在车祸中碎了",
+            ),
+            (
+                include_str!("fixtures/vision-271000.json"),
+                "你不会是谈恋爱了吧",
+            ),
+            (
+                include_str!("fixtures/vision-775000.json"),
+                "直接一张端城票送原主",
+            ),
         ] {
             let frames: Vec<(u64, Vec<OcrTextBox>)> = serde_json::from_str(fixture).unwrap();
             let cues = merge_roi_frames_into_cues(&frames, 250);
-            assert_eq!(cues.iter().filter(|cue| cue.original == text).count(), 1, "{cues:?}");
+            assert_eq!(
+                cues.iter().filter(|cue| cue.original == text).count(),
+                1,
+                "{cues:?}"
+            );
         }
     }
 
@@ -1305,7 +1497,9 @@ mod tests {
         assert_eq!((cues[0].start_ms, cues[0].end_ms), (56_000, 57_000));
         assert_eq!(cues[1].original, "然后天降广告牌");
         assert_eq!(cues[2].original, "然后天降广告牌");
-        assert!(cues.windows(2).all(|pair| pair[0].end_ms <= pair[1].start_ms));
+        assert!(cues
+            .windows(2)
+            .all(|pair| pair[0].end_ms <= pair[1].start_ms));
     }
 
     #[test]
@@ -1349,7 +1543,10 @@ mod tests {
 
         let observed = vec![
             (519_500, vec![mk_box("易景洲学长今年去国外交换", 1.0, 0.5)]),
-            (519_750, vec![mk_box("2w易景洲学长今年去国外交换", 0.3, 0.5)]),
+            (
+                519_750,
+                vec![mk_box("2w易景洲学长今年去国外交换", 0.3, 0.5)],
+            ),
             (520_000, vec![]),
             (520_250, vec![mk_box("易景洲学长今年去国外交换", 1.0, 0.5)]),
         ];
@@ -1401,7 +1598,10 @@ mod tests {
             }
         }
         let (_mad1, spike1) = compute_center_diff_metrics(&a, &b, w, h);
-        assert!(spike1 >= 0.008, "Expected center spike to catch short colored subtitle, got {spike1}");
+        assert!(
+            spike1 >= 0.008,
+            "Expected center spike to catch short colored subtitle, got {spike1}"
+        );
     }
 
     #[test]
