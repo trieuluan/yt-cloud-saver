@@ -61,6 +61,7 @@ pub struct DashboardState {
     pub config: AppConfig,
     pub jobs: Vec<Job>,
     pub translations: Vec<SubtitleSummary>,
+    pub subtitles_dir: String,
     pub saved_count: usize,
     pub last_synced_at: Option<String>,
     /// Where secrets are stored: "keyring" | "vault" | "session" (see secrets.rs).
@@ -92,6 +93,7 @@ async fn get_dashboard_state(state: State<'_, AppState>) -> Result<DashboardStat
         config,
         jobs,
         translations,
+        subtitles_dir: state.data_dir.join("subtitles").to_string_lossy().to_string(),
         saved_count: saved.ids.len(),
         last_synced_at: saved.last_synced_at,
         secrets_backend: secrets::backend(&state.data_dir).as_str().to_string(),

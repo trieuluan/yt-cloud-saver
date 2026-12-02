@@ -1,0 +1,143 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const CloudLibrary = require('./cloud-library.js');
+const AppTooltip = require('./tooltip.js');
+
+const appSource = fs.readFileSync(require.resolve('./app.js'), 'utf8');
+const helpersSlice = appSource.slice(
+  appSource.indexOf('function isYouTubeVideoId('),
+  appSource.indexOf('\nfunction renderLibraryMoreMenu('),
+);
+const subCardSlice = appSource.slice(
+  appSource.indexOf('function computeSubBadges('),
+  appSource.indexOf('\nfunction renderJobs('),
+);
+
+const context = {
+  CloudLibrary,
+  OcrReview: { isOcrSource: (s) => String(s || '').toLowerCase().includes('ocr') },
+  latestOcrStatus: { ready: true, engineName: 'PP-OCRv5' },
+  armedSubDeleteFile: null,
+  escapeHtml: (s) =>
+    String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]),
+};
+vm.createContext(context);
+vm.runInContext(`${helpersSlice}\n${subCardSlice}`, context);
+
+test('Subtitle Library V2 card renders 2 rows for pending items, +N overflow, and Bản tạm/Bản cũ', () => {
+  const html = context.renderSubLibraryCard({
+    fileName: 'long_vi.json',
+    videoId: 'dQw4w9WgXcQ',
+    title: 'Very Long Title That Should Clamp At 2 Lines',
+    targetLang: 'Vietnamese',
+    source: 'ocr',
+    lineCount: 620,
+    mismatchCount: 12,
+    duplicateCount: 5,
+    noiseCount: 3,
+    reviewedCount: 2,
+    sizeBytes: 86220,
+    isDraft: true,
+    isOldVersion: true,
+  });
+
+  assert.match(html, /sub-v2-card highlight/);
+  assert.match(html, /Duyệt &amp; Sửa \(20\) ›/);
+  assert.match(html, /12 sai frame/);
+  assert.match(html, /5 trùng/);
+  assert.match(html, /3 nhiễu/);
+  assert.match(html, /lib-badge-overflow[^>]*>\+3</);
+  assert.match(html, /Bản tạm/);
+  assert.match(html, /Bản cũ/);
+  assert.match(html, /youtu\.be\/dQw4w9WgXcQ ⧉ Sao chép/);
+  assert.match(html, /data-sub-reveal="long_vi\.json"/);
+  assert.match(html, /data-sub-delete="long_vi\.json"/);
+});
+
+test('Subtitle Library V2 clean card renders 1 row, hides Bản tạm when pendingCount === 0, and handles 0 URL', () => {
+  const cleanOcr = context.renderSubLibraryCard({
+    fileName: 'local_only_vi.json',
+    videoId: 'local_1234567890abcdef',
+    title: 'React Server Components Deep Dive',
+    targetLang: 'Vietnamese',
+    source: 'ocr',
+    lineCount: 96,
+    mismatchCount: 0,
+    duplicateCount: 0,
+    noiseCount: 0,
+    reviewedCount: 5,
+    sizeBytes: 12800,
+    isDraft: true, // backend edge case: UI must still suppress Bản tạm when pendingCount === 0
+    isOldVersion: true,
+  });
+
+  assert.match(cleanOcr, /sub-v2-card is-clean/);
+  assert.match(cleanOcr, /Đã sạch/);
+  assert.match(cleanOcr, /Bản cũ/);
+  assert.doesNotMatch(cleanOcr, /Bản tạm/);
+  assert.match(cleanOcr, /Lịch sử sửa/);
+  assert.match(cleanOcr, /ID: local_12…/);
+  assert.doesNotMatch(cleanOcr, /youtu\.be/);
+
+  const whisperCard = context.renderSubLibraryCard({
+    fileName: 'whisper_vi.json',
+    videoId: '9bZkp7q19f0',
+    title: 'Podcast #142',
+    targetLang: 'Vietnamese',
+    source: 'Whisper small',
+    lineCount: 412,
+    mismatchCount: 0,
+    duplicateCount: 0,
+    noiseCount: 0,
+    reviewedCount: 0,
+    sizeBytes: 51200,
+    isDraft: false,
+    isOldVersion: false,
+  });
+
+  assert.match(whisperCard, /Whisper small/);
+  assert.match(whisperCard, /↓ \.srt ▾/);
+  assert.match(whisperCard, /youtu\.be\/9bZkp7q19f0/);
+});
+
+test('AppTooltip checks truncation, timing constants, and non-overlapping positioning', () => {
+  assert.equal(AppTooltip.OPEN_DELAY_MS, 400);
+  assert.equal(AppTooltip.isTruncated({ scrollWidth: 200, clientWidth: 200, scrollHeight: 34, clientHeight: 34 }), false);
+  assert.equal(AppTooltip.isTruncated({ scrollWidth: 240, clientWidth: 200, scrollHeight: 34, clientHeight: 34 }), true);
+  assert.equal(AppTooltip.isTruncated({ scrollWidth: 200, clientWidth: 200, scrollHeight: 50, clientHeight: 34 }), true);
+
+  const mockAttr = (attrs) => ({
+    getAttribute: (k) => attrs[k] ?? null,
+    hasAttribute: (k) => Object.prototype.hasOwnProperty.call(attrs, k),
+    scrollWidth: attrs._sw ?? 100,
+    clientWidth: attrs._cw ?? 100,
+    scrollHeight: attrs._sh ?? 20,
+    clientHeight: attrs._ch ?? 20,
+  });
+
+  assert.equal(AppTooltip.shouldShowFor(mockAttr({ 'data-tooltip': 'Full', 'data-tooltip-truncate': '' })), false);
+  assert.equal(
+    AppTooltip.shouldShowFor(mockAttr({ 'data-tooltip': 'Full', 'data-tooltip-truncate': '', _sw: 150, _cw: 100 })),
+    true,
+  );
+  assert.equal(AppTooltip.shouldShowFor(mockAttr({ 'data-tooltip': 'Always' })), true);
+
+  const posTop = AppTooltip.computeTooltipPosition(
+    { left: 16, top: 120, bottom: 154 },
+    { width: 280, height: 48 },
+    { width: 520, height: 680 },
+  );
+  assert.equal(posTop.placement, 'top');
+  assert.equal(posTop.top, 66);
+  assert.equal(posTop.left, 16);
+
+  const posFlip = AppTooltip.computeTooltipPosition(
+    { left: 16, top: 20, bottom: 54 },
+    { width: 280, height: 48 },
+    { width: 520, height: 680 },
+  );
+  assert.equal(posFlip.placement, 'bottom');
+  assert.equal(posFlip.top, 60);
+});

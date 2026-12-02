@@ -194,6 +194,8 @@ let syncCancelledByUi = false;
 let latestLibraryItems = [];
 let latestLocalDownloads = {};
 let latestDownloadDir = '';
+let latestSubtitlesDir = '';
+let armedSubDeleteFile = null;
 let librarySearchQuery = '';
 let librarySort = 'newest';
 let libraryPageLimit = 20;
@@ -860,8 +862,30 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
   `;
 }
 
+function isYouTubeVideoId(videoId) {
+  const s = String(videoId || '').trim();
+  return /^[A-Za-z0-9_-]{11}$/.test(s);
+}
+
+function shortVideoId(videoId) {
+  const s = String(videoId || '').trim();
+  if (!s) return 'unknown';
+  return s.length > 10 ? `${s.slice(0, 8)}…` : s;
+}
+
+function renderYouTubeOrIdChip(videoId) {
+  if (isYouTubeVideoId(videoId)) {
+    const vid = escapeHtml(videoId);
+    return `<button class="lib-yt-chip" type="button" data-copy-yt="${vid}" data-tooltip="https://youtu.be/${vid}" data-tooltip-sub="Bấm để sao chép link YouTube">youtu.be/${vid} ⧉ Sao chép</button>`;
+  }
+  const raw = String(videoId || '').trim();
+  if (!raw) return '';
+  return `<span class="lib-id-chip" tabindex="0" data-tooltip="ID: ${escapeHtml(raw)}" data-tooltip-sub="Video không có link YouTube">ID: ${escapeHtml(shortVideoId(raw))}</span>`;
+}
+
 function renderLibraryMoreMenu(item, isOpen = false) {
   const vid = item.videoId;
+  const hasYt = isYouTubeVideoId(vid);
   const ytUrl = `https://youtu.be/${vid}`;
   const hasRemote = Boolean(item.remotePath);
   const localPath = item.localPath || '';
@@ -879,7 +903,11 @@ function renderLibraryMoreMenu(item, isOpen = false) {
             ? `<button class="export-option" type="button" data-dl-copy-path="${escapeHtml(localPath)}">⧉ Sao chép đường dẫn</button>`
             : ''
         }
-        <a class="export-option" href="${escapeHtml(ytUrl)}" target="_blank" rel="noopener noreferrer">↗ Mở trên YouTube</a>
+        ${
+          hasYt
+            ? `<a class="export-option" href="${escapeHtml(ytUrl)}" target="_blank" rel="noopener noreferrer">↗ Mở trên YouTube</a>`
+            : `<button class="export-option" type="button" disabled>↗ Mở trên YouTube</button>`
+        }
         ${
           localPath
             ? `<div class="menu-sep"></div><button class="export-option danger" type="button" data-dl-delete-local="${escapeHtml(vid)}" data-local-path="${escapeHtml(localPath)}">🗑 Xoá bản trên máy</button>`
@@ -986,7 +1014,7 @@ function renderLibraryRowHtml(item, openDropdownKind = null, openDropdownFile = 
     .join('');
   const overflowTitle = overflowBadges.map((b) => b.label).join(' · ');
   const overflowHtml = overflowBadges.length
-    ? `<span class="lib-badge-overflow" title="${escapeHtml(overflowTitle)}">+${overflowBadges.length}</span>`
+    ? `<span class="lib-badge-overflow" tabindex="0" data-tooltip="${escapeHtml(overflowTitle)}" data-tooltip-sub="Các nhãn còn lại">+${overflowBadges.length}</span>`
     : '';
 
   const sizeLabel = CloudLibrary.formatBytes(item.size);
@@ -1005,7 +1033,7 @@ function renderLibraryRowHtml(item, openDropdownKind = null, openDropdownFile = 
   }
 
   const justDoneHtml = outcome && outcome.justCompleted && item.localPath
-    ? `<div class="lib-dl-path-box" title="${escapeHtml(item.localPath)}">${escapeHtml(CloudLibrary.truncateMiddlePath(item.localPath, 54))}</div>`
+    ? `<div class="lib-dl-path-box" tabindex="0" data-tooltip="${escapeHtml(item.localPath)}" data-tooltip-sub="Cắt giữa để luôn thấy thư mục gốc &amp; tên file · Hover/Focus để xem đủ">${escapeHtml(CloudLibrary.truncateMiddlePath(item.localPath, 54))}</div>`
     : '';
 
   const donePillHtml = outcome && outcome.justCompleted
@@ -1017,7 +1045,7 @@ function renderLibraryRowHtml(item, openDropdownKind = null, openDropdownFile = 
       <div class="lib-row-top">
         <div class="lib-row-title-wrap">
           ${donePillHtml}
-          <span class="lib-row-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+          <span class="lib-row-title" tabindex="0" data-tooltip="${escapeHtml(title)}" data-tooltip-truncate data-tooltip-sub="Hiện khi hover hoặc focus bàn phím · Không che nút bên phải">${escapeHtml(title)}</span>
         </div>
         <div class="lib-row-actions">
           ${primaryBtn}
@@ -1032,7 +1060,7 @@ function renderLibraryRowHtml(item, openDropdownKind = null, openDropdownFile = 
         </div>
         <div class="lib-meta-slot">
           <span class="lib-meta-text">${escapeHtml(metaText)}</span>
-          <button class="lib-yt-chip" type="button" data-copy-yt="${escapeHtml(vid)}" title="https://youtu.be/${escapeHtml(vid)}">youtu.be/${escapeHtml(vid)} ⧉ Sao chép</button>
+          ${renderYouTubeOrIdChip(vid)}
         </div>
       </div>
     </div>
@@ -1201,6 +1229,157 @@ async function resolveCloudConflict(videoId, policy) {
   await startCloudDownload(videoId, destDir, policy);
 }
 
+function computeSubBadges(sub, pendingCount) {
+  const badges = [];
+  const mismatchCount = Number(sub.mismatchCount) || 0;
+  const duplicateCount = Number(sub.duplicateCount) || 0;
+  const noiseCount = Number(sub.noiseCount) || 0;
+  const reviewedCount = Number(sub.reviewedCount) || 0;
+  if (mismatchCount > 0) badges.push({ cls: 'mismatch', label: `${mismatchCount} sai frame` });
+  if (duplicateCount > 0) badges.push({ cls: 'duplicate', label: `${duplicateCount} trùng` });
+  if (noiseCount > 0) badges.push({ cls: 'noise', label: `${noiseCount} nhiễu` });
+  if (reviewedCount > 0 && pendingCount > 0) badges.push({ cls: 'reviewed', label: `${reviewedCount} đã sửa` });
+  // Rule: Never show "Bản tạm" when pendingCount === 0
+  if (pendingCount > 0 && sub.isDraft) badges.push({ cls: 'draft', label: 'Bản tạm' });
+  if (sub.isOldVersion) badges.push({ cls: 'old', label: 'Bản cũ' });
+  return badges;
+}
+
+function renderSubMoreMenu(sub, isOpen = false) {
+  const file = escapeHtml(sub.fileName);
+  const vid = sub.videoId || '';
+  const hasYt = isYouTubeVideoId(vid);
+  const ytUrl = `https://youtu.be/${escapeHtml(vid)}`;
+  const ocrEngine = escapeHtml(latestOcrStatus?.engineName || 'PP-OCRv5');
+  const reocrBtn = latestOcrStatus?.ready
+    ? `<button type="button" class="export-option has-hint" data-reocr-sub="${file}"><span>👁 Quét lại OCR</span><span class="menu-opt-hint">${ocrEngine}</span></button>`
+    : `<button type="button" class="export-option has-hint" disabled><span>👁 Quét lại OCR</span><span class="menu-opt-hint">Chưa sẵn sàng</span></button>`;
+
+  return `
+    <div class="export-dropdown${isOpen ? ' open' : ''}" data-kind="sub-more" data-file="${file}">
+      <button class="icon-more-btn" type="button" data-export-toggle aria-label="Thao tác cho ${escapeHtml(sub.title || sub.fileName)}">⋯</button>
+      <div class="export-menu sub-more-menu">
+        <div class="menu-section-label">Chạy lại</div>
+        <button type="button" class="export-option has-hint" data-retranslate-sub="${file}">
+          <span>↻ Dịch lại AI</span><span class="menu-opt-hint">Nhanh</span>
+        </button>
+        ${reocrBtn}
+        <button type="button" class="export-option has-hint" data-rewhisper-sub="${file}">
+          <span>🎙 Force Whisper</span><span class="menu-opt-hint">Audio</span>
+        </button>
+        <div class="menu-sep"></div>
+        <div class="menu-section-label">Xuất &amp; liên kết</div>
+        <button type="button" class="export-option" data-export-sub="${file}" data-export-mode="translated">↓ Xuất .srt (${escapeHtml(sub.targetLang || 'Dịch')})</button>
+        <button type="button" class="export-option" data-export-sub="${file}" data-export-mode="original">↓ Xuất .srt (Sub gốc)</button>
+        <button type="button" class="export-option" data-export-sub="${file}" data-export-mode="bilingual">↓ Xuất .srt (Song ngữ)</button>
+        <button type="button" class="export-option" data-sub-reveal="${file}">📁 Hiện file trong Finder</button>
+        ${
+          hasYt
+            ? `<a class="export-option" href="${ytUrl}" target="_blank" rel="noopener noreferrer">↗ Mở trên YouTube</a>
+               <button type="button" class="export-option" data-copy-yt="${escapeHtml(vid)}">⧉ Sao chép link YouTube</button>`
+            : `<button type="button" class="export-option" disabled>↗ Mở trên YouTube</button>
+               <button type="button" class="export-option" disabled>⧉ Sao chép link YouTube</button>`
+        }
+        <div class="menu-sep"></div>
+        <button type="button" class="export-option danger has-hint${armedSubDeleteFile === sub.fileName ? ' is-armed' : ''}" data-sub-delete="${file}">
+          <span data-sub-delete-label>${armedSubDeleteFile === sub.fileName ? '🗑 Bấm lại để xoá' : '🗑 Xoá phụ đề này'}</span><span class="menu-opt-hint" data-sub-delete-hint>${armedSubDeleteFile === sub.fileName ? 'Chắc chắn?' : 'Xác nhận'}</span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = null) {
+  const mismatchCount = Number(sub.mismatchCount) || 0;
+  const duplicateCount = Number(sub.duplicateCount) || 0;
+  const noiseCount = Number(sub.noiseCount) || 0;
+  const reviewedCount = Number(sub.reviewedCount) || 0;
+  const pendingCount = mismatchCount + duplicateCount + noiseCount;
+  const isOcr = OcrReview.isOcrSource(sub.source);
+  const title = sub.title || sub.fileName || '';
+  const sizeBytes = Number(sub.sizeBytes) || 0;
+  const sizeLabel = sizeBytes > 0 ? (sizeBytes < 1024 ? `${sizeBytes} B` : `${(sizeBytes / 1024).toFixed(1)} KB`) : '';
+  const isMoreOpen = openDropdownKind === 'sub-more' && openDropdownFile === sub.fileName;
+  const isExportOpen = openDropdownKind === 'export' && openDropdownFile === sub.fileName;
+  const metaParts = [`${sub.lineCount || 0} cue`, sizeLabel].filter(Boolean);
+
+  if (pendingCount > 0) {
+    const allBadges = computeSubBadges(sub, pendingCount);
+    const { visible, overflow } = CloudLibrary.splitBadges(allBadges, 3);
+    const badgesHtml = visible
+      .map((b) => `<span class="sub-dot-badge ${b.cls}"><span class="lib-badge-dot"></span>${escapeHtml(b.label)}</span>`)
+      .join('');
+    const overflowList = overflow.map((b) => b.label).join(' · ');
+    const overflowHtml = overflow.length
+      ? `<span class="lib-badge-overflow" tabindex="0" data-tooltip="${escapeHtml(overflowList)}" data-tooltip-sub="Các nhãn còn lại">+${overflow.length}</span>`
+      : '';
+
+    return `
+      <div class="sub-v2-card highlight" data-sub-card="${escapeHtml(sub.fileName)}">
+        <div class="sub-v2-top">
+          <span class="sub-v2-title" tabindex="0" data-tooltip="${escapeHtml(title)}" data-tooltip-truncate data-tooltip-sub="Hiện khi hover hoặc focus bàn phím · Không che nút bên phải">${escapeHtml(title)}</span>
+          <div class="sub-v2-actions">
+            <button type="button" class="sub-btn sub-btn-sm sub-btn-primary" data-ocr-review="${escapeHtml(sub.fileName)}">Duyệt &amp; Sửa (${pendingCount}) ›</button>
+            ${renderSubMoreMenu(sub, isMoreOpen)}
+          </div>
+        </div>
+        <div class="sub-v2-bottom">
+          <div class="lib-badges">
+            ${badgesHtml}
+            ${overflowHtml}
+          </div>
+          <div class="lib-meta-slot">
+            <span class="lib-meta-text">${escapeHtml(metaParts.join(' · '))}</span>
+            ${renderYouTubeOrIdChip(sub.videoId)}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // Clean / 0-pending card: compact 1-row layout
+  const cleanMetaParts = [...metaParts];
+  if (reviewedCount > 0) cleanMetaParts.push(`đã sửa ${reviewedCount} mục`);
+  const oldBadgeHtml = sub.isOldVersion
+    ? '<span class="sub-dot-badge old"><span class="lib-badge-dot"></span>Bản cũ</span>'
+    : '';
+  const statusLeftHtml = isOcr
+    ? `<span class="sub-dot-badge clean"><span class="lib-badge-dot"></span>Đã sạch</span>${oldBadgeHtml}`
+    : `<span class="sub-clean-source">${escapeHtml(sub.source || 'Whisper')}</span>${oldBadgeHtml}`;
+
+  const primaryCleanBtn = (isOcr || reviewedCount > 0)
+    ? `<button type="button" class="btn-ghost btn-xs" data-ocr-review="${escapeHtml(sub.fileName)}" data-ocr-review-state="5">Lịch sử sửa</button>`
+    : `<div class="export-dropdown${isExportOpen ? ' open' : ''}" data-kind="export" data-file="${escapeHtml(sub.fileName)}">
+         <button type="button" class="btn-ghost btn-xs" data-export-toggle="${escapeHtml(sub.fileName)}">↓ .srt ▾</button>
+         <div class="export-menu">
+           <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="translated">Bản dịch (${escapeHtml(sub.targetLang || 'Dịch')})</button>
+           <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="original">Sub gốc</button>
+           <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="bilingual">Song ngữ</button>
+         </div>
+       </div>`;
+
+  return `
+    <div class="sub-v2-card is-clean" data-sub-card="${escapeHtml(sub.fileName)}">
+      <div class="sub-v2-top">
+        <div class="sub-v2-clean-main">
+          <span class="sub-v2-title" tabindex="0" data-tooltip="${escapeHtml(title)}" data-tooltip-truncate data-tooltip-sub="Hiện khi hover hoặc focus bàn phím · Không che nút bên phải">${escapeHtml(title)}</span>
+          <div class="sub-v2-clean-sub">
+            <div class="lib-badges">${statusLeftHtml}</div>
+            <div class="lib-meta-slot">
+              <span class="lib-meta-text">${escapeHtml(cleanMetaParts.join(' · '))}</span>
+              ${renderYouTubeOrIdChip(sub.videoId)}
+            </div>
+          </div>
+        </div>
+        <div class="sub-v2-actions">
+          ${primaryCleanBtn}
+          ${renderSubMoreMenu(sub, isMoreOpen)}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderJobs(jobs = [], translations = []) {
   latestJobs = jobs;
   latestTranslations = translations;
@@ -1320,88 +1499,8 @@ function renderJobs(jobs = [], translations = []) {
     `
     : '';
 
-  let firstPendingRendered = false;
   const subCardsHtml = cachedItems
-    .map(
-      (sub) => {
-        const isRerunOpen = openDropdownKind === 'rerun' && openDropdownFile === sub.fileName ? ' open' : '';
-        const isExportOpen = openDropdownKind === 'export' && openDropdownFile === sub.fileName ? ' open' : '';
-        const mismatchCount = Number(sub.mismatchCount) || 0;
-        const duplicateCount = Number(sub.duplicateCount) || 0;
-        const noiseCount = Number(sub.noiseCount) || 0;
-        const reviewedCount = Number(sub.reviewedCount) || 0;
-        const pendingCount = mismatchCount + duplicateCount + noiseCount;
-        const sizeLabel = formatSubBytes(sub.sizeBytes);
-        const metaParts = [`${sub.lineCount} cue`, sizeLabel].filter(Boolean).join(' · ');
-        const isOcr = OcrReview.isOcrSource(sub.source);
-        const badges = [];
-        if (mismatchCount > 0) badges.push(`<span class="sub-badge sub-badge-mismatch">${mismatchCount} sai frame</span>`);
-        if (duplicateCount > 0) badges.push(`<span class="sub-badge sub-badge-duplicate">${duplicateCount} cue trùng</span>`);
-        if (noiseCount > 0) badges.push(`<span class="sub-badge sub-badge-noise">${noiseCount} nhiễu</span>`);
-        if (reviewedCount > 0 && pendingCount > 0) badges.push(`<span class="sub-badge sub-badge-done">${reviewedCount} đã sửa</span>`);
-        if (pendingCount === 0 && isOcr) badges.push('<span class="sub-badge sub-badge-done">✓ Đã sạch · 0 mục chờ</span>');
-        if (!badges.length) badges.push(`<span class="file-meta">${escapeHtml(sub.source)}</span>`);
-
-        let reviewActionBtn = '';
-        if (pendingCount > 0) {
-          const isPrimary = !firstPendingRendered;
-          firstPendingRendered = true;
-          reviewActionBtn = isPrimary
-            ? `<button type="button" class="sub-btn sub-btn-sm sub-btn-primary" data-ocr-review="${escapeHtml(sub.fileName)}">Duyệt &amp; Sửa ›</button>`
-            : `<button type="button" class="sub-btn sub-btn-sm" data-ocr-review="${escapeHtml(sub.fileName)}">Duyệt &amp; Sửa (${pendingCount}) ›</button>`;
-        } else if (isOcr && reviewedCount > 0) {
-          reviewActionBtn = `<button type="button" class="sub-btn sub-btn-sm" data-ocr-review="${escapeHtml(sub.fileName)}" data-ocr-review-state="5">Xem lịch sử sửa</button>`;
-        } else if (isOcr) {
-          reviewActionBtn = `<button type="button" class="sub-btn sub-btn-sm" data-ocr-review="${escapeHtml(sub.fileName)}">Duyệt &amp; Sửa ›</button>`;
-        }
-
-        const reocrOption = latestOcrStatus.ready
-          ? `
-                <button type="button" class="export-option" data-reocr-sub="${escapeHtml(sub.fileName)}" title="Quét lại frame video bằng Hardsub & Sign OCR">
-                  <span class="menu-item-title" style="color:#6ee7b7;">👁 Quét lại OCR</span>
-                  <span class="menu-item-desc">Quét frame (${escapeHtml(latestOcrStatus.engineName)}) + WeSpeaker</span>
-                </button>`
-          : '';
-        return `
-      <div class="library-card${pendingCount > 0 ? ' highlight' : ''}">
-        <div class="library-info">
-          <div class="library-filename">
-            <span>${escapeHtml(sub.title)}</span>
-            <span class="mono-time">${escapeHtml(metaParts)}</span>
-          </div>
-          <div class="library-badges">
-            ${badges.join('')}
-          </div>
-        </div>
-        <div class="library-actions">
-          ${reviewActionBtn}
-          <div class="export-dropdown${isRerunOpen}" data-kind="rerun" data-file="${escapeHtml(sub.fileName)}">
-            <button type="button" class="btn-accent-ghost btn-xs" data-rerun-toggle="${escapeHtml(sub.fileName)}">↻ Chạy lại ▾</button>
-            <div class="export-menu rerun-menu">
-              <button type="button" class="export-option" data-retranslate-sub="${escapeHtml(sub.fileName)}">
-                <span class="menu-item-title" style="color:#d8b4fe;">↻ Dịch lại AI</span>
-                <span class="menu-item-desc">Giữ text gốc · AI dịch lại nhanh</span>
-              </button>${reocrOption}
-              <button type="button" class="export-option" data-rewhisper-sub="${escapeHtml(sub.fileName)}">
-                <span class="menu-item-title" style="color:#7dd3fc;">🎙 Force Whisper</span>
-                <span class="menu-item-desc">Bỏ qua chữ trên hình · Tách giọng từ audio</span>
-              </button>
-            </div>
-          </div>
-          <div class="export-dropdown${isExportOpen}" data-kind="export" data-file="${escapeHtml(sub.fileName)}">
-            <button type="button" class="btn-ghost btn-xs" data-export-toggle="${escapeHtml(sub.fileName)}">↓ .srt ▾</button>
-            <div class="export-menu">
-              <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="translated">Bản dịch (${escapeHtml(sub.targetLang)})</button>
-              <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="original">Sub gốc</button>
-              <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="bilingual">Song ngữ</button>
-            </div>
-          </div>
-          <button class="btn-danger-ghost btn-xs" data-delete-sub="${escapeHtml(sub.fileName)}">Xoá</button>
-        </div>
-      </div>
-    `;
-      },
-    )
+    .map((sub) => renderSubLibraryCard(sub, openDropdownKind, openDropdownFile))
     .join('');
 
   const tier3Count = cachedItems.length + doneTranslateOnly.length;
@@ -1419,7 +1518,10 @@ function renderJobs(jobs = [], translations = []) {
     `
     : '';
 
-  jobsList.innerHTML = tier1Html + tier2QueueHtml + tier2DoneHtml + tier3Html;
+  const nextHtml = tier1Html + tier2QueueHtml + tier2DoneHtml + tier3Html;
+  if (jobsList._lastRenderedHtml === nextHtml) return;
+  jobsList._lastRenderedHtml = nextHtml;
+  jobsList.innerHTML = nextHtml;
   const reopened = jobsList.querySelector('.export-dropdown.open');
   if (reopened) positionDropdownMenu(reopened);
 }
@@ -1820,6 +1922,7 @@ async function loadState() {
     latestSavedCount = data.savedCount || 0;
     latestLastSyncedAt = data.lastSyncedAt || null;
     latestDownloadDir = data.config?.downloadDir || '';
+    latestSubtitlesDir = data.subtitlesDir || '';
     try {
       const [libItems, localMap] = await Promise.all([
         invoke('get_cloud_library'),
@@ -2780,6 +2883,47 @@ jobsList.addEventListener('click', async (e) => {
   const reocrSub = reocrBtn?.getAttribute('data-reocr-sub');
   const rewhisperSub = rewhisperBtn?.getAttribute('data-rewhisper-sub');
   const deleteSub = target.getAttribute('data-delete-sub');
+  const subRevealBtn = target.closest('[data-sub-reveal]');
+  const subDeleteBtn = target.closest('[data-sub-delete]');
+  if (subRevealBtn) {
+    jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
+    const fileName = subRevealBtn.getAttribute('data-sub-reveal');
+    try {
+      if (latestSubtitlesDir && fileName) {
+        const sep = latestSubtitlesDir.includes('\\') && !latestSubtitlesDir.includes('/') ? '\\' : '/';
+        const fullPath = `${latestSubtitlesDir.replace(/[\\/]+$/, '')}${sep}${fileName}`;
+        await invoke('reveal_in_finder', { path: fullPath });
+      } else {
+        await invoke('open_subtitles_folder');
+      }
+    } catch (err) {
+      showToast(`Không mở được Finder: ${err}`);
+    }
+    return;
+  }
+  if (subDeleteBtn) {
+    e.stopPropagation();
+    const fileName = subDeleteBtn.getAttribute('data-sub-delete');
+    if (armedSubDeleteFile !== fileName) {
+      armedSubDeleteFile = fileName;
+      subDeleteBtn.classList.add('is-armed');
+      const lbl = subDeleteBtn.querySelector('[data-sub-delete-label]');
+      const hint = subDeleteBtn.querySelector('[data-sub-delete-hint]');
+      if (lbl) lbl.textContent = '🗑 Bấm lại để xoá';
+      if (hint) hint.textContent = 'Chắc chắn?';
+      return;
+    }
+    armedSubDeleteFile = null;
+    jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
+    try {
+      await invoke('delete_subtitle_cache', { fileName });
+      await loadState();
+      showToast('✓ Đã xoá phụ đề');
+    } catch (err) {
+      showToast(`Không xoá được phụ đề: ${err}`);
+    }
+    return;
+  }
   if (cancelId) {
     await invoke('cancel_job', { id: cancelId });
     await loadState();
@@ -2877,6 +3021,7 @@ syncBannerSlot?.addEventListener('click', async (e) => {
 
 document.addEventListener('click', (e) => {
   if (!e.target.closest('.export-dropdown')) {
+    armedSubDeleteFile = null;
     jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
   }
   if (!e.target.closest('[data-sort-wrap]')) {
@@ -2890,6 +3035,8 @@ document.addEventListener('click', (e) => {
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    armedSubDeleteFile = null;
+    jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
     const focusInSyncMenu = Boolean(syncMoreMenu && syncMoreMenu.contains(document.activeElement));
     const focusInSortMenu = Boolean(toolbarSortWrap && toolbarSortWrap.contains(document.activeElement));
     closeSyncMoreMenu();
@@ -2992,6 +3139,8 @@ if (window.__TAURI__?.event?.listen) {
 }
 
 setTimeout(() => runUpdateCheck(true), 3500);
+
+if (typeof AppTooltip !== 'undefined') AppTooltip.init();
 
 loadState();
 setInterval(loadState, 2000);
