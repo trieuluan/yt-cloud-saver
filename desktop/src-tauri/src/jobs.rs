@@ -532,10 +532,6 @@ fn default_job_kind() -> String {
 /// Status payload for `update_job`: new jobs store an i18n CODE, never English text.
 enum JobStage {
     Code(&'static str),
-    /// ponytail: translate/ocr progress prose (Fn(u8, String) callback) still lands in the
-    /// legacy `stage_text` channel until B5 replaces it with structured tracks/steps;
-    /// U1's render-time translator covers it (same path as old unmigrated jobs).
-    Text(String),
 }
 
 #[cfg(test)]
@@ -2252,7 +2248,6 @@ impl JobManager {
             }
             match stage {
                 Some(JobStage::Code(code)) => job.stage_code = Some(code.to_string()),
-                Some(JobStage::Text(text)) => job.stage_text = text,
                 None => {}
             }
             if let Some(f) = file_name {
