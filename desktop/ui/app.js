@@ -1257,31 +1257,33 @@ function renderSubMoreMenu(sub, isOpen = false) {
 
   return `
     <div class="export-dropdown${isOpen ? ' open' : ''}" data-kind="sub-more" data-file="${file}">
-      <button class="icon-more-btn" type="button" data-export-toggle aria-label="Thao tác cho ${escapeHtml(sub.title || sub.fileName)}">⋯</button>
-      <div class="export-menu sub-more-menu">
+      <button class="icon-more-btn" type="button" data-export-toggle aria-haspopup="menu" aria-expanded="${isOpen ? 'true' : 'false'}" aria-label="Thao tác cho ${escapeHtml(sub.title || sub.fileName)}">⋯</button>
+      <div class="export-menu sub-more-menu" role="menu">
         <div class="menu-section-label">Chạy lại</div>
-        <button type="button" class="export-option has-hint" data-retranslate-sub="${file}">
+        <button type="button" role="menuitem" class="export-option has-hint" data-retranslate-sub="${file}">
           <span>↻ Dịch lại AI</span><span class="menu-opt-hint">Nhanh</span>
         </button>
-        ${reocrBtn}
-        <button type="button" class="export-option has-hint" data-rewhisper-sub="${file}">
+        ${reocrBtn.replace('<button type="button" ', '<button type="button" role="menuitem" ')}
+        <button type="button" role="menuitem" class="export-option has-hint" data-rewhisper-sub="${file}">
           <span>🎙 Force Whisper</span><span class="menu-opt-hint">Audio</span>
         </button>
         <div class="menu-sep"></div>
-        <div class="menu-section-label">Xuất &amp; liên kết</div>
-        <button type="button" class="export-option" data-export-sub="${file}" data-export-mode="translated">↓ Xuất .srt (${escapeHtml(sub.targetLang || 'Dịch')})</button>
-        <button type="button" class="export-option" data-export-sub="${file}" data-export-mode="original">↓ Xuất .srt (Sub gốc)</button>
-        <button type="button" class="export-option" data-export-sub="${file}" data-export-mode="bilingual">↓ Xuất .srt (Song ngữ)</button>
-        <button type="button" class="export-option" data-sub-reveal="${file}">📁 Hiện file trong Finder</button>
+        <div class="menu-section-label">Xuất .srt &amp; liên kết</div>
+        <button type="button" role="menuitem" class="export-option has-hint" data-export-sub="${file}" data-export-mode="translated">
+          <span>↓ Xuất .srt (${escapeHtml(sub.targetLang || 'Dịch')})</span><span class="menu-opt-hint">Mặc định</span>
+        </button>
+        <button type="button" role="menuitem" class="export-option" data-export-sub="${file}" data-export-mode="original">↓ Xuất .srt (Sub gốc)</button>
+        <button type="button" role="menuitem" class="export-option" data-export-sub="${file}" data-export-mode="bilingual">↓ Xuất .srt (Song ngữ)</button>
+        <button type="button" role="menuitem" class="export-option" data-sub-reveal="${file}">📁 Hiện file trong Finder</button>
         ${
           hasYt
-            ? `<a class="export-option" href="${ytUrl}" target="_blank" rel="noopener noreferrer">↗ Mở trên YouTube</a>
-               <button type="button" class="export-option" data-copy-yt="${escapeHtml(vid)}">⧉ Sao chép link YouTube</button>`
-            : `<button type="button" class="export-option" disabled>↗ Mở trên YouTube</button>
-               <button type="button" class="export-option" disabled>⧉ Sao chép link YouTube</button>`
+            ? `<a role="menuitem" class="export-option" href="${ytUrl}" target="_blank" rel="noopener noreferrer">↗ Mở trên YouTube</a>
+               <button type="button" role="menuitem" class="export-option" data-copy-yt="${escapeHtml(vid)}">⧉ Sao chép link YouTube</button>`
+            : `<button type="button" role="menuitem" class="export-option" disabled>↗ Mở trên YouTube</button>
+               <button type="button" role="menuitem" class="export-option" disabled>⧉ Sao chép link YouTube</button>`
         }
         <div class="menu-sep"></div>
-        <button type="button" class="export-option danger has-hint${armedSubDeleteFile === sub.fileName ? ' is-armed' : ''}" data-sub-delete="${file}">
+        <button type="button" role="menuitem" class="export-option danger has-hint${armedSubDeleteFile === sub.fileName ? ' is-armed' : ''}" data-sub-delete="${file}">
           <span data-sub-delete-label>${armedSubDeleteFile === sub.fileName ? '🗑 Bấm lại để xoá' : '🗑 Xoá phụ đề này'}</span><span class="menu-opt-hint" data-sub-delete-hint>${armedSubDeleteFile === sub.fileName ? 'Chắc chắn?' : 'Xác nhận'}</span>
         </button>
       </div>
@@ -1348,15 +1350,8 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
     : `<span class="sub-clean-source">${escapeHtml(sub.source || 'Whisper')}</span>${oldBadgeHtml}`;
 
   const primaryCleanBtn = (isOcr || reviewedCount > 0)
-    ? `<button type="button" class="btn-ghost btn-xs" data-ocr-review="${escapeHtml(sub.fileName)}" data-ocr-review-state="5">Lịch sử sửa</button>`
-    : `<div class="export-dropdown${isExportOpen ? ' open' : ''}" data-kind="export" data-file="${escapeHtml(sub.fileName)}">
-         <button type="button" class="btn-ghost btn-xs" data-export-toggle="${escapeHtml(sub.fileName)}">↓ .srt ▾</button>
-         <div class="export-menu">
-           <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="translated">Bản dịch (${escapeHtml(sub.targetLang || 'Dịch')})</button>
-           <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="original">Sub gốc</button>
-           <button type="button" class="export-option" data-export-sub="${escapeHtml(sub.fileName)}" data-export-mode="bilingual">Song ngữ</button>
-         </div>
-       </div>`;
+    ? `<button type="button" class="btn-ghost btn-xs" data-ocr-review="${escapeHtml(sub.fileName)}" data-ocr-review-state="history">Lịch sử sửa</button>`
+    : '';
 
   return `
     <div class="sub-v2-card is-clean" data-sub-card="${escapeHtml(sub.fileName)}">
@@ -2862,9 +2857,13 @@ jobsList.addEventListener('click', async (e) => {
     e.stopPropagation();
     const current = toggleBtn.closest('.export-dropdown');
     const wasOpen = current?.classList.contains('open');
-    jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
+    jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => {
+      el.classList.remove('open');
+      el.querySelector('[data-export-toggle], [data-rerun-toggle]')?.setAttribute('aria-expanded', 'false');
+    });
     if (current && !wasOpen) {
       current.classList.add('open');
+      toggleBtn.setAttribute('aria-expanded', 'true');
       positionDropdownMenu(current);
     }
     return;
@@ -3034,9 +3033,30 @@ document.addEventListener('click', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
+  const openDropdown = jobsList?.querySelector('.export-dropdown.open');
+  if (openDropdown && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End')) {
+    const items = Array.from(openDropdown.querySelectorAll('.export-menu .export-option:not([disabled])'));
+    if (items.length) {
+      e.preventDefault();
+      const idx = items.indexOf(document.activeElement);
+      let nextIdx = 0;
+      if (e.key === 'ArrowDown') nextIdx = idx >= 0 ? (idx + 1) % items.length : 0;
+      else if (e.key === 'ArrowUp') nextIdx = idx >= 0 ? (idx - 1 + items.length) % items.length : items.length - 1;
+      else if (e.key === 'End') nextIdx = items.length - 1;
+      items[nextIdx]?.focus();
+      return;
+    }
+  }
   if (e.key === 'Escape') {
     armedSubDeleteFile = null;
-    jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
+    const focusToggle = openDropdown && openDropdown.contains(document.activeElement)
+      ? openDropdown.querySelector('[data-export-toggle], [data-rerun-toggle]')
+      : null;
+    jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => {
+      el.classList.remove('open');
+      el.querySelector('[data-export-toggle], [data-rerun-toggle]')?.setAttribute('aria-expanded', 'false');
+    });
+    focusToggle?.focus();
     const focusInSyncMenu = Boolean(syncMoreMenu && syncMoreMenu.contains(document.activeElement));
     const focusInSortMenu = Boolean(toolbarSortWrap && toolbarSortWrap.contains(document.activeElement));
     closeSyncMoreMenu();

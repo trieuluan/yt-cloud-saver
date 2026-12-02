@@ -60,6 +60,24 @@ assert.equal(OcrReview.filtered(signItems, saved, 'deferred')[0].source, 'sign')
 assert.equal(OcrReview.jumpIndex('2', 2), 1);
 for (const invalid of ['0', '3', '1.5', '-1', '1x', '']) assert.equal(OcrReview.jumpIndex(invalid, 2), -1);
 assert.equal(OcrReview.status({ source: 'ocr', index: 0, cue: bundle.cues[0] }, { 'ocr:0': 'deferred' }), 'deferred');
+assert.equal(OcrReview.resolveViewState({}), 'list');
+assert.equal(OcrReview.resolveViewState({ initialState: '5' }), 'history');
+assert.equal(OcrReview.resolveViewState({ initialState: 'history' }), 'history');
+assert.equal(OcrReview.resolveViewState({ mode: 'history' }), 'history');
+const emptyHistory = OcrReview.summarizeHistory({ source: 'hardsub-ocr', cues: [{ original: 'a' }, { original: 'b' }] });
+assert.equal(emptyHistory.origCount, 2);
+assert.equal(emptyHistory.loggedEntries.length, 0);
+assert.deepEqual(emptyHistory.stats, { applied: 0, merged: 0, deleted: 0, manual: 0 });
+const loggedHistory = OcrReview.summarizeHistory({
+  source: 'hardsub-ocr',
+  cues: [
+    { original: 'a', ocrReview: { decision: 'accepted' } },
+    { original: 'b', ocrReview: { decision: 'manual' } },
+  ],
+});
+assert.equal(loggedHistory.loggedEntries.length, 2);
+assert.equal(loggedHistory.stats.applied, 1);
+assert.equal(loggedHistory.stats.manual, 1);
 
 async function interactionCheck() {
   const vm = require('node:vm');
@@ -80,7 +98,15 @@ async function interactionCheck() {
   };
   let committed = null;
   const invoke = async (command, args) => {
-    if (command === 'get_queue_snapshot') return { bundle: structuredClone(fixture), decisions: [], token: 'fixture-token', unresolved: 0 };
+    if (command === 'get_queue_snapshot') {
+      if (args.fileName === 'clean.json') {
+        return { bundle: { title: 'Clean Video', videoId: 'CwO-1ztHrm0', source: 'hardsub-ocr', cues: [{ original: 'line 1', translated: 'dòng 1' }], signs: [] }, decisions: [], token: 'clean-token', unresolved: 0 };
+      }
+      return { bundle: structuredClone(fixture), decisions: [], token: 'fixture-token', unresolved: 0 };
+    }
+    if (command === 'export_subtitle_srt') {
+      return '/tmp/Clean Video.srt';
+    }
     if (command === 'commit_ocr_review_changes') {
       assert.equal(args.expectedToken, 'fixture-token');
       committed = args.changes;
@@ -128,5 +154,21 @@ async function interactionCheck() {
   assert.equal(committed[0].action, 'delete');
   assert.equal(committed[1].action, 'manual');
   assert.equal(committed[1].translated, 'trơn lắm');
+
+  // Open read-only History mode for clean OCR subtitle
+  await window.openOcrReview('clean.json', { initialState: 'history' });
+  assert.match(panel.innerHTML, /Lịch sử sửa/);
+  assert.match(panel.innerHTML, /Đã sạch/);
+  assert.match(panel.innerHTML, /Chế độ chỉ đọc · Bản đã lưu/);
+  assert.match(panel.innerHTML, /Quay lại Thư viện/);
+  assert.doesNotMatch(panel.innerHTML, /Sẵn sàng lưu/);
+  assert.doesNotMatch(panel.innerHTML, /Hoàn tác/);
+  assert.doesNotMatch(panel.innerHTML, /Ghi vào file sub/);
+  assert.doesNotMatch(panel.innerHTML, /Quay lại duyệt/);
+  await click({}, ['data-history-export']);
+  assert.match(panel.innerHTML, /Đã xuất \.srt: \/tmp\/Clean Video\.srt/);
+
+  const css = fs.readFileSync(require.resolve('./styles.css'), 'utf8');
+  assert.match(css, /@media\s*\(max-width:\s*680px\)\s*\{[^}]*\.summary-split\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
 }
 interactionCheck().catch((error) => { console.error(error); process.exitCode = 1; });

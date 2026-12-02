@@ -77,7 +77,28 @@ const OcrReview = (() => {
     flushDel(); flushAdd();
     return { beforeHtml, afterHtml, changedChars };
   };
-  return { duplicateLabels, isDuplicate, hanCount, safeTrim, differs, canApply, actionable, problemLabel, categoryOf, evidenceStats, matches, bulk, undoEntries, previousDecision, isOcrSource, jobCaches, hasReview, reviewQueue, signCues, originalParts, isProtected, nextPending, firstPending, snapshotState, decisionChanges, items, key, status, counts, filtered, jumpIndex, charDiffHtml };
+  const resolveViewState = (opts = {}) => (opts?.mode === 'history' || opts?.initialState === 'history' || opts?.initialState === '5') ? 'history' : 'list';
+  const summarizeHistory = (bundle) => {
+    const cues = Array.isArray(bundle?.cues) ? bundle.cues : [];
+    const loggedEntries = [];
+    const stats = { applied: 0, merged: 0, deleted: 0, manual: 0 };
+    cues.forEach((cue, index) => {
+      const decision = cue?.ocrReview?.decision;
+      if (!decision) return;
+      if (decision === 'accepted' || decision === 'replace') stats.applied += 1;
+      else if (decision === 'merge' || decision === 'keep_first' || decision === 'keep_second' || decision === 'merged') stats.merged += 1;
+      else if (decision === 'delete' || decision === 'deleted') stats.deleted += 1;
+      else if (decision === 'manual') stats.manual += 1;
+      loggedEntries.push({ index, cue, decision });
+    });
+    return {
+      origCount: cues.length,
+      sourceLabel: bundle?.source || 'hardsub-ocr',
+      loggedEntries,
+      stats,
+    };
+  };
+  return { duplicateLabels, isDuplicate, hanCount, safeTrim, differs, canApply, actionable, problemLabel, categoryOf, evidenceStats, matches, bulk, undoEntries, previousDecision, isOcrSource, jobCaches, hasReview, reviewQueue, signCues, originalParts, isProtected, nextPending, firstPending, snapshotState, decisionChanges, items, key, status, counts, filtered, jumpIndex, charDiffHtml, resolveViewState, summarizeHistory };
 })();
 
 if (typeof module !== 'undefined') module.exports = OcrReview;
@@ -728,10 +749,103 @@ if (typeof document !== 'undefined') {
     `;
   };
 
+  const renderHistory = () => {
+    const { origCount, sourceLabel, loggedEntries, stats } = OcrReview.summarizeHistory(bundle);
+    const beforeHtml = loggedEntries.length
+      ? loggedEntries.map(({ index, cue, decision }) => `
+          <div class="srt-item">
+            <div class="srt-item-top"><span class="cue-id">#${pad3(index + 1)}</span><span class="mono-time">${shortTime(cue.startMs)} – ${shortTime(cue.endMs)}</span></div>
+            <div class="srt-zh">${escape(cue.original)}</div>
+            <div class="srt-vi">${escape(decision)}</div>
+          </div>
+        `).join('')
+      : `<div class="srt-item">
+           <div class="srt-item-top"><span class="cue-id">Không có diff chi tiết</span><span>—</span></div>
+           <div class="srt-vi">Các lần sửa thủ công hoặc bản sạch sẵn không lưu snapshot từng cue.</div>
+         </div>`;
+
+    const afterHtml = loggedEntries.length
+      ? loggedEntries.map(({ index, cue }) => `
+          <div class="srt-item fixed">
+            <div class="srt-item-top"><span class="cue-id">#${pad3(index + 1)} · Đã lưu</span><span class="mono-time">${shortTime(cue.startMs)} – ${shortTime(cue.endMs)}</span></div>
+            <div class="srt-zh">${escape(cue.original)}</div>
+            <div class="srt-vi">${escape(cue.translated || '')}</div>
+          </div>
+        `).join('')
+      : `<div class="srt-item fixed">
+           <div class="srt-item-top"><span class="cue-id">File .srt hiện hành</span><span>Sẵn sàng xuất</span></div>
+           <div class="srt-zh">Có thể xuất .srt ngay hoặc mở thư mục phụ đề để kiểm tra bản .bak.</div>
+         </div>`;
+
+    const noticeText = loggedEntries.length
+      ? `<strong>Trạng thái hiện tại:</strong> Đã ghi nhận ${loggedEntries.length} mục sửa trong cache JSON cho phiên trước.`
+      : '<strong>Trạng thái hiện tại:</strong> Bản phụ đề đã sạch và lưu xong. Chưa có log từng cue được lưu lại trong cache JSON cho phiên trước (chỉ có khi commit từ trình duyệt OCR có ghi nhật ký).';
+
+    return `
+      <div class="ocr-topbar">
+        <div class="ocr-topbar-row">
+          <div class="ocr-topbar-left">
+            <button type="button" class="back-btn" data-close>‹ Thư viện</button>
+            <span class="ocr-h1">Lịch sử sửa</span>
+            <span class="badge-clean">● Đã sạch</span>
+          </div>
+          <button type="button" class="btn-ghost btn-xs" data-history-export ${busy ? 'disabled' : ''}>↓ Xuất .srt</button>
+        </div>
+        <div class="video-meta-bar">
+          <span class="video-meta-title">${escape(bundle.title || fileName)}</span>
+          <span class="video-meta-count">${origCount} cue · ${escape(sourceLabel)}</span>
+        </div>
+      </div>
+
+      ${message ? `<div class="ocr-review-notice" style="margin:10px 16px 0;" role="status">${escape(message)}</div>` : ''}
+
+      <div class="detail-body">
+        <div class="stats-row">
+          <span class="stat-chip"><strong>${stats.applied}</strong> Đề xuất đã áp dụng</span>
+          <span class="stat-chip"><strong>${stats.merged}</strong> Gộp trùng</span>
+          <span class="stat-chip"><strong>${stats.deleted}</strong> Xoá nhiễu</span>
+          <span class="stat-chip"><strong>${stats.manual}</strong> Sửa tay</span>
+        </div>
+
+        <div class="history-notice">${noticeText}</div>
+
+        <div class="summary-split">
+          <div class="srt-panel">
+            <div class="srt-head">
+              <span>Bản gốc (trước sửa)</span>
+              <span class="video-meta-count">${loggedEntries.length} mục có log</span>
+            </div>
+            <div class="srt-list">${beforeHtml}</div>
+          </div>
+
+          <div class="srt-panel after">
+            <div class="srt-head after">
+              <span>Bản hiện tại (đã lưu)</span>
+              <span class="video-meta-count">${origCount} cue sạch</span>
+            </div>
+            <div class="srt-list">${afterHtml}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="action-footer">
+        <span class="file-meta">Chế độ chỉ đọc · Bản đã lưu</span>
+        <div class="action-group">
+          <button type="button" class="btn-ghost" data-history-open-folder ${busy ? 'disabled' : ''}>📁 Mở thư mục sub</button>
+          <button type="button" class="sub-btn sub-btn-primary" data-close>Quay lại Thư viện</button>
+        </div>
+      </div>
+    `;
+  };
+
   const render = () => {
     if (!fileName) return;
     if (!bundle) {
       panel.innerHTML = `<div class="detail-body"><div class="ocr-review-empty" role="status">${escape(message || 'Đang tải dữ liệu…')}</div><button type="button" class="sub-btn" data-close>‹ Thư viện</button></div>`;
+      return;
+    }
+    if (viewState === 'history') {
+      panel.innerHTML = renderHistory();
       return;
     }
     const items = allItems();
@@ -858,7 +972,7 @@ if (typeof document !== 'undefined') {
     fileName = name;
     bundle = null;
     filter = 'pending';
-    viewState = opts.initialState === '5' ? 'preview' : 'list';
+    viewState = OcrReview.resolveViewState(opts);
     currentKey = null;
     staged = {};
     history = [];
@@ -929,6 +1043,30 @@ if (typeof document !== 'undefined') {
       filter = button.dataset.filter;
       message = '';
       render();
+      return;
+    }
+    if (button.hasAttribute('data-history-export')) {
+      busy = true;
+      message = '';
+      render();
+      try {
+        const savedPath = await invoke('export_subtitle_srt', { fileName, mode: 'translated' });
+        message = `Đã xuất .srt: ${savedPath}`;
+      } catch (error) {
+        message = `Xuất .srt thất bại: ${error}`;
+      } finally {
+        busy = false;
+        render();
+      }
+      return;
+    }
+    if (button.hasAttribute('data-history-open-folder')) {
+      try {
+        await invoke('open_subtitles_folder');
+      } catch (error) {
+        message = `Không mở được thư mục sub: ${error}`;
+        render();
+      }
       return;
     }
     if (button.hasAttribute('data-bulk-apply')) return stageBulkSafe();

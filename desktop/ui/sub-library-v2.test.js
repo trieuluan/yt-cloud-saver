@@ -78,6 +78,7 @@ test('Subtitle Library V2 clean card renders 1 row, hides Bản tạm when pendi
   assert.match(cleanOcr, /Bản cũ/);
   assert.doesNotMatch(cleanOcr, /Bản tạm/);
   assert.match(cleanOcr, /Lịch sử sửa/);
+  assert.match(cleanOcr, /data-ocr-review-state="history"/);
   assert.match(cleanOcr, /ID: local_12…/);
   assert.doesNotMatch(cleanOcr, /youtu\.be/);
 
@@ -98,8 +99,17 @@ test('Subtitle Library V2 clean card renders 1 row, hides Bản tạm when pendi
   });
 
   assert.match(whisperCard, /Whisper small/);
-  assert.match(whisperCard, /↓ \.srt ▾/);
+  assert.doesNotMatch(whisperCard, /↓ \.srt ▾/);
+  assert.match(whisperCard, /aria-haspopup="menu"/);
+  assert.match(whisperCard, /role="menu"/);
+  assert.match(whisperCard, /data-export-mode="translated"/);
+  assert.match(whisperCard, /Mặc định/);
+  assert.match(whisperCard, /data-export-mode="original"/);
+  assert.match(whisperCard, /data-export-mode="bilingual"/);
   assert.match(whisperCard, /youtu\.be\/9bZkp7q19f0/);
+
+  const css = fs.readFileSync(require.resolve('./styles.css'), 'utf8');
+  assert.match(css, /\.sub-v2-clean-sub\s*\{[^}]*min-height:\s*20px;/);
 });
 
 test('AppTooltip checks truncation, timing constants, and non-overlapping positioning', () => {
