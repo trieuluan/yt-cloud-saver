@@ -1119,6 +1119,30 @@ select:focus {
   margin: -2px 0 0;
 }
 
+.translate-card { background: #151821; border: 1px solid #563774; border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; }
+.translate-card.prepare { border-color: #19574f; }
+.translate-card.error { border-color: #73313c; }
+.translate-card.cancelled { border-color: #2b313e; }
+.translate-card.done { border-color: #246b45; }
+.translate-card-head { display: flex; align-items: center; gap: 7px; }
+.translate-card-head strong { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.translate-card-badge { flex-shrink: 0; color: #d8b4fe; background: #39224f; border: 1px solid #653b80; border-radius: 5px; padding: 3px 7px; font-size: 11px; font-weight: 600; }
+.translate-card.prepare .translate-card-badge { color: #5eead4; background: #103d39; border-color: #1b6259; }
+.translate-card.error .translate-card-badge { color: #fca5a5; background: #4a2229; border-color: #78343e; }
+.translate-card.cancelled .translate-card-badge { color: #9aa3b2; background: #222733; border-color: #343b4a; }
+.translate-card.done .translate-card-badge { color: #4ade80; background: #123d26; border-color: #246b45; }
+.translate-phases, .translate-card-foot { color: #9aa3b2; font-size: 11px; margin-top: 6px; }
+.translate-phases .done { color: #4ade80; }
+.translate-phases .active { color: #d8b4fe; font-weight: 600; }
+.translate-card.prepare .translate-phases .active { color: #5eead4; }
+.translate-track { background: #252a34; height: 4px; border-radius: 4px; margin-top: 4px; overflow: hidden; }
+.translate-track span { display: block; height: 100%; border-radius: inherit; background: #a855f7; }
+.translate-track span.ocr { background: #14b8a6; }
+.translate-track span.error { background: #ef4444; }
+.translate-card-foot { display: flex; justify-content: space-between; gap: 8px; }
+.translate-card-foot span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.translate-card-foot span:last-child { flex-shrink: 0; white-space: nowrap; text-align: right; }
+
 .tq-cards {
   display: flex;
   flex-direction: column;

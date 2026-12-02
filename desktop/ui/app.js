@@ -1160,6 +1160,39 @@ function renderTranslateBanner(job) {
 }
 
 function renderTranslateCard(job, cachedItems = [], allJobs = []) {
+  if (Array.isArray(job.phases) && Array.isArray(job.tracks) && job.status !== 'queued') {
+    const rawTracks = job.tracks.filter((t) => ['ocr', 'translate', 'whisper'].includes(t.id));
+    const ocrTrack = rawTracks.find((t) => t.id === 'ocr');
+    const tracks = rawTracks.map((t) => {
+      if (t.id === 'translate' && ocrTrack) {
+        const ocrMs = Math.max(0, Number(ocrTrack.processedMs) || 0);
+        return { ...t, processedMs: Math.min(Math.max(0, Number(t.processedMs) || 0), ocrMs) };
+      }
+      return t;
+    });
+    const failed = tracks.find((t) => t.state === 'error');
+    const phase = job.phases.find((p) => p.status === 'active')?.id || job.phase || 'prepare';
+    const steps = Array.isArray(job.steps) ? job.steps : null;
+    const labels = {
+      prepare: steps?.includes('diarization') && job.phases.find((p) => p.id === 'prepare')?.status === 'done' ? 'Chuẩn bị (Tách giọng)' : 'Chuẩn bị',
+      process: tracks.length === 1 && tracks[0].id === 'whisper' ? 'Whisper 1 rãnh' : 'Nhận dạng & Dịch',
+      complete: steps && !steps.includes('gap_fill_whisper') ? 'Ghi sub' : 'Hoàn thiện',
+    };
+    const names = { ocr: 'OCR', translate: 'Dịch', whisper: 'Whisper' };
+    const time = (ms) => { const s = Math.floor(Math.max(0, Number(ms) || 0) / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+    const key = TranslateQueue.statusKey(job);
+    const badge = key === 'cancelled' ? 'Đã huỷ' : failed ? `Lỗi ${names[failed.id]}` : key === 'error' ? 'Lỗi' : key === 'done' ? '✓ Hoàn tất' : labels[phase] || 'Đang xử lý';
+    const cardTone = failed || key === 'error' ? 'error' : key === 'cancelled' ? 'cancelled' : key === 'done' ? 'done' : phase;
+    const retry = key !== 'cancelled' && failed && ['ocr', 'translate'].includes(failed.id);
+    const action = retry ? `<button class="btn-ghost btn-xs" data-retry="${escapeHtml(job.id)}" data-track="${failed.id}" ${retryPending.has(job.id) || key === 'running' ? 'disabled title="Chờ tác vụ dừng trước khi thử lại"' : ''}>↻ Thử lại ${names[failed.id]}</button>` : key === 'running' ? `<button class="btn-ghost btn-xs" data-cancel="${escapeHtml(job.id)}">Huỷ</button>` : key === 'cancelled' || key === 'error' ? `<button class="btn-ghost btn-xs" data-retry="${escapeHtml(job.id)}">↻ Chạy lại</button>` : '';
+    const phases = ['prepare', 'process', 'complete'].map((id) => { const p = job.phases.find((item) => item.id === id); return `<span class="${p?.status === 'done' ? 'done' : p?.status === 'active' ? 'active' : ''}">${labels[id]}${p?.status === 'done' ? ' ✓' : ''}</span>`; }).join(' · ');
+    const bars = tracks.map((t) => { const total = Number(t.totalMs); const pct = total > 0 ? Math.min(100, Math.max(0, (Number(t.processedMs) || 0) / total * 100)) : 0; return `<div class="translate-track" role="progressbar" aria-label="${names[t.id]}" ${total > 0 ? `aria-valuenow="${Math.round(pct)}" aria-valuemin="0" aria-valuemax="100"` : ''}><span class="${t.state === 'error' ? 'error' : t.id}" style="width:${pct}%"></span></div>`; }).join('');
+    const positions = tracks.map((t) => `${names[t.id]} ${time(t.processedMs)}${t.totalMs != null ? ` / ${time(t.totalMs)}` : ''}`).join(' · ');
+    const providers = tracks.map((t) => job.providers?.[t.id]).filter(Boolean).join(' · ');
+    const rightFoot = phase === 'prepare' && key === 'running' && Number(job.progress) > 0 ? `${Math.round(Number(job.progress))}%` : providers;
+    const error = retryErrors.get(job.id) || failed?.error?.message || job.error;
+    return `<div class="translate-card ${cardTone}"><div class="translate-card-head"><span class="translate-card-badge">${escapeHtml(badge)}</span><strong title="${escapeHtml(job.title || job.url || '')}">${escapeHtml(job.title || job.url || '')}</strong>${action}</div><div class="translate-phases">${phases}</div>${phase === 'process' || failed || key === 'cancelled' ? bars : ''}${phase === 'prepare' && !failed && key === 'running' ? `<div class="translate-track"><span class="ocr" style="width:${Math.min(100, Math.max(0, Number(job.progress) || 0))}%"></span></div>` : ''}<div class="translate-card-foot"><span>${key === 'cancelled' ? 'Đã dừng · ' : ''}${escapeHtml(phase === 'prepare' && key === 'running' ? (job.stageText || '') : (positions || job.stageText || ''))}</span><span>${escapeHtml(rightFoot)}</span></div>${job.configSnapshot?.ocrSuggestions && job.stageCode === 'analyzing_noise' ? '<div class="translate-card-foot">Đang phân tích nhiễu…</div>' : ''}${error ? `<div class="tq-error">${escapeHtml(error)}</div>` : ''}</div>`;
+  }
   const key = TranslateQueue.statusKey(job);
   const meta = TranslateQueue.statusMeta(job);
   const lang = TranslateQueue.langPair(job);
@@ -2277,7 +2310,7 @@ jobsList.addEventListener('click', async (e) => {
     retryErrors.delete(retryId);
     actionButton.disabled = true;
     try {
-      const job = await invoke('retry_job', { id: retryId });
+      const job = await invoke('retry_job', { id: retryId, track: actionButton.getAttribute('data-track') || null });
       if (!job) throw new Error('Không tìm thấy job');
       renderJobs(latestJobs.map((item) => item.id === retryId ? job : item), latestTranslations);
       await loadState();
