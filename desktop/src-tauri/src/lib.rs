@@ -186,6 +186,73 @@ async fn get_cloud_library(state: State<'_, AppState>) -> Result<Vec<CloudLibrar
 }
 
 #[tauri::command]
+async fn check_local_downloads(
+    state: State<'_, AppState>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let cfg = load_config(&state.data_dir);
+    let dir = download::resolve_dest_dir(None, &cfg.download_dir);
+    let saved = state.jobs.get_saved_ids().await;
+    let mut found = std::collections::HashMap::new();
+    for (vid, info) in &saved.files {
+        if let Some(name) = download::local_file_name(&info.remote_path) {
+            let candidate = dir.join(&name);
+            if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
+                found.insert(vid.clone(), candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Ok(found)
+}
+
+#[tauri::command]
+async fn pick_download_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    tokio::task::spawn_blocking(move || {
+        let picked = app
+            .dialog()
+            .file()
+            .set_title("Chọn thư mục tải về")
+            .blocking_pick_folder();
+        picked.map(|p| p.to_string())
+    })
+    .await
+    .map_err(|e| format!("Dialog failed: {e}"))
+}
+
+#[tauri::command]
+async fn reveal_in_finder(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if !p.exists() {
+        return Err("Tệp không còn tồn tại trên máy".to_string());
+    }
+    let status = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg("-R").arg(&p).status()
+    } else if cfg!(target_os = "windows") {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", p.display()))
+            .status()
+    } else {
+        let parent = p.parent().unwrap_or(&p);
+        std::process::Command::new("xdg-open").arg(parent).status()
+    }
+    .map_err(|e| format!("Không mở được Finder: {e}"))?;
+    if !status.success() {
+        return Err("Không mở được Finder".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_local_file(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    let meta = std::fs::symlink_metadata(&p).map_err(|e| format!("Không tìm thấy tệp: {e}"))?;
+    if !meta.is_file() {
+        return Err("Chỉ có thể xoá tệp thông thường".to_string());
+    }
+    std::fs::remove_file(&p).map_err(|e| format!("Không xoá được tệp: {e}"))
+}
+
+#[tauri::command]
 async fn download_missing_tools(state: State<'_, AppState>) -> Result<ToolsStatus, String> {
     install_missing_tools(&state.bin_dir).await
 }
@@ -659,6 +726,7 @@ pub fn run() {
 
     builder
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             #[cfg(all(debug_assertions, feature = "mcp-bridge"))]
             app.add_capability(
@@ -789,6 +857,10 @@ pub fn run() {
             save_url,
             sync_cloud_ids,
             get_cloud_library,
+            check_local_downloads,
+            pick_download_folder,
+            reveal_in_finder,
+            delete_local_file,
             download_cloud_video,
             cancel_cloud_download,
             download_missing_tools,

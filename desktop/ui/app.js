@@ -188,10 +188,22 @@ let latestSavedCount = 0;
 let latestLastSyncedAt = null;
 let latestHasRemote = false;
 let syncProgressState = null;
-let syncErrorText = '';
+let syncErrorInfo = null;
+let syncDiffText = '';
+let syncCancelledByUi = false;
+let latestLibraryItems = [];
+let latestLocalDownloads = {};
+let latestDownloadDir = '';
+let librarySearchQuery = '';
+let librarySort = 'newest';
+let libraryPageLimit = 20;
 const retryPending = new Set();
 const retryErrors = new Map();
 const cloudPhaseHighWater = new Map();
+const activeCloudDownloads = new Map();
+const cloudDownloadOutcomes = new Map();
+const cloudDownloadConflicts = new Map();
+const cloudDownloadErrors = new Map();
 
 function monotonicCloudPct(job, info) {
   const isRunning = job.status === 'downloading' || job.status === 'uploading';
@@ -593,19 +605,30 @@ function renderSyncBanner() {
   if (!syncBannerSlot) return;
   if (syncProgressState) {
     const done = Number(syncProgressState.done) || 0;
-    const total = Number(syncProgressState.total) || 0;
-    const progressText = total > 0
-      ? `⟳ Đang đồng bộ Drive &amp; phụ đề… <strong>${done} / ${total}</strong> video`
-      : '⟳ Đang đồng bộ Drive &amp; phụ đề…';
+    const total = Number(syncProgressState.total) || 2;
+    const stepText = CloudLibrary.syncStepText(done, total);
     syncBannerSlot.className = 'sync-banner syncing';
-    syncBannerSlot.innerHTML = `<span>${progressText}</span>`;
+    syncBannerSlot.innerHTML = `
+      <span>⟳ ${escapeHtml(stepText)}</span>
+      <button class="btn-ghost btn-xs" type="button" data-sync-cancel>Huỷ</button>
+    `;
     return;
   }
-  if (syncErrorText) {
-    syncBannerSlot.className = 'sync-banner error';
+  if (syncErrorInfo) {
+    const cls = syncErrorInfo.kind === 'rclone' ? 'sync-banner warn' : 'sync-banner error';
+    const btnCls = syncErrorInfo.kind === 'auth' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs';
+    syncBannerSlot.className = cls;
     syncBannerSlot.innerHTML = `
-      <span>${escapeHtml(syncErrorText)}</span>
-      <button class="btn-ghost btn-xs" type="button" data-empty-sync>↻ Thử lại</button>
+      <span>${escapeHtml(syncErrorInfo.message)}</span>
+      <button class="${btnCls}" type="button" data-sync-action="${escapeHtml(syncErrorInfo.actionType)}">${escapeHtml(syncErrorInfo.actionLabel)}</button>
+    `;
+    return;
+  }
+  if (syncDiffText) {
+    syncBannerSlot.className = 'sync-banner diff';
+    syncBannerSlot.innerHTML = `
+      <span>✓ Đồng bộ xong · <strong>${escapeHtml(syncDiffText)}</strong></span>
+      <button class="sync-banner-dismiss" type="button" data-sync-dismiss-diff>Ẩn</button>
     `;
     return;
   }
@@ -614,7 +637,8 @@ function renderSyncBanner() {
 }
 
 function updateToolbarControls(jobs = [], translations = [], hasVisibleItems = false) {
-  const counts = TranslateQueue.filterCounts(jobs, translations, latestSavedCount);
+  const libCount = latestLibraryItems.length > 0 ? latestLibraryItems.length : latestSavedCount;
+  const counts = TranslateQueue.filterCounts(jobs, translations, libCount);
   document.querySelectorAll('[data-count-for]').forEach((el) => {
     const key = el.getAttribute('data-count-for');
     if (key && Object.prototype.hasOwnProperty.call(counts, key)) {
@@ -836,6 +860,347 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
   `;
 }
 
+function renderLibraryMoreMenu(item, isOpen = false) {
+  const vid = item.videoId;
+  const ytUrl = `https://youtu.be/${vid}`;
+  const hasRemote = Boolean(item.remotePath);
+  const localPath = item.localPath || '';
+  return `
+    <div class="export-dropdown${isOpen ? ' open' : ''}" data-kind="lib-more" data-file="${escapeHtml(vid)}">
+      <button class="icon-more-btn" type="button" data-export-toggle aria-label="Thao tác cho ${escapeHtml(item.title || vid)}">⋯</button>
+      <div class="export-menu cloud-more-menu">
+        ${
+          hasRemote
+            ? `<button class="export-option" type="button" data-dl-pick="${escapeHtml(vid)}">↓ Tải về… (chọn thư mục)</button>`
+            : ''
+        }
+        ${
+          localPath
+            ? `<button class="export-option" type="button" data-dl-copy-path="${escapeHtml(localPath)}">⧉ Sao chép đường dẫn</button>`
+            : ''
+        }
+        <a class="export-option" href="${escapeHtml(ytUrl)}" target="_blank" rel="noopener noreferrer">↗ Mở trên YouTube</a>
+        ${
+          localPath
+            ? `<div class="menu-sep"></div><button class="export-option danger" type="button" data-dl-delete-local="${escapeHtml(vid)}" data-local-path="${escapeHtml(localPath)}">🗑 Xoá bản trên máy</button>`
+            : ''
+        }
+      </div>
+    </div>
+  `;
+}
+
+function renderLibraryRowHtml(item, openDropdownKind = null, openDropdownFile = null) {
+  const vid = item.videoId;
+  const title = item.title || vid;
+  const isMoreOpen = openDropdownKind === 'lib-more' && openDropdownFile === vid;
+  const dlProgress = activeCloudDownloads.get(vid);
+  const conflict = cloudDownloadConflicts.get(vid);
+  const dlErr = cloudDownloadErrors.get(vid);
+  const outcome = cloudDownloadOutcomes.get(vid);
+  const defaultDirLabel = latestDownloadDir || '~/Downloads';
+
+  if (dlProgress) {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(dlProgress.percent) || 0)));
+    const destLabel = dlProgress.destDir || defaultDirLabel;
+    const leftStat = dlProgress.sizeText ? `${escapeHtml(dlProgress.sizeText)} · ${pct}%` : `${pct}%`;
+    const rightStat = dlProgress.speedText ? escapeHtml(dlProgress.speedText) : '';
+    return `
+      <div class="lib-row is-downloading" data-lib-vid="${escapeHtml(vid)}">
+        <div class="lib-row-top">
+          <div class="lib-row-title-wrap">
+            <span class="cloud-pill cloud-pill-dl">Đang tải</span>
+            <span class="lib-row-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+          </div>
+          <div class="lib-row-actions">
+            <button class="btn-ghost btn-xs" type="button" data-dl-cancel="${escapeHtml(vid)}">Huỷ</button>
+          </div>
+        </div>
+        <div class="cloud-meta">
+          <span class="cloud-dots"><span class="cloud-dot dot-dl active"></span></span>
+          <span>rclone copy → ${escapeHtml(CloudLibrary.truncateMiddlePath(destLabel, 42))}</span>
+        </div>
+        <div class="cloud-bar-seg"><div class="cloud-bar-fill phase-dl" style="width:${pct}%"></div></div>
+        <div class="job-stats">
+          <span class="cloud-stat-left">${leftStat}</span>
+          <span>${rightStat}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  if (dlErr) {
+    const isDiskErr = dlErr.code === 'disk_full' || dlErr.code === 'not_writable';
+    const errAction = isDiskErr
+      ? `<button class="btn-ghost btn-xs" type="button" data-dl-pick-other="${escapeHtml(vid)}">Chọn thư mục khác</button>`
+      : `<button class="btn-ghost btn-xs" type="button" data-dl-start="${escapeHtml(vid)}">↻ Thử lại</button>`;
+    return `
+      <div class="lib-row is-error" data-lib-vid="${escapeHtml(vid)}">
+        <div class="lib-row-top">
+          <div class="lib-row-title-wrap">
+            <span class="cloud-pill cloud-pill-err">Lỗi tải về</span>
+            <span class="lib-row-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+          </div>
+          <div class="lib-row-actions">
+            ${errAction}
+            ${renderLibraryMoreMenu(item, isMoreOpen)}
+          </div>
+        </div>
+        <div class="lib-inline-banner error">
+          <span>${escapeHtml(dlErr.message)}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  if (conflict) {
+    const sizeText = CloudLibrary.formatBytes(item.size);
+    const dirLabel = CloudLibrary.truncateMiddlePath(conflict.destDir || defaultDirLabel, 36);
+    return `
+      <div class="lib-row is-conflict" data-lib-vid="${escapeHtml(vid)}">
+        <div class="lib-row-top">
+          <div class="lib-row-title-wrap">
+            <span class="lib-row-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+          </div>
+          <div class="lib-row-actions">
+            ${renderLibraryMoreMenu(item, isMoreOpen)}
+          </div>
+        </div>
+        <div class="cloud-meta">Đã có tệp cùng tên${sizeText ? ` (${escapeHtml(sizeText)})` : ''} trong ${escapeHtml(dirLabel)}</div>
+        <div class="lib-inline-banner conflict">
+          <span>Chọn cách xử lý:</span>
+          <div class="lib-conflict-actions">
+            <button class="btn-primary btn-xs" type="button" data-dl-resolve="overwrite" data-vid="${escapeHtml(vid)}">Ghi đè</button>
+            <button class="btn-ghost btn-xs" type="button" data-dl-resolve="keep_both" data-vid="${escapeHtml(vid)}">Giữ cả hai</button>
+            <button class="btn-ghost btn-xs" type="button" data-dl-resolve="skip" data-vid="${escapeHtml(vid)}">Bỏ qua</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  const allBadges = CloudLibrary.computeBadges(item);
+  const { visible: visibleBadges, overflow: overflowBadges } = CloudLibrary.splitBadges(allBadges, 3);
+  const badgesHtml = visibleBadges
+    .map((b) => `<span class="lib-badge ${b.cls}"><span class="lib-badge-dot"></span>${escapeHtml(b.label)}</span>`)
+    .join('');
+  const overflowTitle = overflowBadges.map((b) => b.label).join(' · ');
+  const overflowHtml = overflowBadges.length
+    ? `<span class="lib-badge-overflow" title="${escapeHtml(overflowTitle)}">+${overflowBadges.length}</span>`
+    : '';
+
+  const sizeLabel = CloudLibrary.formatBytes(item.size);
+  const relTime = item.modifiedAt ? TranslateQueue.relativeTime(item.modifiedAt) : '';
+  const metaText = [sizeLabel, relTime].filter(Boolean).join(' · ') || '—';
+
+  let primaryBtn = '';
+  if (item.localPath) {
+    primaryBtn = `<button class="btn-ghost btn-xs" type="button" data-dl-reveal="${escapeHtml(item.localPath)}">Hiện trong Finder</button>`;
+  } else if (item.remotePath) {
+    primaryBtn = `<button class="btn-primary btn-xs" type="button" data-dl-start="${escapeHtml(vid)}">↓ Tải về</button>`;
+  } else if (item.subCache) {
+    const label = item.pendingCount > 0 ? 'Duyệt &amp; Sửa' : 'Lịch sử sửa';
+    const stateAttr = item.pendingCount > 0 ? '' : ' data-ocr-review-state="5"';
+    primaryBtn = `<button class="btn-ghost btn-xs" type="button" data-ocr-review="${escapeHtml(item.subCache.fileName)}"${stateAttr}>${label}</button>`;
+  }
+
+  const justDoneHtml = outcome && outcome.justCompleted && item.localPath
+    ? `<div class="lib-dl-path-box" title="${escapeHtml(item.localPath)}">${escapeHtml(CloudLibrary.truncateMiddlePath(item.localPath, 54))}</div>`
+    : '';
+
+  const donePillHtml = outcome && outcome.justCompleted
+    ? '<span class="cloud-pill cloud-pill-done">✓ Đã tải về máy</span>'
+    : '';
+
+  return `
+    <div class="lib-row" tabindex="0" data-lib-vid="${escapeHtml(vid)}">
+      <div class="lib-row-top">
+        <div class="lib-row-title-wrap">
+          ${donePillHtml}
+          <span class="lib-row-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+        </div>
+        <div class="lib-row-actions">
+          ${primaryBtn}
+          ${renderLibraryMoreMenu(item, isMoreOpen)}
+        </div>
+      </div>
+      ${justDoneHtml}
+      <div class="lib-row-bottom">
+        <div class="lib-badges">
+          ${badgesHtml}
+          ${overflowHtml}
+        </div>
+        <div class="lib-meta-slot">
+          <span class="lib-meta-text">${escapeHtml(metaText)}</span>
+          <button class="lib-yt-chip" type="button" data-copy-yt="${escapeHtml(vid)}" title="https://youtu.be/${escapeHtml(vid)}">youtu.be/${escapeHtml(vid)} ⧉ Sao chép</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderCloudLibraryListOnly() {
+  const wrap = document.getElementById('libListWrap');
+  if (!wrap) return;
+  const openDropdownEl = jobsList.querySelector('.export-dropdown.open');
+  const openDropdownKind = openDropdownEl?.getAttribute('data-kind') || null;
+  const openDropdownFile = openDropdownEl?.getAttribute('data-file') || null;
+
+  const merged = CloudLibrary.mergeLibraryItems(latestLibraryItems, {
+    translations: latestTranslations,
+    localDownloads: latestLocalDownloads,
+  });
+
+  if (merged.length === 0) {
+    wrap.innerHTML = renderEmptyCardHtml('library');
+    return;
+  }
+
+  const filtered = CloudLibrary.filterAndSort(merged, {
+    query: librarySearchQuery,
+    sort: librarySort,
+  });
+
+  if (filtered.length === 0) {
+    wrap.innerHTML = `
+      <div class="empty-card">
+        <p class="empty-title">Không tìm thấy "${escapeHtml(librarySearchQuery.trim())}"</p>
+        <p class="empty-desc">Thử từ khoá khác hoặc xoá bộ lọc tìm kiếm để xem toàn bộ ${merged.length} video.</p>
+        <div class="empty-actions">
+          <button class="btn-ghost btn-xs" type="button" data-lib-clear-search>Xoá bộ lọc</button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  const page = CloudLibrary.paginate(filtered, libraryPageLimit);
+  const rowsHtml = page.visible.map((item) => renderLibraryRowHtml(item, openDropdownKind, openDropdownFile)).join('');
+  const footerHtml = page.total > 20 || page.remaining > 0
+    ? `
+      <div class="lib-pagination">
+        <span>Đang hiện ${page.shown} / ${page.total} video</span>
+        ${page.remaining > 0 ? `<button class="btn-ghost btn-xs" type="button" data-lib-more-page>Xem thêm ${page.remaining} video</button>` : ''}
+      </div>
+    `
+    : '';
+  wrap.innerHTML = `<div class="lib-list">${rowsHtml}</div>${footerHtml}`;
+  const reopened = wrap.querySelector('.export-dropdown.open');
+  if (reopened) positionDropdownMenu(reopened);
+}
+
+function renderCloudLibraryView() {
+  const existingInput = document.getElementById('libSearchInput');
+  const existingWrap = document.getElementById('libListWrap');
+  if (existingInput && existingWrap) {
+    const sortLabelEl = document.getElementById('libSortLabel');
+    if (sortLabelEl) sortLabelEl.textContent = `⇅ ${CloudLibrary.sortLabel(librarySort)} ▾`;
+    const sortMenuEl = document.getElementById('libSortMenu');
+    if (sortMenuEl) {
+      sortMenuEl.innerHTML = CloudLibrary.SORTS.map((opt) => {
+        const selected = opt.id === librarySort;
+        return `<button class="sort-option${selected ? ' selected' : ''}" type="button" role="menuitemradio" aria-checked="${selected}" data-lib-sort="${opt.id}"><span>${escapeHtml(opt.label)}</span><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="m3.5 8.5 3 3 6-7"/></svg></button>`;
+      }).join('');
+    }
+    const clearBtn = document.getElementById('libSearchClearBtn');
+    if (clearBtn) clearBtn.classList.toggle('hidden', !librarySearchQuery);
+    renderCloudLibraryListOnly();
+    return;
+  }
+
+  const sortOptionsHtml = CloudLibrary.SORTS.map((opt) => {
+    const selected = opt.id === librarySort;
+    return `<button class="sort-option${selected ? ' selected' : ''}" type="button" role="menuitemradio" aria-checked="${selected}" data-lib-sort="${opt.id}"><span>${escapeHtml(opt.label)}</span><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="m3.5 8.5 3 3 6-7"/></svg></button>`;
+  }).join('');
+
+  jobsList.innerHTML = `
+    <div class="lib-controls">
+      <div class="lib-search-wrap">
+        <span class="lib-search-icon" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        </span>
+        <input id="libSearchInput" class="lib-search-input" type="text" value="${escapeHtml(librarySearchQuery)}" placeholder="Tìm theo tên video hoặc ID..." autocomplete="off" />
+        <button id="libSearchClearBtn" class="lib-search-clear${librarySearchQuery ? '' : ' hidden'}" type="button" data-lib-clear-search aria-label="Xoá tìm kiếm">✕</button>
+      </div>
+      <div class="sort-wrap" data-sort-wrap>
+        <button class="sort-select" type="button" data-lib-sort-toggle aria-haspopup="menu" aria-expanded="false">
+          <span id="libSortLabel">⇅ ${escapeHtml(CloudLibrary.sortLabel(librarySort))} ▾</span>
+        </button>
+        <div id="libSortMenu" class="sort-menu" role="menu" aria-label="Sắp xếp Thư viện Cloud">${sortOptionsHtml}</div>
+      </div>
+    </div>
+    <div id="libListWrap"></div>
+  `;
+  renderCloudLibraryListOnly();
+}
+
+async function startCloudDownload(videoId, destDir = null, conflictPolicy = 'skip') {
+  cloudDownloadErrors.delete(videoId);
+  cloudDownloadConflicts.delete(videoId);
+  activeCloudDownloads.set(videoId, {
+    percent: 0,
+    sizeText: '',
+    speedText: '',
+    destDir: destDir || latestDownloadDir || '~/Downloads',
+  });
+  if (activityFilter === 'library') renderCloudLibraryListOnly();
+
+  try {
+    const outcome = await invoke('download_cloud_video', {
+      videoId,
+      destDir,
+      conflictPolicy,
+    });
+    activeCloudDownloads.delete(videoId);
+    if (outcome && outcome.skipped) {
+      cloudDownloadConflicts.set(videoId, {
+        path: outcome.path,
+        destDir: destDir || latestDownloadDir || '~/Downloads',
+      });
+    } else if (outcome && outcome.path) {
+      latestLocalDownloads[videoId] = outcome.path;
+      cloudDownloadOutcomes.set(videoId, { path: outcome.path, justCompleted: true });
+      showToast('✓ Đã tải video về máy');
+    }
+  } catch (err) {
+    activeCloudDownloads.delete(videoId);
+    const code = err && typeof err === 'object' ? String(err.code || 'other') : 'other';
+    const message = err && typeof err === 'object' ? String(err.message || 'Tải về thất bại') : String(err);
+    if (code !== 'cancelled') {
+      cloudDownloadErrors.set(videoId, {
+        code,
+        message,
+        destDir: destDir || latestDownloadDir || '~/Downloads',
+      });
+    }
+  }
+  if (activityFilter === 'library') renderCloudLibraryListOnly();
+}
+
+async function pickAndDownload(videoId) {
+  try {
+    const folder = await invoke('pick_download_folder');
+    if (!folder) return;
+    await startCloudDownload(videoId, folder, 'skip');
+  } catch (err) {
+    showToast(`Không mở được hộp thoại chọn thư mục: ${err}`);
+  }
+}
+
+async function resolveCloudConflict(videoId, policy) {
+  const conflict = cloudDownloadConflicts.get(videoId);
+  cloudDownloadConflicts.delete(videoId);
+  if (policy === 'skip') {
+    if (conflict && conflict.path) {
+      latestLocalDownloads[videoId] = conflict.path;
+    }
+    if (activityFilter === 'library') renderCloudLibraryListOnly();
+    return;
+  }
+  const destDir = conflict && conflict.destDir && conflict.destDir !== '~/Downloads' ? conflict.destDir : null;
+  await startCloudDownload(videoId, destDir, policy);
+}
+
 function renderJobs(jobs = [], translations = []) {
   latestJobs = jobs;
   latestTranslations = translations;
@@ -846,24 +1211,7 @@ function renderJobs(jobs = [], translations = []) {
 
   if (activityFilter === 'library') {
     updateToolbarControls(jobs, translations, false);
-    if (!latestSavedCount) {
-      jobsList.innerHTML = renderEmptyCardHtml('library');
-      return;
-    }
-    const lastSyncLabel = latestLastSyncedAt
-      ? TranslateQueue.relativeTime(latestLastSyncedAt) || 'vừa xong'
-      : 'Chưa đồng bộ';
-    jobsList.innerHTML = `
-      <div class="library-entry-card">
-        <div class="library-entry-top">
-          <div class="library-entry-title">Thư viện Cloud (${latestSavedCount} video)</div>
-          <button class="btn-ghost btn-xs" type="button" data-empty-sync ${latestHasRemote ? '' : 'disabled'}>↻ Đồng bộ ngay</button>
-        </div>
-        <div class="library-entry-sub">
-          Lần đồng bộ gần nhất: <strong>${escapeHtml(lastSyncLabel)}</strong>. Danh sách tìm kiếm, sắp xếp và tải video về máy từ Drive sẽ được mở ở bước tiếp theo.
-        </div>
-      </div>
-    `;
+    renderCloudLibraryView();
     return;
   }
 
@@ -1471,6 +1819,17 @@ async function loadState() {
 
     latestSavedCount = data.savedCount || 0;
     latestLastSyncedAt = data.lastSyncedAt || null;
+    latestDownloadDir = data.config?.downloadDir || '';
+    try {
+      const [libItems, localMap] = await Promise.all([
+        invoke('get_cloud_library'),
+        invoke('check_local_downloads'),
+      ]);
+      if (Array.isArray(libItems)) latestLibraryItems = libItems;
+      if (localMap && typeof localMap === 'object') latestLocalDownloads = localMap;
+    } catch {
+      // keep previous library state if background refresh fails
+    }
     const lastSyncLabel = latestLastSyncedAt
       ? TranslateQueue.relativeTime(latestLastSyncedAt) || 'vừa xong'
       : '—';
@@ -2023,18 +2382,26 @@ function setSortMenuOpen(open) {
 
 async function runSyncDrive() {
   if (!syncDriveBtn || syncDriveBtn.disabled) return;
+  const prevCloudIds = latestLibraryItems.filter((i) => i.remotePath).map((i) => i.videoId);
   syncDriveBtn.disabled = true;
   syncDriveBtn.textContent = 'Đang đồng bộ…';
-  syncErrorText = '';
-  syncProgressState = { done: 0, total: 0 };
+  syncErrorInfo = null;
+  syncDiffText = '';
+  syncCancelledByUi = false;
+  syncProgressState = { done: 0, total: 2 };
   renderSyncBanner();
   try {
-    await invoke('sync_cloud_ids');
+    const res = await invoke('sync_cloud_ids');
+    if (syncCancelledByUi) return;
     syncProgressState = null;
+    const nextIds = Array.isArray(res?.ids) ? res.ids : [];
+    const diff = CloudLibrary.computeSyncDiff(prevCloudIds, nextIds);
+    syncDiffText = diff.text;
     await loadState();
   } catch (err) {
+    if (syncCancelledByUi) return;
     syncProgressState = null;
-    syncErrorText = `Đồng bộ thất bại: ${err}`;
+    syncErrorInfo = CloudLibrary.classifySyncError(err);
     renderSyncBanner();
   } finally {
     syncDriveBtn.disabled = !latestHasRemote;
@@ -2220,8 +2587,120 @@ fltBtns.forEach((btn) => {
   });
 });
 
+jobsList.addEventListener('input', (e) => {
+  if (e.target && e.target.id === 'libSearchInput') {
+    librarySearchQuery = e.target.value;
+    libraryPageLimit = 20;
+    const clearBtn = document.getElementById('libSearchClearBtn');
+    if (clearBtn) clearBtn.classList.toggle('hidden', !librarySearchQuery);
+    renderCloudLibraryListOnly();
+  }
+});
+
 jobsList.addEventListener('click', async (e) => {
   const target = e.target;
+  const libSortToggle = target.closest('[data-lib-sort-toggle]');
+  if (libSortToggle) {
+    e.stopPropagation();
+    const wrap = libSortToggle.closest('[data-sort-wrap]');
+    const wasOpen = wrap?.classList.contains('open');
+    jobsList.querySelectorAll('[data-sort-wrap].open').forEach((el) => el.classList.remove('open'));
+    if (wrap && !wasOpen) wrap.classList.add('open');
+    return;
+  }
+  const libSortOption = target.closest('[data-lib-sort]');
+  if (libSortOption) {
+    librarySort = libSortOption.getAttribute('data-lib-sort') || 'newest';
+    jobsList.querySelectorAll('[data-sort-wrap].open').forEach((el) => el.classList.remove('open'));
+    renderCloudLibraryView();
+    return;
+  }
+  if (target.closest('[data-lib-clear-search]')) {
+    librarySearchQuery = '';
+    libraryPageLimit = 20;
+    const input = document.getElementById('libSearchInput');
+    if (input) input.value = '';
+    renderCloudLibraryView();
+    return;
+  }
+  if (target.closest('[data-lib-more-page]')) {
+    libraryPageLimit += 20;
+    renderCloudLibraryListOnly();
+    return;
+  }
+  const dlStartBtn = target.closest('[data-dl-start]');
+  if (dlStartBtn) {
+    await startCloudDownload(dlStartBtn.getAttribute('data-dl-start'));
+    return;
+  }
+  const dlPickBtn = target.closest('[data-dl-pick], [data-dl-pick-other]');
+  if (dlPickBtn) {
+    jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
+    const vid = dlPickBtn.getAttribute('data-dl-pick') || dlPickBtn.getAttribute('data-dl-pick-other');
+    if (vid) await pickAndDownload(vid);
+    return;
+  }
+  const dlCancelBtn = target.closest('[data-dl-cancel]');
+  if (dlCancelBtn) {
+    const vid = dlCancelBtn.getAttribute('data-dl-cancel');
+    if (vid) await invoke('cancel_cloud_download', { videoId: vid });
+    activeCloudDownloads.delete(vid);
+    renderCloudLibraryListOnly();
+    return;
+  }
+  const dlResolveBtn = target.closest('[data-dl-resolve]');
+  if (dlResolveBtn) {
+    const vid = dlResolveBtn.getAttribute('data-vid');
+    const policy = dlResolveBtn.getAttribute('data-dl-resolve');
+    if (vid && policy) await resolveCloudConflict(vid, policy);
+    return;
+  }
+  const dlRevealBtn = target.closest('[data-dl-reveal]');
+  if (dlRevealBtn) {
+    try {
+      await invoke('reveal_in_finder', { path: dlRevealBtn.getAttribute('data-dl-reveal') });
+    } catch (err) {
+      showToast(`Không mở được Finder: ${err}`);
+    }
+    return;
+  }
+  const dlCopyPathBtn = target.closest('[data-dl-copy-path]');
+  if (dlCopyPathBtn) {
+    jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
+    const p = dlCopyPathBtn.getAttribute('data-dl-copy-path');
+    if (p && navigator.clipboard) {
+      await navigator.clipboard.writeText(p);
+      showToast('✓ Đã sao chép đường dẫn');
+    }
+    return;
+  }
+  const dlDeleteLocalBtn = target.closest('[data-dl-delete-local]');
+  if (dlDeleteLocalBtn) {
+    jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
+    const vid = dlDeleteLocalBtn.getAttribute('data-dl-delete-local');
+    const p = dlDeleteLocalBtn.getAttribute('data-local-path');
+    try {
+      await invoke('delete_local_file', { path: p });
+      if (vid) {
+        delete latestLocalDownloads[vid];
+        cloudDownloadOutcomes.delete(vid);
+      }
+      renderCloudLibraryListOnly();
+      showToast('✓ Đã xoá bản trên máy');
+    } catch (err) {
+      showToast(`Không xoá được tệp: ${err}`);
+    }
+    return;
+  }
+  const copyYtBtn = target.closest('[data-copy-yt]');
+  if (copyYtBtn) {
+    const vid = copyYtBtn.getAttribute('data-copy-yt');
+    if (vid && navigator.clipboard) {
+      await navigator.clipboard.writeText(`https://youtu.be/${vid}`);
+      showToast('✓ Đã sao chép link YouTube');
+    }
+    return;
+  }
   const sortToggle = target.closest('[data-sort-toggle]');
   if (sortToggle) {
     e.stopPropagation();
@@ -2366,8 +2845,34 @@ jobsList.addEventListener('click', async (e) => {
   }
 });
 
-syncBannerSlot?.addEventListener('click', (e) => {
-  if (e.target.closest('[data-empty-sync]')) runSyncDrive();
+syncBannerSlot?.addEventListener('click', async (e) => {
+  if (e.target.closest('[data-empty-sync]')) {
+    runSyncDrive();
+    return;
+  }
+  if (e.target.closest('[data-sync-cancel]')) {
+    syncCancelledByUi = true;
+    syncProgressState = null;
+    renderSyncBanner();
+    return;
+  }
+  if (e.target.closest('[data-sync-dismiss-diff]')) {
+    syncDiffText = '';
+    renderSyncBanner();
+    return;
+  }
+  const actionEl = e.target.closest('[data-sync-action]');
+  if (actionEl) {
+    const action = actionEl.getAttribute('data-sync-action');
+    if (action === 'reauth') {
+      await handleConnectDrive(actionEl);
+    } else if (action === 'install-rclone') {
+      sysDrawer?.classList.remove('hidden');
+      installToolsBtn?.click();
+    } else {
+      await runSyncDrive();
+    }
+  }
 });
 
 document.addEventListener('click', (e) => {
@@ -2464,9 +2969,25 @@ installUpdateBtn.addEventListener('click', async () => {
 if (window.__TAURI__?.event?.listen) {
   window.__TAURI__.event.listen('cloud-sync-progress', (event) => {
     const payload = event && event.payload;
-    if (!payload) return;
-    syncProgressState = { done: payload.done || 0, total: payload.total || 0 };
+    if (!payload || syncCancelledByUi) return;
+    syncProgressState = { done: payload.done || 0, total: payload.total || 2 };
     renderSyncBanner();
+  });
+  window.__TAURI__.event.listen('download-progress', (event) => {
+    const payload = event && event.payload;
+    if (!payload || !payload.videoId) return;
+    if (payload.cancelled) {
+      activeCloudDownloads.delete(payload.videoId);
+    } else {
+      const prev = activeCloudDownloads.get(payload.videoId) || {};
+      activeCloudDownloads.set(payload.videoId, {
+        ...prev,
+        percent: payload.percent ?? prev.percent ?? 0,
+        sizeText: payload.sizeText ?? prev.sizeText ?? '',
+        speedText: payload.speedText ?? prev.speedText ?? '',
+      });
+    }
+    if (activityFilter === 'library') renderCloudLibraryListOnly();
   });
 }
 

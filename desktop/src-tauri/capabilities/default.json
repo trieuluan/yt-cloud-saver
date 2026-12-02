@@ -4,6 +4,7 @@
   "description": "Default capabilities for YT Cloud Saver Desktop",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "dialog:default"
   ]
 }
