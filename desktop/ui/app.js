@@ -650,7 +650,8 @@ function updateToolbarControls(jobs = [], translations = [], hasVisibleItems = f
   if (toolbarSortLabel) {
     toolbarSortLabel.textContent = `⇅ ${TranslateQueue.sortLabel(activitySort)} ▾`;
   }
-  if (toolbarSortMenu) {
+  if (toolbarSortMenu && toolbarSortMenu._lastSort !== activitySort) {
+    toolbarSortMenu._lastSort = activitySort;
     toolbarSortMenu.innerHTML = TranslateQueue.SORTS.map((option) => {
       const selected = option.id === activitySort;
       return `<button class="sort-option${selected ? ' selected' : ''}" type="button" role="menuitemradio" aria-checked="${selected}" data-sort="${option.id}"><span>${escapeHtml(option.label)}</span><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="m3.5 8.5 3 3 6-7"/></svg></button>`;
@@ -1079,52 +1080,58 @@ function renderCloudLibraryListOnly() {
     localDownloads: latestLocalDownloads,
   });
 
+  let nextWrapHtml = '';
   if (merged.length === 0) {
-    wrap.innerHTML = renderEmptyCardHtml('library');
-    return;
-  }
+    nextWrapHtml = renderEmptyCardHtml('library');
+  } else {
+    const filtered = CloudLibrary.filterAndSort(merged, {
+      query: librarySearchQuery,
+      sort: librarySort,
+    });
 
-  const filtered = CloudLibrary.filterAndSort(merged, {
-    query: librarySearchQuery,
-    sort: librarySort,
-  });
-
-  if (filtered.length === 0) {
-    wrap.innerHTML = `
-      <div class="empty-card">
-        <p class="empty-title">Không tìm thấy "${escapeHtml(librarySearchQuery.trim())}"</p>
-        <p class="empty-desc">Thử từ khoá khác hoặc xoá bộ lọc tìm kiếm để xem toàn bộ ${merged.length} video.</p>
-        <div class="empty-actions">
-          <button class="btn-ghost btn-xs" type="button" data-lib-clear-search>Xoá bộ lọc</button>
+    if (filtered.length === 0) {
+      nextWrapHtml = `
+        <div class="empty-card">
+          <p class="empty-title">Không tìm thấy "${escapeHtml(librarySearchQuery.trim())}"</p>
+          <p class="empty-desc">Thử từ khoá khác hoặc xoá bộ lọc tìm kiếm để xem toàn bộ ${merged.length} video.</p>
+          <div class="empty-actions">
+            <button class="btn-ghost btn-xs" type="button" data-lib-clear-search>Xoá bộ lọc</button>
+          </div>
         </div>
-      </div>
-    `;
-    return;
+      `;
+    } else {
+      const page = CloudLibrary.paginate(filtered, libraryPageLimit);
+      const rowsHtml = page.visible.map((item) => renderLibraryRowHtml(item, openDropdownKind, openDropdownFile)).join('');
+      const footerHtml = page.total > 20 || page.remaining > 0
+        ? `
+          <div class="lib-pagination">
+            <span>Đang hiện ${page.shown} / ${page.total} video</span>
+            ${page.remaining > 0 ? `<button class="btn-ghost btn-xs" type="button" data-lib-more-page>Xem thêm ${page.remaining} video</button>` : ''}
+          </div>
+        `
+        : '';
+      nextWrapHtml = `<div class="lib-list">${rowsHtml}</div>${footerHtml}`;
+    }
   }
 
-  const page = CloudLibrary.paginate(filtered, libraryPageLimit);
-  const rowsHtml = page.visible.map((item) => renderLibraryRowHtml(item, openDropdownKind, openDropdownFile)).join('');
-  const footerHtml = page.total > 20 || page.remaining > 0
-    ? `
-      <div class="lib-pagination">
-        <span>Đang hiện ${page.shown} / ${page.total} video</span>
-        ${page.remaining > 0 ? `<button class="btn-ghost btn-xs" type="button" data-lib-more-page>Xem thêm ${page.remaining} video</button>` : ''}
-      </div>
-    `
-    : '';
-  wrap.innerHTML = `<div class="lib-list">${rowsHtml}</div>${footerHtml}`;
+  if (wrap._lastRenderedHtml === nextWrapHtml) return;
+  wrap._lastRenderedHtml = nextWrapHtml;
+  wrap.innerHTML = nextWrapHtml;
   const reopened = wrap.querySelector('.export-dropdown.open');
   if (reopened) positionDropdownMenu(reopened);
 }
 
 function renderCloudLibraryView() {
+  // Invalidate Activity HTML cache because Cloud Library takes over jobsList.innerHTML.
+  jobsList._lastRenderedHtml = null;
   const existingInput = document.getElementById('libSearchInput');
   const existingWrap = document.getElementById('libListWrap');
   if (existingInput && existingWrap) {
     const sortLabelEl = document.getElementById('libSortLabel');
     if (sortLabelEl) sortLabelEl.textContent = `⇅ ${CloudLibrary.sortLabel(librarySort)} ▾`;
     const sortMenuEl = document.getElementById('libSortMenu');
-    if (sortMenuEl) {
+    if (sortMenuEl && sortMenuEl._lastSort !== librarySort) {
+      sortMenuEl._lastSort = librarySort;
       sortMenuEl.innerHTML = CloudLibrary.SORTS.map((opt) => {
         const selected = opt.id === librarySort;
         return `<button class="sort-option${selected ? ' selected' : ''}" type="button" role="menuitemradio" aria-checked="${selected}" data-lib-sort="${opt.id}"><span>${escapeHtml(opt.label)}</span><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="m3.5 8.5 3 3 6-7"/></svg></button>`;
@@ -1159,6 +1166,8 @@ function renderCloudLibraryView() {
     </div>
     <div id="libListWrap"></div>
   `;
+  const sortMenuEl = document.getElementById('libSortMenu');
+  if (sortMenuEl) sortMenuEl._lastSort = librarySort;
   renderCloudLibraryListOnly();
 }
 
@@ -1404,7 +1413,10 @@ function renderJobs(jobs = [], translations = []) {
   updateToolbarControls(jobs, translations, hasItems);
 
   if (!hasItems) {
-    jobsList.innerHTML = renderEmptyCardHtml(activityFilter);
+    const emptyHtml = renderEmptyCardHtml(activityFilter);
+    if (jobsList._lastRenderedHtml === emptyHtml) return;
+    jobsList._lastRenderedHtml = emptyHtml;
+    jobsList.innerHTML = emptyHtml;
     return;
   }
 
@@ -2679,8 +2691,14 @@ openChromeExtBtn.addEventListener('click', async () => {
 
 fltBtns.forEach((btn) => {
   btn.addEventListener('click', () => {
-    activityFilter = btn.dataset.filter;
+    const nextFilter = btn.dataset.filter;
+    if (nextFilter === activityFilter) return;
+    activityFilter = nextFilter;
+    armedSubDeleteFile = null;
+    setSortMenuOpen(false);
+    if (typeof AppTooltip !== 'undefined') AppTooltip.hide();
     fltBtns.forEach((b) => b.classList.toggle('active', b === btn));
+    jobsList.scrollTop = 0;
     renderJobs(latestJobs, latestTranslations);
   });
 });
