@@ -2795,19 +2795,15 @@ pub fn build_cloud_library(
         );
     }
     // Title priority: job > subtitle cache > filename (filenames are filesystem-sanitized).
+    // Only enrich videos present on Drive (`saved_files`) so Thư viện Cloud matches Drive count.
     let mut titled: HashSet<String> = HashSet::new();
     for job in jobs {
         let Some(vid) = job.video_id.as_deref() else {
             continue;
         };
-        let entry = items.entry(vid.to_string()).or_insert_with(|| CloudLibraryItem {
-            video_id: vid.to_string(),
-            title: String::new(),
-            remote_path: None,
-            size: None,
-            modified_at: None,
-            has_sub: None,
-        });
+        let Some(entry) = items.get_mut(vid) else {
+            continue;
+        };
         if !job.title.is_empty() && titled.insert(vid.to_string()) {
             entry.title = job.title.clone();
         }
@@ -2816,14 +2812,9 @@ pub fn build_cloud_library(
         if sub.video_id.is_empty() {
             continue;
         }
-        let entry = items.entry(sub.video_id.clone()).or_insert_with(|| CloudLibraryItem {
-            video_id: sub.video_id.clone(),
-            title: String::new(),
-            remote_path: None,
-            size: None,
-            modified_at: None,
-            has_sub: None,
-        });
+        let Some(entry) = items.get_mut(&sub.video_id) else {
+            continue;
+        };
         if !sub.title.is_empty() && titled.insert(sub.video_id.clone()) {
             entry.title = sub.title.clone();
         }
@@ -2896,6 +2887,7 @@ mod library_tests {
             size_bytes: 64,
             is_old_version: false,
             is_draft: false,
+            updated_at: None,
         }
     }
 
@@ -2933,35 +2925,40 @@ mod library_tests {
                 title: "File title".to_string(),
             },
         );
+        saved.insert(
+            "driveSubTitle1".to_string(),
+            CloudFileInfo {
+                remote_path: "gdrive:Saved/y [driveSubTitle1].mp4".to_string(),
+                size: 9,
+                modified_at: Some("2026-11-30T00:00:00Z".to_string()),
+                title: "Drive filename title".to_string(),
+            },
+        );
         let jobs = vec![
             job("abc123XY", "Job title"),
             job("localOnly1", "Local only"),
         ];
-        let subs = vec![sub("subOnly1", "Sub only")];
+        let subs = vec![
+            sub("driveSubTitle1", "Sub fallback title"),
+            sub("subOnly1", "Sub only"),
+        ];
 
         let subtitled: HashSet<String> = ["abc123XY".to_string()].into_iter().collect();
         let items = build_cloud_library(&saved, &jobs, &subs, Some(&subtitled));
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 2);
 
-        // Newest cloud modtime first; job title wins over filename title.
+        // Newest cloud modtime first; job title wins over filename title; local-only rows excluded.
         assert_eq!(items[0].video_id, "abc123XY");
         assert_eq!(items[0].title, "Job title");
         assert_eq!(items[0].remote_path.as_deref(), Some("gdrive:Saved/x [abc123XY].mp4"));
         assert_eq!(items[0].size, Some(5));
         assert_eq!(items[0].modified_at.as_deref(), Some("2026-12-01T00:00:00Z"));
         assert_eq!(items[0].has_sub, Some(true));
-        assert_eq!(items.iter().find(|i| i.video_id == "localOnly1").unwrap().has_sub, Some(false));
 
-        // Local-only rows: no cloud fields, title from job/sub cache.
-        let local = items.iter().find(|i| i.video_id == "localOnly1").unwrap();
-        assert_eq!(local.title, "Local only");
-        assert_eq!(local.remote_path, None);
-        assert_eq!(local.size, None);
-        assert_eq!(local.modified_at, None);
-
-        let sub_only = items.iter().find(|i| i.video_id == "subOnly1").unwrap();
-        assert_eq!(sub_only.title, "Sub only");
-        assert_eq!(sub_only.remote_path, None);
+        assert_eq!(items[1].video_id, "driveSubTitle1");
+        assert_eq!(items[1].title, "Sub fallback title");
+        assert_eq!(items[1].has_sub, Some(false));
+        assert!(items.iter().all(|i| i.video_id != "localOnly1" && i.video_id != "subOnly1"));
     }
 
     #[test]

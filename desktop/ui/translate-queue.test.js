@@ -100,6 +100,14 @@ assert.deepEqual(TranslateQueue.filterCounts(mixedJobs, subs, 42), {
   translate: 2,
   library: 42,
 });
+assert.deepEqual(
+  TranslateQueue.filterCounts(
+    [...mixedJobs, job({ id: 't_orphan', kind: 'translate', videoId: 'deleted_vid', status: 'done' })],
+    subs,
+    42,
+  ),
+  { all: 5, cloud: 3, translate: 2, library: 42 },
+);
 
 // U2: cloudPhaseInfo — 2-phase progress, 0% (no fake 8%), retry, errorPhase, cancelled, done
 assert.deepEqual(

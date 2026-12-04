@@ -306,3 +306,240 @@ test('2s polling renderJobs calls with unchanged data do not rewrite DOM nodes',
   assert.equal(libWrap.writes, wrapWritesOnLibEnter);
   assert.equal(libSortMenu.writes, libMenuWritesOnEnter);
 });
+
+test('YTCL-70: single row per video (no .job-banner), orphan done translate hidden, and single primary CTA', () => {
+  const h = createHarness();
+  const nowIso = new Date().toISOString();
+  h.context.latestJobs = [
+    {
+      id: 'tr_done_match',
+      kind: 'translate',
+      videoId: 'dQw4w9WgXcQ',
+      title: 'Sample Sub Video',
+      targetLang: 'Vietnamese',
+      status: 'done',
+      updatedAt: nowIso,
+      createdAt: nowIso,
+    },
+    {
+      id: 'tr_done_orphan',
+      kind: 'translate',
+      videoId: 'deleted_vid',
+      title: 'Deleted Sub Video',
+      targetLang: 'Vietnamese',
+      status: 'done',
+      updatedAt: nowIso,
+      createdAt: nowIso,
+    },
+  ];
+  h.context.latestTranslations = sampleTranslations;
+
+  h.switchFilter('all');
+  const html = h.jobsList.innerHTML;
+  assert.doesNotMatch(html, /job-banner/);
+  assert.doesNotMatch(html, /Deleted Sub Video/);
+  assert.equal((html.match(/class="sub-v2-card /g) || []).length, 1);
+  assert.equal((html.match(/Duyệt &amp; Sửa \(2\) ›/g) || []).length, 1);
+  assert.doesNotMatch(html, /Duyệt &amp; Sửa Sub/);
+});
+
+test('YTCL-70: "Vừa dịch xong" badge respects 30-minute window and skips isOldVersion', () => {
+  const h = createHarness();
+  const now = Date.now();
+  const fiveMinAgo = new Date(now - 5 * 60 * 1000).toISOString();
+  const thirtyOneMinAgo = new Date(now - 31 * 60 * 1000).toISOString();
+
+  h.context.latestJobs = [
+    {
+      id: 'tr_fresh',
+      kind: 'translate',
+      videoId: 'vid_fresh',
+      targetLang: 'Vietnamese',
+      status: 'done',
+      updatedAt: fiveMinAgo,
+      createdAt: fiveMinAgo,
+    },
+    {
+      id: 'tr_stale',
+      kind: 'translate',
+      videoId: 'vid_stale',
+      targetLang: 'Vietnamese',
+      status: 'done',
+      updatedAt: thirtyOneMinAgo,
+      createdAt: thirtyOneMinAgo,
+    },
+  ];
+  h.context.latestTranslations = [
+    {
+      fileName: 'fresh_vi.json',
+      videoId: 'vid_fresh',
+      title: 'Fresh Sub',
+      targetLang: 'Vietnamese',
+      source: 'ocr',
+      lineCount: 100,
+      mismatchCount: 0,
+      duplicateCount: 0,
+      noiseCount: 5,
+      reviewedCount: 0,
+      sizeBytes: 2048,
+      isDraft: true,
+      isOldVersion: false,
+    },
+    {
+      fileName: 'fresh_old_en.json',
+      videoId: 'vid_fresh',
+      title: 'Fresh Sub Old',
+      targetLang: 'English',
+      source: 'ocr',
+      lineCount: 100,
+      mismatchCount: 0,
+      duplicateCount: 0,
+      noiseCount: 0,
+      reviewedCount: 2,
+      sizeBytes: 2048,
+      isDraft: false,
+      isOldVersion: true,
+    },
+    {
+      fileName: 'stale_vi.json',
+      videoId: 'vid_stale',
+      title: 'Stale Sub',
+      targetLang: 'Vietnamese',
+      source: 'ocr',
+      lineCount: 100,
+      mismatchCount: 0,
+      duplicateCount: 0,
+      noiseCount: 3,
+      reviewedCount: 0,
+      sizeBytes: 2048,
+      isDraft: true,
+      isOldVersion: false,
+    },
+  ];
+
+  h.switchFilter('all');
+  const html = h.jobsList.innerHTML;
+  assert.match(html, /sub-fresh-pill">✓ Vừa dịch xong · 5 phút trước</);
+  assert.doesNotMatch(html, /31 phút trước/);
+  const oldCardIdx = html.indexOf('data-sub-card="fresh_old_en.json"');
+  assert.notEqual(oldCardIdx, -1);
+  assert.equal(html.slice(Math.max(0, oldCardIdx - 40), oldCardIdx).includes('is-recent'), false);
+});
+
+test('YTCL-70: splits Cần rà soát & Thư viện phụ đề disjointly and hides empty Cần rà soát', () => {
+  const h = createHarness();
+  h.context.latestTranslations = [
+    {
+      fileName: 'rev1.json',
+      videoId: 'v1',
+      title: 'Review 1',
+      source: 'ocr',
+      lineCount: 50,
+      mismatchCount: 2,
+      duplicateCount: 1,
+      noiseCount: 2,
+      reviewedCount: 0,
+      sizeBytes: 1000,
+      isDraft: true,
+    },
+    {
+      fileName: 'clean1.json',
+      videoId: 'v2',
+      title: 'Clean 1',
+      source: 'whisper',
+      lineCount: 80,
+      mismatchCount: 0,
+      duplicateCount: 0,
+      noiseCount: 0,
+      reviewedCount: 0,
+      sizeBytes: 1200,
+    },
+  ];
+
+  h.switchFilter('all');
+  const html = h.jobsList.innerHTML;
+  assert.match(html, /Cần rà soát <span class="group-count">1 bản sub<\/span>/);
+  assert.match(html, /5 mục chưa duyệt/);
+  assert.match(html, /Thư viện phụ đề <span class="group-count">1 bản sub<\/span>/);
+
+  h.context.latestTranslations = [h.context.latestTranslations[1]];
+  h.switchFilter('all');
+  assert.doesNotMatch(h.jobsList.innerHTML, /Cần rà soát/);
+  assert.match(h.jobsList.innerHTML, /Thư viện phụ đề <span class="group-count">1 bản sub<\/span>/);
+});
+
+test('YTCL-70: places Cần rà soát above Hàng chờ & lỗi and Đã xong gần đây', () => {
+  const h = createHarness();
+  const nowIso = new Date().toISOString();
+  h.context.latestJobs = [
+    { id: 'c_run', kind: 'cloud', status: 'downloading', title: 'Cloud Running', updatedAt: nowIso, createdAt: nowIso },
+    { id: 't_err', kind: 'translate', status: 'error', title: 'Translate Error', updatedAt: nowIso, createdAt: nowIso },
+    { id: 'c_done', kind: 'cloud', status: 'done', title: 'Cloud Done', updatedAt: nowIso, createdAt: nowIso },
+  ];
+  h.context.latestTranslations = [
+    {
+      fileName: 'rev1.json',
+      videoId: 'v1',
+      title: 'Review Item',
+      source: 'ocr',
+      lineCount: 10,
+      mismatchCount: 1,
+      duplicateCount: 0,
+      noiseCount: 0,
+      reviewedCount: 0,
+      sizeBytes: 500,
+      isDraft: true,
+    },
+    {
+      fileName: 'clean1.json',
+      videoId: 'v2',
+      title: 'Clean Item',
+      source: 'ocr',
+      lineCount: 20,
+      mismatchCount: 0,
+      duplicateCount: 0,
+      noiseCount: 0,
+      reviewedCount: 1,
+      sizeBytes: 600,
+    },
+  ];
+
+  h.switchFilter('all');
+  const html = h.jobsList.innerHTML;
+  const idxRunning = html.indexOf('Đang thực hiện');
+  const idxReview = html.indexOf('Cần rà soát');
+  const idxQueue = html.indexOf('Hàng chờ &amp; lỗi');
+  const idxDoneCloud = html.indexOf('Đã xong gần đây');
+  const idxLibrary = html.indexOf('Thư viện phụ đề');
+  assert.ok(idxRunning !== -1 && idxReview !== -1 && idxQueue !== -1 && idxDoneCloud !== -1 && idxLibrary !== -1);
+  assert.ok(idxRunning < idxReview);
+  assert.ok(idxReview < idxQueue);
+  assert.ok(idxQueue < idxDoneCloud);
+  assert.ok(idxDoneCloud < idxLibrary);
+
+  h.context.latestJobs = h.context.latestJobs.slice(1);
+  h.switchFilter('all');
+  const htmlNoRun = h.jobsList.innerHTML;
+  assert.ok(htmlNoRun.indexOf('Cần rà soát') < htmlNoRun.indexOf('Hàng chờ &amp; lỗi'));
+  assert.ok(htmlNoRun.indexOf('Cần rà soát') < htmlNoRun.indexOf('Đã xong gần đây'));
+});
+
+test('YTCL-70: Thư viện Cloud chip counts only Drive items (remotePath != null) and view filters local-only', () => {
+  const h = createHarness();
+  h.context.latestJobs = [];
+  h.context.latestTranslations = sampleTranslations;
+  h.context.latestSavedCount = 1;
+  h.context.latestLibraryItems = [
+    ...sampleLibrary,
+    { videoId: 'localOnly1', title: 'Local Only Item', remotePath: null, size: null, modifiedAt: null, hasSub: true },
+  ];
+
+  h.switchFilter('all');
+  const libCountEl = h.countEls.find((el) => el.getAttribute('data-count-for') === 'library');
+  assert.equal(libCountEl.textContent, '1');
+
+  h.switchFilter('library');
+  const libWrapHtml = h.getLibEl('libListWrap').innerHTML;
+  assert.match(libWrapHtml, /Sample Sub Video/);
+  assert.doesNotMatch(libWrapHtml, /Local Only Item/);
+});

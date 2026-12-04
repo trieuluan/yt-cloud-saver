@@ -68,7 +68,7 @@
         <p id="quickSaveError" class="error-text hidden"></p>
 
         <div class="sync-bar sync-strip">
-          <span id="syncStatusText" class="muted">Thư viện Cloud: <strong>0</strong> video · Lần cuối: —</span>
+          <span id="syncStatusText" class="muted">Trên Drive: <strong>0</strong> video · Lần cuối: —</span>
           <div class="sync-actions menu-anchor">
             <button id="syncDriveBtn" class="btn-ghost btn-xs" type="button">↻ Đồng bộ</button>
             <button
@@ -100,7 +100,8 @@
             <button type="button" class="flt-btn active" data-filter="all">Tất cả <span class="cnt" data-count-for="all">0</span></button>
             <button type="button" class="flt-btn" data-filter="cloud">Cloud <span class="cnt" data-count-for="cloud">0</span></button>
             <button type="button" class="flt-btn" data-filter="translate">Dịch &amp; OCR <span class="cnt" data-count-for="translate">0</span></button>
-            <button type="button" class="flt-btn" data-filter="library">Thư viện Cloud <span class="cnt" data-count-for="library">0</span></button>
+            <span class="filter-divider" aria-hidden="true"></span>
+            <button type="button" class="flt-btn is-view-chip" data-filter="library" title="Chuyển sang danh sách video đã lưu trên Google Drive">Thư viện Cloud <span class="cnt" data-count-for="library">0</span></button>
           </div>
           <div id="toolbarSortWrap" class="sort-wrap" data-sort-wrap>
             <button

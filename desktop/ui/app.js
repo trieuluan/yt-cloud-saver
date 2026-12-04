@@ -639,7 +639,8 @@ function renderSyncBanner() {
 }
 
 function updateToolbarControls(jobs = [], translations = [], hasVisibleItems = false) {
-  const libCount = latestLibraryItems.length > 0 ? latestLibraryItems.length : latestSavedCount;
+  const driveLibraryCount = latestLibraryItems.filter((i) => i && i.remotePath).length;
+  const libCount = driveLibraryCount > 0 ? driveLibraryCount : latestSavedCount;
   const counts = TranslateQueue.filterCounts(jobs, translations, libCount);
   document.querySelectorAll('[data-count-for]').forEach((el) => {
     const key = el.getAttribute('data-count-for');
@@ -1075,7 +1076,10 @@ function renderCloudLibraryListOnly() {
   const openDropdownKind = openDropdownEl?.getAttribute('data-kind') || null;
   const openDropdownFile = openDropdownEl?.getAttribute('data-file') || null;
 
-  const merged = CloudLibrary.mergeLibraryItems(latestLibraryItems, {
+  const driveOnlyItems = Array.isArray(latestLibraryItems)
+    ? latestLibraryItems.filter((i) => i && i.remotePath)
+    : [];
+  const merged = CloudLibrary.mergeLibraryItems(driveOnlyItems, {
     translations: latestTranslations,
     localDownloads: latestLocalDownloads,
   });
@@ -1249,8 +1253,22 @@ function computeSubBadges(sub, pendingCount) {
   if (noiseCount > 0) badges.push({ cls: 'noise', label: `${noiseCount} nhiễu` });
   if (reviewedCount > 0 && pendingCount > 0) badges.push({ cls: 'reviewed', label: `${reviewedCount} đã sửa` });
   // Rule: Never show "Bản tạm" when pendingCount === 0
-  if (pendingCount > 0 && sub.isDraft) badges.push({ cls: 'draft', label: 'Bản tạm' });
-  if (sub.isOldVersion) badges.push({ cls: 'old', label: 'Bản cũ' });
+  if (pendingCount > 0 && sub.isDraft) {
+    badges.push({
+      cls: 'draft',
+      label: 'Bản tạm',
+      tooltip: `Bản tạm — còn ${pendingCount} mục OCR chưa duyệt`,
+      tooltipSub: 'Duyệt xong sẽ tự chuyển sang trạng thái Đã sạch trong Thư viện',
+    });
+  }
+  if (sub.isOldVersion) {
+    badges.push({
+      cls: 'old',
+      label: 'Bản cũ',
+      tooltip: 'Phiên bản cũ của cùng video',
+      tooltipSub: 'Đã có bản phụ đề mới hơn trong thư viện',
+    });
+  }
   return badges;
 }
 
@@ -1300,7 +1318,7 @@ function renderSubMoreMenu(sub, isOpen = false) {
   `;
 }
 
-function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = null) {
+function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = null, recentText = '') {
   const mismatchCount = Number(sub.mismatchCount) || 0;
   const duplicateCount = Number(sub.duplicateCount) || 0;
   const noiseCount = Number(sub.noiseCount) || 0;
@@ -1311,14 +1329,21 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
   const sizeBytes = Number(sub.sizeBytes) || 0;
   const sizeLabel = sizeBytes > 0 ? (sizeBytes < 1024 ? `${sizeBytes} B` : `${(sizeBytes / 1024).toFixed(1)} KB`) : '';
   const isMoreOpen = openDropdownKind === 'sub-more' && openDropdownFile === sub.fileName;
-  const isExportOpen = openDropdownKind === 'export' && openDropdownFile === sub.fileName;
   const metaParts = [`${sub.lineCount || 0} cue`, sizeLabel].filter(Boolean);
+  const recentCls = recentText ? ' is-recent' : '';
+  const freshHtml = recentText ? `<span class="sub-fresh-pill">✓ ${escapeHtml(recentText)}</span>` : '';
 
   if (pendingCount > 0) {
     const allBadges = computeSubBadges(sub, pendingCount);
-    const { visible, overflow } = CloudLibrary.splitBadges(allBadges, 3);
+    const maxBadges = recentText ? 2 : 3;
+    const { visible, overflow } = CloudLibrary.splitBadges(allBadges, maxBadges);
     const badgesHtml = visible
-      .map((b) => `<span class="sub-dot-badge ${b.cls}"><span class="lib-badge-dot"></span>${escapeHtml(b.label)}</span>`)
+      .map((b) => {
+        const labelHtml = b.tooltip
+          ? `<span class="badge-explain" tabindex="0" data-tooltip="${escapeHtml(b.tooltip)}" data-tooltip-sub="${escapeHtml(b.tooltipSub || '')}">${escapeHtml(b.label)}</span>`
+          : escapeHtml(b.label);
+        return `<span class="sub-dot-badge ${b.cls}"><span class="lib-badge-dot"></span>${labelHtml}</span>`;
+      })
       .join('');
     const overflowList = overflow.map((b) => b.label).join(' · ');
     const overflowHtml = overflow.length
@@ -1326,7 +1351,7 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
       : '';
 
     return `
-      <div class="sub-v2-card highlight" data-sub-card="${escapeHtml(sub.fileName)}">
+      <div class="sub-v2-card highlight${recentCls}" data-sub-card="${escapeHtml(sub.fileName)}">
         <div class="sub-v2-top">
           <span class="sub-v2-title" tabindex="0" data-tooltip="${escapeHtml(title)}" data-tooltip-truncate data-tooltip-sub="Hiện khi hover hoặc focus bàn phím · Không che nút bên phải">${escapeHtml(title)}</span>
           <div class="sub-v2-actions">
@@ -1336,6 +1361,7 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
         </div>
         <div class="sub-v2-bottom">
           <div class="lib-badges">
+            ${freshHtml}
             ${badgesHtml}
             ${overflowHtml}
           </div>
@@ -1352,7 +1378,7 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
   const cleanMetaParts = [...metaParts];
   if (reviewedCount > 0) cleanMetaParts.push(`đã sửa ${reviewedCount} mục`);
   const oldBadgeHtml = sub.isOldVersion
-    ? '<span class="sub-dot-badge old"><span class="lib-badge-dot"></span>Bản cũ</span>'
+    ? '<span class="sub-dot-badge old"><span class="lib-badge-dot"></span><span class="badge-explain" tabindex="0" data-tooltip="Phiên bản cũ của cùng video" data-tooltip-sub="Đã có bản phụ đề mới hơn trong thư viện">Bản cũ</span></span>'
     : '';
   const statusLeftHtml = isOcr
     ? `<span class="sub-dot-badge clean"><span class="lib-badge-dot"></span>Đã sạch</span>${oldBadgeHtml}`
@@ -1363,12 +1389,12 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
     : '';
 
   return `
-    <div class="sub-v2-card is-clean" data-sub-card="${escapeHtml(sub.fileName)}">
+    <div class="sub-v2-card is-clean${recentCls}" data-sub-card="${escapeHtml(sub.fileName)}">
       <div class="sub-v2-top">
         <div class="sub-v2-clean-main">
           <span class="sub-v2-title" tabindex="0" data-tooltip="${escapeHtml(title)}" data-tooltip-truncate data-tooltip-sub="Hiện khi hover hoặc focus bàn phím · Không che nút bên phải">${escapeHtml(title)}</span>
           <div class="sub-v2-clean-sub">
-            <div class="lib-badges">${statusLeftHtml}</div>
+            <div class="lib-badges">${freshHtml}${statusLeftHtml}</div>
             <div class="lib-meta-slot">
               <span class="lib-meta-text">${escapeHtml(cleanMetaParts.join(' · '))}</span>
               ${renderYouTubeOrIdChip(sub.videoId)}
@@ -1405,9 +1431,9 @@ function renderJobs(jobs = [], translations = []) {
 
   const showTranslations = activityFilter === 'all' || activityFilter === 'translate';
   const cachedItems = showTranslations ? translations : [];
-  const subVideoIds = new Set(cachedItems.map((s) => s && s.videoId).filter(Boolean));
+  // Completed subtitles live in `translations` (SSOT); never render duplicate/orphan done-translate cards.
   const visibleJobs = filteredJobs.filter(
-    (j) => !((j.kind || 'cloud') === 'translate' && j.status === 'done' && j.videoId && subVideoIds.has(j.videoId)),
+    (j) => !((j.kind || 'cloud') === 'translate' && j.status === 'done'),
   );
   const hasItems = visibleJobs.length > 0 || cachedItems.length > 0;
   updateToolbarControls(jobs, translations, hasItems);
@@ -1433,7 +1459,7 @@ function renderJobs(jobs = [], translations = []) {
     ? `
       <section class="tier-section">
         <div class="group-head">
-          <span class="group-title">Đang thực hiện <span class="group-count">${tiered.active.length}</span></span>
+          <span class="group-title">Đang thực hiện <span class="group-count">${tiered.active.length} tác vụ</span></span>
         </div>
         ${tiered.active.map(renderMixedJob).join('')}
       </section>
@@ -1444,7 +1470,7 @@ function renderJobs(jobs = [], translations = []) {
     ? `
       <section class="tier-section">
         <div class="group-head">
-          <span class="group-title">Hàng chờ &amp; lỗi <span class="group-count">${tiered.queuedAndError.length}</span></span>
+          <span class="group-title">Hàng chờ &amp; lỗi <span class="group-count">${tiered.queuedAndError.length} tác vụ</span></span>
         </div>
         ${tiered.queuedAndError.map(renderMixedJob).join('')}
       </section>
@@ -1458,7 +1484,7 @@ function renderJobs(jobs = [], translations = []) {
     ? `
       <section class="tier-section">
         <div class="group-head">
-          <span class="group-title">Đã xong gần đây <span class="group-count">${visibleDoneCloud.length}</span></span>
+          <span class="group-title">Đã xong gần đây <span class="group-count">${visibleDoneCloud.length} tác vụ</span></span>
           <button class="btn-ghost btn-xs" type="button" data-clear-done-cloud>Xoá tất cả đã xong</button>
         </div>
         ${visibleDoneCloud.map((job) => renderCloudJobCardHtml(job, openDropdownKind, openDropdownFile)).join('')}
@@ -1467,70 +1493,143 @@ function renderJobs(jobs = [], translations = []) {
     `
     : '';
 
-  const doneTranslateOnly = tiered.done.filter((j) => (j.kind || 'cloud') === 'translate');
-  const formatSubBytes = (bytes) => {
-    const n = Number(bytes) || 0;
-    if (!n) return '';
-    if (n < 1024) return `${n} B`;
-    return `${(n / 1024).toFixed(1)} KB`;
-  };
+  const nowMs = Date.now();
+  const doneMap = buildRecentDoneTranslateMap(jobs);
+  const recentMap = new Map(
+    cachedItems.map((sub) => [sub.fileName, getRecentTranslateInfo(sub, doneMap, nowMs)]),
+  );
 
-  const formatRelativeTime = (iso) => {
-    const ts = Date.parse(iso);
-    if (!Number.isFinite(ts)) return 'Vừa xong';
-    const diffMin = Math.max(1, Math.round((Date.now() - ts) / 60000));
-    if (diffMin < 60) return `${diffMin} phút trước`;
-    const diffHr = Math.round(diffMin / 60);
-    if (diffHr < 24) return `${diffHr} giờ trước`;
-    return `${Math.round(diffHr / 24)} ngày trước`;
-  };
+  const reviewSubsRaw = cachedItems.filter((sub) => subPendingCount(sub) > 0);
+  const cleanSubsRaw = cachedItems.filter((sub) => subPendingCount(sub) === 0);
+  const reviewSubs = sortSubtitleItems(reviewSubsRaw, activitySort, recentMap, true);
+  const cleanSubs = sortSubtitleItems(cleanSubsRaw, activitySort, recentMap, false);
 
-  const recentDoneTranslate = jobs.find((j) => (j.kind || 'cloud') === 'translate' && j.status === 'done');
-  const recentCaches = recentDoneTranslate ? OcrReview.jobCaches(recentDoneTranslate, translations) : [];
-  const recentCache = recentCaches[0];
-  const recentPending = recentCache
-    ? (recentCache.mismatchCount || 0) + (recentCache.duplicateCount || 0) + (recentCache.noiseCount || 0)
-    : 0;
-  const recentBannerHtml = showTranslations && recentDoneTranslate && recentCache
+  const totalPending = reviewSubs.reduce((acc, sub) => acc + subPendingCount(sub), 0);
+  const reviewHtml = showTranslations && reviewSubs.length > 0
     ? `
-      <div class="job-banner">
-        <div class="job-banner-info">
-          <div class="job-banner-title">${escapeHtml(recentDoneTranslate.title || recentCache.title)}</div>
-          <div class="job-banner-sub">
-            <span class="sub-badge sub-badge-done">✓ Đã tạo &amp; dịch ${recentCache.lineCount || 0} cue</span>
-            <span>${recentPending > 0 ? `Phát hiện <strong>${recentPending} mục cần rà soát</strong> từ frame OCR` : 'Không có mục cần rà soát'}</span>
-          </div>
-        </div>
-        <button type="button" class="sub-btn sub-btn-primary" data-ocr-review="${escapeHtml(recentCache.fileName)}">Duyệt &amp; Sửa Sub (${recentPending}) ›</button>
-      </div>
-    `
-    : '';
-
-  const subCardsHtml = cachedItems
-    .map((sub) => renderSubLibraryCard(sub, openDropdownKind, openDropdownFile))
-    .join('');
-
-  const tier3Count = cachedItems.length + doneTranslateOnly.length;
-  const tier3Html = showTranslations && tier3Count > 0
-    ? `
-      <section class="tier-section">
+      <section class="tier-section" data-section="review">
         <div class="group-head">
-          <span class="group-title">Cần rà soát &amp; Thư viện phụ đề <span class="group-count">${tier3Count}</span></span>
-          <button type="button" class="btn-ghost btn-xs" data-open-sub-folder>Mở thư mục sub</button>
+          <span class="group-title">Cần rà soát <span class="group-count">${reviewSubs.length} bản sub</span></span>
+          <span class="group-meta">${totalPending} mục chưa duyệt</span>
         </div>
-        ${recentBannerHtml}
-        ${doneTranslateOnly.map((job) => renderTranslateCard(job, cachedItems, visibleJobs)).join('')}
-        ${cachedItems.length ? `<div class="library-list">${subCardsHtml}</div>` : ''}
+        <div class="library-list">${reviewSubs.map((sub) => renderSubLibraryCard(sub, openDropdownKind, openDropdownFile, recentMap.get(sub.fileName)?.text || '')).join('')}</div>
       </section>
     `
     : '';
 
-  const nextHtml = tier1Html + tier2QueueHtml + tier2DoneHtml + tier3Html;
+  const libraryHtml = showTranslations && cleanSubs.length > 0
+    ? `
+      <section class="tier-section" data-section="sub-library">
+        <div class="group-head">
+          <span class="group-title">Thư viện phụ đề <span class="group-count">${cleanSubs.length} bản sub</span></span>
+          <button type="button" class="btn-ghost btn-xs" data-open-sub-folder>Mở thư mục sub</button>
+        </div>
+        <div class="library-list">${cleanSubs.map((sub) => renderSubLibraryCard(sub, openDropdownKind, openDropdownFile, recentMap.get(sub.fileName)?.text || '')).join('')}</div>
+      </section>
+    `
+    : '';
+
+  const nextHtml = tier1Html + reviewHtml + tier2QueueHtml + tier2DoneHtml + libraryHtml;
   if (jobsList._lastRenderedHtml === nextHtml) return;
   jobsList._lastRenderedHtml = nextHtml;
   jobsList.innerHTML = nextHtml;
   const reopened = jobsList.querySelector('.export-dropdown.open');
   if (reopened) positionDropdownMenu(reopened);
+}
+
+const RECENT_TRANSLATE_WINDOW_MS = 30 * 60 * 1000;
+
+function subPendingCount(sub) {
+  return (Number(sub?.mismatchCount) || 0)
+    + (Number(sub?.duplicateCount) || 0)
+    + (Number(sub?.noiseCount) || 0);
+}
+
+function buildRecentDoneTranslateMap(jobs = []) {
+  const byVideo = new Map();
+  const byVideoLang = new Map();
+  for (const job of Array.isArray(jobs) ? jobs : []) {
+    if (!job || (job.kind || 'cloud') !== 'translate' || job.status !== 'done' || !job.videoId) continue;
+    const ts = Date.parse(String(job.updatedAt || job.createdAt || ''));
+    if (!Number.isFinite(ts) || ts <= 0) continue;
+    const prevVid = byVideo.get(job.videoId) || 0;
+    if (ts > prevVid) byVideo.set(job.videoId, ts);
+    const lang = String(job.targetLang || job.quality || '').trim().toLowerCase();
+    if (lang) {
+      const key = `${job.videoId}::${lang}`;
+      const prevLang = byVideoLang.get(key) || 0;
+      if (ts > prevLang) byVideoLang.set(key, ts);
+    }
+  }
+  return { byVideo, byVideoLang };
+}
+
+function getRecentTranslateInfo(sub, doneMap, nowMs = Date.now()) {
+  if (!sub || sub.isOldVersion || !sub.videoId) {
+    return { isRecent: false, text: '', doneMs: 0 };
+  }
+  const lang = String(sub.targetLang || '').trim().toLowerCase();
+  const langKey = lang ? `${sub.videoId}::${lang}` : '';
+  const doneMs = (langKey && doneMap.byVideoLang.get(langKey)) || doneMap.byVideo.get(sub.videoId) || 0;
+  if (!doneMs) {
+    return { isRecent: false, text: '', doneMs: 0 };
+  }
+  const diffMs = nowMs - doneMs;
+  if (diffMs > RECENT_TRANSLATE_WINDOW_MS || diffMs < -60000) {
+    return { isRecent: false, text: '', doneMs };
+  }
+  const text = diffMs < 60000
+    ? 'Vừa dịch xong'
+    : `Vừa dịch xong · ${Math.min(30, Math.floor(diffMs / 60000))} phút trước`;
+  return { isRecent: true, text, doneMs };
+}
+
+function sortSubtitleItems(subs = [], sort = 'newest', recentMap = new Map(), isReviewGroup = false) {
+  const arr = [...subs];
+  const getTs = (sub) => {
+    const fileTs = Date.parse(String(sub?.updatedAt || ''));
+    const jobTs = recentMap.get(sub?.fileName)?.doneMs || 0;
+    return Math.max(Number.isFinite(fileTs) ? fileTs : 0, jobTs);
+  };
+  const getTitle = (sub) => String(sub?.title || sub?.fileName || '');
+  const byTitleAsc = (a, b) => getTitle(a).localeCompare(getTitle(b), 'vi', { sensitivity: 'base' });
+
+  arr.sort((a, b) => {
+    const recA = Boolean(recentMap.get(a.fileName)?.isRecent);
+    const recB = Boolean(recentMap.get(b.fileName)?.isRecent);
+    if (recA !== recB) return recA ? -1 : 1;
+    if (recA && recB) {
+      const doneDiff = (recentMap.get(b.fileName)?.doneMs || 0) - (recentMap.get(a.fileName)?.doneMs || 0);
+      if (doneDiff !== 0) return doneDiff;
+    }
+
+    if (sort === 'oldest') {
+      const dt = getTs(a) - getTs(b);
+      return dt !== 0 ? dt : byTitleAsc(a, b);
+    }
+    if (sort === 'name-asc') return byTitleAsc(a, b);
+    if (sort === 'name-desc') return byTitleAsc(b, a);
+    if (sort === 'status') {
+      if (isReviewGroup) {
+        const pd = subPendingCount(b) - subPendingCount(a);
+        if (pd !== 0) return pd;
+      } else {
+        const oldDelta = Number(Boolean(a.isOldVersion)) - Number(Boolean(b.isOldVersion));
+        if (oldDelta !== 0) return oldDelta;
+      }
+      const dt = getTs(b) - getTs(a);
+      return dt !== 0 ? dt : byTitleAsc(a, b);
+    }
+
+    const dt = getTs(b) - getTs(a);
+    if (dt !== 0) return dt;
+    if (isReviewGroup) {
+      const pd = subPendingCount(b) - subPendingCount(a);
+      if (pd !== 0) return pd;
+    }
+    return byTitleAsc(a, b);
+  });
+  return arr;
 }
 
 const TQ_ICONS = {
@@ -1943,7 +2042,7 @@ async function loadState() {
     const lastSyncLabel = latestLastSyncedAt
       ? TranslateQueue.relativeTime(latestLastSyncedAt) || 'vừa xong'
       : '—';
-    syncStatusText.innerHTML = `Thư viện Cloud: <strong>${latestSavedCount}</strong> video · Lần cuối: ${escapeHtml(lastSyncLabel)}`;
+    syncStatusText.innerHTML = `Trên Drive: <strong>${latestSavedCount}</strong> video · Lần cuối: ${escapeHtml(lastSyncLabel)}`;
     renderSyncBanner();
 
     renderSecretsBackend(data.secretsBackend);

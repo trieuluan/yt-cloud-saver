@@ -236,13 +236,12 @@ const TranslateQueue = (() => {
 
   const filterCounts = (jobs = [], translations = [], savedCount = 0) => {
     const subs = Array.isArray(translations) ? translations : [];
-    const subVideoIds = new Set(subs.map((s) => s && s.videoId).filter(Boolean));
     const list = Array.isArray(jobs) ? jobs : [];
     const cloud = list.filter((j) => (j.kind || 'cloud') !== 'translate').length;
-    const visibleTranslateJobs = list.filter(
-      (j) => (j.kind || 'cloud') === 'translate' && !(j.status === 'done' && j.videoId && subVideoIds.has(j.videoId)),
+    const activeOrFailedTranslateJobs = list.filter(
+      (j) => (j.kind || 'cloud') === 'translate' && j.status !== 'done',
     ).length;
-    const translate = visibleTranslateJobs + subs.length;
+    const translate = activeOrFailedTranslateJobs + subs.length;
     return {
       all: cloud + translate,
       cloud,

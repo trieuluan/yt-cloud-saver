@@ -958,6 +958,8 @@ pub struct SubtitleSummary {
     pub size_bytes: u64,
     pub is_old_version: bool,
     pub is_draft: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 fn cache_path(data_dir: &Path, video_id: &str, target_lang: &str) -> PathBuf {
@@ -4802,6 +4804,7 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
             .map(|m| m.len())
             .unwrap_or(raw.len() as u64);
         let modified = fs::metadata(&p).and_then(|m| m.modified()).ok();
+        let updated_at = modified.map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
         let is_draft = mismatch_count + duplicate_count + noise_count > 0;
         out.push((
             SubtitleSummary {
@@ -4824,6 +4827,7 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
                 size_bytes,
                 is_old_version: false,
                 is_draft,
+                updated_at,
             },
             modified,
             is_draft,
@@ -6290,6 +6294,11 @@ mod version_label_tests {
         let list = list_cached_subtitles(&dir);
         let item = find(&list, "abc_vi.json");
         assert!(!item.is_old_version && !item.is_draft);
+        assert!(item
+            .updated_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 

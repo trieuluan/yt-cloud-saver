@@ -75,7 +75,7 @@ test('Subtitle Library V2 clean card renders 1 row, hides Bản tạm when pendi
 
   assert.match(cleanOcr, /sub-v2-card is-clean/);
   assert.match(cleanOcr, /Đã sạch/);
-  assert.match(cleanOcr, /Bản cũ/);
+  assert.match(cleanOcr, /class="badge-explain"[^>]*data-tooltip="Phiên bản cũ của cùng video"[^>]*data-tooltip-sub="Đã có bản phụ đề mới hơn trong thư viện"[^>]*>Bản cũ</);
   assert.doesNotMatch(cleanOcr, /Bản tạm/);
   assert.match(cleanOcr, /Lịch sử sửa/);
   assert.match(cleanOcr, /data-ocr-review-state="history"/);
@@ -108,8 +108,29 @@ test('Subtitle Library V2 clean card renders 1 row, hides Bản tạm when pendi
   assert.match(whisperCard, /data-export-mode="bilingual"/);
   assert.match(whisperCard, /youtu\.be\/9bZkp7q19f0/);
 
+  const recentReviewCard = context.renderSubLibraryCard({
+    fileName: 'recent_vi.json',
+    videoId: 'dQw4w9WgXcQ',
+    title: 'Recent Video',
+    targetLang: 'Vietnamese',
+    source: 'ocr',
+    lineCount: 120,
+    mismatchCount: 0,
+    duplicateCount: 0,
+    noiseCount: 5,
+    reviewedCount: 0,
+    sizeBytes: 2048,
+    isDraft: true,
+    isOldVersion: false,
+  }, null, null, 'Vừa dịch xong · 2 phút trước');
+  assert.match(recentReviewCard, /sub-v2-card highlight is-recent/);
+  assert.match(recentReviewCard, /sub-fresh-pill">✓ Vừa dịch xong · 2 phút trước</);
+  assert.match(recentReviewCard, /class="badge-explain"[^>]*data-tooltip="Bản tạm — còn 5 mục OCR chưa duyệt"[^>]*data-tooltip-sub="Duyệt xong sẽ tự chuyển sang trạng thái Đã sạch trong Thư viện"[^>]*>Bản tạm</);
+
   const css = fs.readFileSync(require.resolve('./styles.css'), 'utf8');
   assert.match(css, /\.sub-v2-clean-sub\s*\{[^}]*min-height:\s*20px;/);
+  assert.match(css, /\.sub-dot-badge\.noise\s+\.lib-badge-dot\s*\{\s*background:\s*#8b95a7;/);
+  assert.doesNotMatch(css, /\.sub-dot-badge\.noise\s+\.lib-badge-dot\s*\{\s*background:\s*#ef4444;/);
 });
 
 test('AppTooltip checks truncation, timing constants, and non-overlapping positioning', () => {
