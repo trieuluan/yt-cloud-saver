@@ -1703,8 +1703,8 @@ select:focus {
 .ocr-topbar {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 11px 16px;
+  gap: 4px;
+  padding: 7px 16px;
   background: var(--sub-panel);
   border-bottom: 1px solid var(--sub-border);
   flex-shrink: 0;
