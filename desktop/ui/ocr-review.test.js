@@ -99,11 +99,28 @@ async function interactionCheck() {
     ],
     signs: [],
   };
+  let commitMode = 'ok';
+  let deferredCommit = null;
   let committed = null;
   const invoke = async (command, args) => {
     if (command === 'get_queue_snapshot') {
       if (args.fileName === 'clean.json') {
         return { bundle: { title: 'Clean Video', videoId: 'CwO-1ztHrm0', source: 'hardsub-ocr', cues: [{ original: 'line 1', translated: 'dòng 1' }], signs: [] }, decisions: [], token: 'clean-token', unresolved: 0 };
+      }
+      if (args.fileName === 'long.json') {
+        return {
+          bundle: {
+            title: 'Long Video',
+            videoId: 'long',
+            cues: [
+              { original: "'你怎么来了", translated: 'Cậu sao lại tới đây?', startMs: 3893250, endMs: 3894250, ocrReview: { suggestion: { kind: 'trim', keep: '你怎么来了', stableFrames: 2, locked: false } } },
+            ],
+            signs: [],
+          },
+          decisions: [],
+          token: 'long-token',
+          unresolved: 0,
+        };
       }
       return { bundle: structuredClone(fixture), decisions: [], token: 'fixture-token', unresolved: 0 };
     }
@@ -113,34 +130,61 @@ async function interactionCheck() {
     if (command === 'commit_ocr_review_changes') {
       assert.equal(args.expectedToken, 'fixture-token');
       committed = args.changes;
+      if (commitMode === 'deferred') {
+        return new Promise((resolve, reject) => {
+          deferredCommit = { resolve, reject };
+        });
+      }
       return { token: 'new-token', backupPath: '/tmp/fixture.json.bak', srtPath: '/tmp/fixture.srt', cueCount: 1 };
     }
   };
   const window = {};
   vm.runInNewContext(fs.readFileSync(require.resolve('./ocr-review.js'), 'utf8'), { window, document, invoke, escapeHtml: (value) => String(value), console });
-  await window.openOcrReview('fixture.json');
-  assert.match(panel.innerHTML, /Duyệt &amp; Sửa Sub/);
-  assert.match(panel.innerHTML, /Thay tất cả đề xuất/);
-  assert.match(panel.innerHTML, /Thừa ký tự/);
 
   const click = (dataset, attributes = []) => listeners.click({
     target: {
       matches: () => false,
       closest: () => ({
         dataset,
+        disabled: false,
         hasAttribute: (name) => attributes.includes(name),
       }),
     },
   });
 
-  // Open detail (State 2), remove the proposed extra text
+  // 0 changes state: open preview before staging anything
+  await window.openOcrReview('fixture.json');
+  assert.match(panel.innerHTML, /Duyệt &amp; Sửa Sub/);
+  assert.match(panel.innerHTML, /Thay tất cả đề xuất/);
+  assert.match(panel.innerHTML, /Thừa ký tự/);
+
+  await click({}, ['data-go-preview']);
+  assert.match(panel.innerHTML, /<div class="ocr-topbar">/);
+  assert.match(panel.innerHTML, /<h2 class="ocr-h1">Xem trước kết quả<\/h2>/);
+  assert.match(panel.innerHTML, /Chưa có thay đổi/);
+  assert.match(panel.innerHTML, /0<\/span> \/ 2 cue sẽ đổi/);
+  assert.match(panel.innerHTML, /Chưa có thay đổi nào được chọn/);
+  assert.match(panel.innerHTML, /‹ Quay lại duyệt \(2 mục chờ\)/);
+  assert.doesNotMatch(panel.innerHTML, /class="breakdown-row"/);
+  assert.match(panel.innerHTML, /<button[^>]*disabled[^>]*data-commit-save/);
+
+  // Back to list, open detail (State 2), remove proposed extra text
+  await click({}, ['data-go-list']);
   await click({ openItem: 'ocr:0' });
   assert.match(panel.innerHTML, /<span class="diff-del">背景<\/span>这是对话内容<span class="diff-del">噪声<\/span>/);
   assert.match(panel.innerHTML, /<strong>这是对话内容<\/strong>/);
   assert.match(panel.innerHTML, /✓ Bỏ <code>背景…噪声<\/code>/);
   await click({ stage: 'replace' });
 
-  // Advances to item 1 (State 2 mismatch); open manual edit (State 4) and save bilingual
+  // Preview with N = 1 pending: verify "Duyệt tiếp (1 còn chờ)" appears
+  await click({}, ['data-go-preview']);
+  assert.match(panel.innerHTML, /1<\/span> \/ 2 cue sẽ đổi/);
+  assert.match(panel.innerHTML, /1 còn chờ/);
+  assert.match(panel.innerHTML, /Duyệt tiếp \(1 còn chờ\)/);
+  await click({}, ['data-go-list']);
+  await click({ openItem: 'ocr:1' });
+
+  // State 2 mismatch; open manual edit (State 4) and save bilingual
   assert.match(panel.innerHTML, /Đề xuất sửa theo frame/);
   await click({}, ['data-edit']);
   assert.match(panel.innerHTML, /Đang sửa trực tiếp cue #002/);
@@ -153,13 +197,57 @@ async function interactionCheck() {
   });
 
   // Advances to State 5 (Before/After preview)
-  assert.match(panel.innerHTML, /Xem trước kết quả/);
-  assert.match(panel.innerHTML, /2 → 2 cue/);
+  assert.match(panel.innerHTML, /<div class="ocr-topbar">/);
+  assert.match(panel.innerHTML, /<h2 class="ocr-h1">Xem trước kết quả<\/h2>/);
+  assert.match(panel.innerHTML, /2<\/span> \/ 2 cue sẽ đổi/);
+  assert.match(panel.innerHTML, /0 giữ nguyên/);
+  assert.equal((panel.innerHTML.match(/data-commit-save/g) || []).length, 1);
+  assert.match(panel.innerHTML, /✓ Ghi 2 thay đổi vào file sub/);
+  assert.match(panel.innerHTML, /bak-safety-line/);
+  assert.match(panel.innerHTML, /\.bak/);
+  // Preserves YTCL-71 labels & hides zero-count breakdown pills & hides Duyệt tiếp (0)
+  assert.match(panel.innerHTML, /Thừa ký tự/);
+  assert.match(panel.innerHTML, /Bỏ <code>背景…噪声<\/code>/);
+  assert.match(panel.innerHTML, /Bỏ ký tự thừa/);
+  assert.match(panel.innerHTML, /Sửa tay/);
+  assert.doesNotMatch(panel.innerHTML, /Gộp cue trùng/);
+  assert.doesNotMatch(panel.innerHTML, /Xoá cue nhiễu/);
+  assert.doesNotMatch(panel.innerHTML, /Duyệt tiếp/);
+  assert.match(panel.innerHTML, /✓ Đã rà soát xong/);
+
+  // Saving state (busy = true) -> Error state -> Retry succeeds
+  commitMode = 'deferred';
+  const pendingSave = click({}, ['data-commit-save']);
+  assert.match(panel.innerHTML, /Đang lưu…/);
+  assert.match(panel.innerHTML, /state-banner saving/);
+  assert.match(panel.innerHTML, /\.bak/);
+  assert.match(panel.innerHTML, /<button[^>]*data-go-list[^>]*disabled/);
+  assert.match(panel.innerHTML, /<button[^>]*data-undo[^>]*disabled/);
+  assert.match(panel.innerHTML, /<button[^>]*disabled[^>]*data-commit-save/);
+
+  deferredCommit.reject(new Error('EACCES: read-only'));
+  await pendingSave;
+  assert.match(panel.innerHTML, /Lưu thất bại/);
+  assert.match(panel.innerHTML, /state-banner error/);
+  assert.match(panel.innerHTML, /Không ghi được file phụ đề/);
+  assert.match(panel.innerHTML, /EACCES: read-only/);
+  assert.match(panel.innerHTML, /File phụ đề gốc chưa bị thay đổi\./);
+  assert.match(panel.innerHTML, /data-history-open-folder/);
+  assert.match(panel.innerHTML, /↻ Thử ghi lại/);
+  assert.doesNotMatch(panel.innerHTML, /<button[^>]*disabled[^>]*data-commit-save/);
+
+  commitMode = 'ok';
   await click({}, ['data-commit-save']);
   assert.equal(committed.length, 2);
   assert.equal(committed[0].action, 'replace');
   assert.equal(committed[1].action, 'manual');
   assert.equal(committed[1].translated, 'trơn lắm');
+
+  // Hour-long cue timestamp preserved in preview
+  await window.openOcrReview('long.json');
+  await click({ openItem: 'ocr:0' });
+  await click({ stage: 'replace' });
+  assert.match(panel.innerHTML, /01:04:53\.250 – 01:04:54\.250/);
 
   // Open read-only History mode for clean OCR subtitle
   await window.openOcrReview('clean.json', { initialState: 'history' });
@@ -169,6 +257,7 @@ async function interactionCheck() {
   assert.match(panel.innerHTML, /Quay lại Thư viện/);
   assert.doesNotMatch(panel.innerHTML, /Sẵn sàng lưu/);
   assert.doesNotMatch(panel.innerHTML, /Hoàn tác/);
+  assert.doesNotMatch(panel.innerHTML, /Ghi .* vào file sub/);
   assert.doesNotMatch(panel.innerHTML, /Ghi vào file sub/);
   assert.doesNotMatch(panel.innerHTML, /Quay lại duyệt/);
   await click({}, ['data-history-export']);
@@ -176,5 +265,6 @@ async function interactionCheck() {
 
   const css = fs.readFileSync(require.resolve('./styles.css'), 'utf8');
   assert.match(css, /@media\s*\(max-width:\s*680px\)\s*\{[^}]*\.summary-split\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(css, /@media\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\.diff-pair\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
 }
 interactionCheck().catch((error) => { console.error(error); process.exitCode = 1; });
