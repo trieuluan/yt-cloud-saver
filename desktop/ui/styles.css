@@ -1703,8 +1703,8 @@ select:focus {
 .ocr-topbar {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 7px 16px;
+  gap: 8px;
+  padding: 8px 14px;
   background: var(--sub-panel);
   border-bottom: 1px solid var(--sub-border);
   flex-shrink: 0;
@@ -1715,13 +1715,13 @@ select:focus {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 30px;
+  min-height: 28px;
 }
 
 .ocr-topbar-left {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 12px;
   min-width: 0;
   flex: 1;
 }
@@ -1733,15 +1733,24 @@ select:focus {
   flex-shrink: 0;
 }
 
-.ocr-topbar .back-btn {
-  padding: 5px 9px;
+.ocr-topbar .back-btn,
+.ocr-topbar [data-undo],
+.ocr-topbar [data-history-export] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 4px 9px;
+  font-size: 11.5px;
+  line-height: 1.2;
   gap: 4px;
   flex-shrink: 0;
 }
 
-.ocr-h1 {
+.ocr-review .ocr-topbar .ocr-h1 {
   margin: 0;
-  font-size: 14.5px;
+  font-size: 14px;
+  line-height: 1.25;
   font-weight: 700;
   color: #f8fafc;
   white-space: nowrap;
@@ -1769,6 +1778,30 @@ select:focus {
   gap: 10px;
   font-size: 11.5px;
   color: var(--sub-muted);
+}
+
+.ocr-topbar .status-pill,
+.ocr-topbar .badge-clean {
+  margin: 0;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  line-height: 14px;
+}
+
+.ocr-topbar .video-meta-bar {
+  font-size: 11.5px;
+  line-height: 14px;
+  gap: 10px;
+}
+
+@media (max-width: 500px) {
+  .ocr-topbar { padding: 8px 12px; }
+  .ocr-topbar-row { gap: 8px; }
+  .ocr-topbar-left { gap: 10px; }
+  .ocr-topbar .back-btn,
+  .ocr-topbar [data-undo],
+  .ocr-topbar [data-history-export] { padding: 4px 8px; }
+  .ocr-review .ocr-topbar .ocr-h1 { font-size: 13.5px; }
 }
 
 .video-meta-title {

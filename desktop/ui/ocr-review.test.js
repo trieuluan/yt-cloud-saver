@@ -264,6 +264,9 @@ async function interactionCheck() {
   assert.match(panel.innerHTML, /Đã xuất \.srt: \/tmp\/Clean Video\.srt/);
 
   const css = fs.readFileSync(require.resolve('./styles.css'), 'utf8');
+  assert.match(css, /\.ocr-review\s+\.ocr-topbar\s+\.ocr-h1\s*\{[^}]*font-size:\s*14px/);
+  assert.match(css, /\.ocr-topbar\s+\.back-btn,\s*\.ocr-topbar\s+\[data-undo\],\s*\.ocr-topbar\s+\[data-history-export\]\s*\{[^}]*min-height:\s*28px/);
+  assert.match(css, /@media\s*\(max-width:\s*500px\)\s*\{[\s\S]*?\.ocr-review\s+\.ocr-topbar\s+\.ocr-h1\s*\{\s*font-size:\s*13\.5px/);
   assert.match(css, /@media\s*\(max-width:\s*680px\)\s*\{[^}]*\.summary-split\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
   assert.match(css, /@media\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\.diff-pair\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
 }

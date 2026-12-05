@@ -925,7 +925,7 @@ if (typeof document !== 'undefined') {
       <div class="ocr-topbar">
         <div class="ocr-topbar-row">
           <div class="ocr-topbar-left">
-            <button type="button" class="back-btn" data-go-list${isSaving ? ' disabled' : ''}>‹ Quay lại duyệt</button>
+            <button type="button" class="back-btn" data-go-list${isSaving ? ' disabled' : ''}>‹ Quay lại</button>
             <h2 class="ocr-h1">Xem trước kết quả</h2>
             ${statusPillHtml}
           </div>
