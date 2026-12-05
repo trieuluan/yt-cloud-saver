@@ -212,7 +212,7 @@ pub fn suggest(original: &str, frames: &[Vec<OcrTextBox>]) -> Suggestion {
                 Some(text.to_string()),
                 false,
                 count,
-                "Chuỗi chính xác lặp trong vùng phụ đề",
+                "Frame chỉ hiện phần giữ lại, không có phần thừa",
             );
         }
         return make(

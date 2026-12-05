@@ -23,7 +23,7 @@ const OcrReview = (() => {
   const duplicateLabels = { keep_first: 'Giữ #1', keep_second: 'Giữ #2', merge: 'Gộp 2 cue', keep_both: 'Giữ cả 2' };
   const isDuplicate = (cue) => cue.ocrReview?.suggestion.kind === 'duplicate';
   const actionable = (cue) => Boolean(cue.ocrReview) && (isDuplicate(cue) || ((cue.ocrReview.suggestion.kind === 'trim' || cue.ocrReview.suggestion.kind === 'uncertain') && differs(cue)));
-  const problemLabel = (cue) => isDuplicate(cue) ? 'Cue trùng lặp' : cue.ocrReview?.suggestion.kind === 'trim' ? 'Nhiễu không phải thoại' : 'Chữ sai so với frame';
+  const problemLabel = (cue) => isDuplicate(cue) ? 'Cue trùng lặp' : cue.ocrReview?.suggestion.kind === 'trim' ? (cue.ocrReview.suggestion.keep && cue.original !== cue.ocrReview.suggestion.keep ? 'Thừa ký tự' : 'Nhiễu không phải thoại') : 'Chữ sai so với frame';
   const categoryOf = (cue) => isDuplicate(cue) ? 'duplicate' : cue.ocrReview?.suggestion.kind === 'trim' ? 'noise' : 'mismatch';
   const reviewQueue = (cues) => cues.map((cue, index) => ({ cue, index })).filter(({ cue }) => actionable(cue)).map(({ index }) => index);
   const signCues = (cues) => cues.map((cue, index) => ({ cue, index })).filter(({ cue }) => cue.ocrReview?.suggestion.kind === 'sign');
@@ -176,7 +176,7 @@ if (typeof document !== 'undefined') {
   const badgeHtml = (cue) => {
     const cat = OcrReview.categoryOf(cue);
     if (cat === 'duplicate') return '<span class="sub-badge sub-badge-duplicate">Cue trùng lặp</span>';
-    if (cat === 'noise') return '<span class="sub-badge sub-badge-noise">Nhiễu không phải thoại</span>';
+    if (cat === 'noise') return `<span class="sub-badge sub-badge-noise">${escape(OcrReview.problemLabel(cue))}</span>`;
     return '<span class="sub-badge sub-badge-mismatch">Chữ sai so với frame</span>';
   };
 
@@ -293,7 +293,10 @@ if (typeof document !== 'undefined') {
             const labelMap = { replace: 'Đã thay đề xuất', manual: 'Đã sửa tay', delete: 'Đã đánh dấu xoá', merge: 'Đã gộp 2 cue', keep: 'Giữ nguyên gốc', keep_first: `Giữ #${pad3(item.index)}`, keep_second: `Giữ #${pad3(item.index + 1)}` };
             subLineHtml = `<strong>${labelMap[st.action] || 'Đã sửa'}</strong> · ${escape(st.translated || cue.translated || '')}`;
           } else if (cat === 'noise') {
-            subLineHtml = `Đề xuất: <strong>Xoá cue khỏi file sub</strong> (${escape(cue.ocrReview?.suggestion?.reason || 'nhiễu')})`;
+            const [prefix, , suffix] = OcrReview.originalParts(cue);
+            subLineHtml = prefix || suffix
+              ? `Đề xuất bỏ phần thừa: <strong>${escape([prefix, suffix].filter(Boolean).join('…'))}</strong>`
+              : `Đề xuất: <strong>Xoá cue khỏi file sub</strong> (${escape(cue.ocrReview?.suggestion?.reason || 'nhiễu')})`;
           } else if (cat === 'duplicate' && prevCue) {
             const overlapMs = Math.max(0, Math.min(prevCue.endMs, cue.endMs) - Math.max(prevCue.startMs, cue.startMs));
             subLineHtml = `Chồng lấn ${(overlapMs / 1000).toFixed(2)}s · Chọn giữ 1 cue hoặc gộp`;
@@ -379,21 +382,39 @@ if (typeof document !== 'undefined') {
     const suggestionText = cue.ocrReview?.suggestion?.keep || '';
     const diff = hasDiff ? OcrReview.charDiffHtml(cue.original, suggestionText, escape) : null;
 
+    const [trimPrefix, trimKeep, trimSuffix] = OcrReview.originalParts(cue);
+    const trimExtra = [trimPrefix, trimSuffix].filter(Boolean).join('…');
+    const shortTrimExtra = [...trimExtra].length > 12 ? `${[...trimExtra].slice(0, 12).join('')}…` : trimExtra;
     const compareHtml = cat === 'noise'
-      ? `
-        <div class="compare-grid">
-          <div class="text-box">
-            <div class="box-label"><span>Text gốc trong file sub</span><span>OCR</span></div>
-            <div class="zh-line"><span class="diff-del">${escape(cue.original)}</span></div>
-            <div class="vi-line">${escape(cue.translated || '')}</div>
+      ? trimExtra
+        ? `
+          <div class="compare-grid">
+            <div class="text-box">
+              <div class="box-label"><span>Text gốc trong file sub</span><span>OCR</span></div>
+              <div class="zh-line"><span class="diff-del">${escape(trimPrefix)}</span>${escape(trimKeep)}<span class="diff-del">${escape(trimSuffix)}</span></div>
+              <div class="vi-line">${escape(cue.translated || '')}</div>
+            </div>
+            <div class="text-box suggested">
+              <div class="box-label"><strong>Đề xuất xử lý</strong><span>Giữ lại</span></div>
+              <div class="zh-line"><strong>${escape(trimKeep)}</strong></div>
+              <div class="vi-line">${escape(cue.ocrReview?.suggestion?.reason || '')}</div>
+            </div>
           </div>
-          <div class="text-box suggested">
-            <div class="box-label"><strong>Đề xuất xử lý</strong><span>Nhiễu</span></div>
-            <div class="zh-line" style="color:var(--sub-rose-tx);">Xoá cue khỏi file sub</div>
-            <div class="vi-line">${escape(cue.ocrReview?.suggestion?.reason || 'Không thuộc lời thoại')}</div>
+        `
+        : `
+          <div class="compare-grid">
+            <div class="text-box">
+              <div class="box-label"><span>Text gốc trong file sub</span><span>OCR</span></div>
+              <div class="zh-line"><span class="diff-del">${escape(cue.original)}</span></div>
+              <div class="vi-line">${escape(cue.translated || '')}</div>
+            </div>
+            <div class="text-box suggested">
+              <div class="box-label"><strong>Đề xuất xử lý</strong><span>Nhiễu</span></div>
+              <div class="zh-line" style="color:var(--sub-rose-tx);">Xoá cue khỏi file sub</div>
+              <div class="vi-line">${escape(cue.ocrReview?.suggestion?.reason || 'Không thuộc lời thoại')}</div>
+            </div>
           </div>
-        </div>
-      `
+        `
       : hasDiff
         ? `
           <div class="compare-grid">
@@ -456,7 +477,9 @@ if (typeof document !== 'undefined') {
       <div class="action-footer">
         <div class="action-group">
           ${cat === 'noise'
-            ? `<button type="button" class="sub-btn sub-btn-primary" data-stage="delete">✓ Thay theo đề xuất</button>`
+            ? trimExtra
+              ? `<button type="button" class="sub-btn sub-btn-primary" data-stage="replace">✓ Bỏ <code>${escape(shortTrimExtra)}</code></button>`
+              : `<button type="button" class="sub-btn sub-btn-primary" data-stage="delete">✓ Thay theo đề xuất</button>`
             : hasDiff
               ? `<button type="button" class="sub-btn sub-btn-primary" data-stage="replace">✓ Thay theo đề xuất</button>`
               : ''}
@@ -636,7 +659,24 @@ if (typeof document !== 'undefined') {
     for (const ch of stagedList) {
       const cue = bundle.cues[ch.cueIndex];
       if (!cue) continue;
-      if (ch.action === 'delete') {
+      if (ch.action === 'replace' && cue.ocrReview?.suggestion?.kind === 'trim') {
+        const keep = ch.original || cue.ocrReview.suggestion.keep;
+        const diff = OcrReview.charDiffHtml(cue.original, keep, escape);
+        beforeRows.push(`
+          <div class="srt-item">
+            <div class="srt-item-top"><span class="cue-id">#${pad3(ch.cueIndex + 1)}</span><span class="mono-time">${shortTime(cue.startMs)} – ${shortTime(cue.endMs)}</span></div>
+            <div class="srt-zh">${diff.beforeHtml}</div>
+            <div class="srt-vi">${escape(cue.translated || '')}</div>
+          </div>
+        `);
+        afterRows.push(`
+          <div class="srt-item fixed">
+            <div class="srt-item-top"><span class="cue-id">#${pad3(ch.cueIndex + 1)} · Giữ phần đề xuất</span><span class="mono-time">${shortTime(cue.startMs)} – ${shortTime(cue.endMs)}</span></div>
+            <div class="srt-zh">${diff.afterHtml}</div>
+            <div class="srt-vi">${escape(ch.translated || cue.translated || '')}</div>
+          </div>
+        `);
+      } else if (ch.action === 'delete') {
         beforeRows.push(`
           <div class="srt-item removed">
             <div class="srt-item-top"><span class="cue-id">#${pad3(ch.cueIndex + 1)}</span><span class="mono-time">${shortTime(cue.startMs)} – ${shortTime(cue.endMs)}</span></div>

@@ -3,6 +3,9 @@ const OcrReview = require('./ocr-review.js');
 
 const cue = { original: '背景这是对话内容噪声', ocrReview: { suggestion: { kind: 'trim', keep: '这是对话内容', stableFrames: 2, locked: false } } };
 assert.equal(OcrReview.safeTrim(cue), true);
+assert.equal(OcrReview.problemLabel(cue), 'Thừa ký tự');
+assert.equal(OcrReview.problemLabel({ original: 'noise', ocrReview: { suggestion: { kind: 'trim', keep: 'noise' } } }), 'Nhiễu không phải thoại');
+assert.equal(OcrReview.problemLabel({ original: 'A', ocrReview: { suggestion: { kind: 'duplicate' } } }), 'Cue trùng lặp');
 assert.deepEqual(OcrReview.originalParts(cue), ['背景', '这是对话内容', '噪声']);
 assert.deepEqual(OcrReview.originalParts({ original: '原文', ocrReview: { suggestion: { kind: 'keep' } } }), ['', '原文', '']);
 assert.equal(OcrReview.safeTrim({ ...cue, ocrReview: { suggestion: { ...cue.ocrReview.suggestion, stableFrames: 1 } } }), false);
@@ -118,6 +121,7 @@ async function interactionCheck() {
   await window.openOcrReview('fixture.json');
   assert.match(panel.innerHTML, /Duyệt &amp; Sửa Sub/);
   assert.match(panel.innerHTML, /Thay tất cả đề xuất/);
+  assert.match(panel.innerHTML, /Thừa ký tự/);
 
   const click = (dataset, attributes = []) => listeners.click({
     target: {
@@ -129,10 +133,12 @@ async function interactionCheck() {
     },
   });
 
-  // Open detail (State 2) for item 0 and stage delete (noise)
+  // Open detail (State 2), remove the proposed extra text
   await click({ openItem: 'ocr:0' });
-  assert.match(panel.innerHTML, /Xoá cue khỏi file sub/);
-  await click({ stage: 'delete' });
+  assert.match(panel.innerHTML, /<span class="diff-del">背景<\/span>这是对话内容<span class="diff-del">噪声<\/span>/);
+  assert.match(panel.innerHTML, /<strong>这是对话内容<\/strong>/);
+  assert.match(panel.innerHTML, /✓ Bỏ <code>背景…噪声<\/code>/);
+  await click({ stage: 'replace' });
 
   // Advances to item 1 (State 2 mismatch); open manual edit (State 4) and save bilingual
   assert.match(panel.innerHTML, /Đề xuất sửa theo frame/);
@@ -148,10 +154,10 @@ async function interactionCheck() {
 
   // Advances to State 5 (Before/After preview)
   assert.match(panel.innerHTML, /Xem trước kết quả/);
-  assert.match(panel.innerHTML, /2 → 1 cue/);
+  assert.match(panel.innerHTML, /2 → 2 cue/);
   await click({}, ['data-commit-save']);
   assert.equal(committed.length, 2);
-  assert.equal(committed[0].action, 'delete');
+  assert.equal(committed[0].action, 'replace');
   assert.equal(committed[1].action, 'manual');
   assert.equal(committed[1].translated, 'trơn lắm');
 
