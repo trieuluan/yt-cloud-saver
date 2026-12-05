@@ -4,7 +4,7 @@ const OcrReview = require('./ocr-review.js');
 const cue = { original: '背景这是对话内容噪声', ocrReview: { suggestion: { kind: 'trim', keep: '这是对话内容', stableFrames: 2, locked: false } } };
 assert.equal(OcrReview.safeTrim(cue), true);
 assert.equal(OcrReview.problemLabel(cue), 'Thừa ký tự');
-assert.equal(OcrReview.problemLabel({ original: 'noise', ocrReview: { suggestion: { kind: 'trim', keep: 'noise' } } }), 'Nhiễu không phải thoại');
+assert.equal(OcrReview.problemLabel({ original: 'noise', ocrReview: { suggestion: { kind: 'trim', keep: 'noise' } } }), 'Chữ sai so với frame');
 assert.equal(OcrReview.problemLabel({ original: 'A', ocrReview: { suggestion: { kind: 'duplicate' } } }), 'Cue trùng lặp');
 assert.deepEqual(OcrReview.originalParts(cue), ['背景', '这是对话内容', '噪声']);
 assert.deepEqual(OcrReview.originalParts({ original: '原文', ocrReview: { suggestion: { kind: 'keep' } } }), ['', '原文', '']);
@@ -242,6 +242,34 @@ async function interactionCheck() {
   assert.equal(committed[0].action, 'replace');
   assert.equal(committed[1].action, 'manual');
   assert.equal(committed[1].translated, 'trơn lắm');
+
+  // Bulk trim suggestions must preserve the dialogue and cue count.
+  fixture.cues = [
+    { original: '这是你身为晚辈的礼！', ocrReview: { suggestion: { kind: 'trim', keep: '这是你身为晚辈的礼', stableFrames: 2, locked: false } } },
+    { original: '你这个媳妇什么样子自己清楚、—', ocrReview: { suggestion: { kind: 'trim', keep: '你这个媳妇什么样子自己清楚', stableFrames: 2, locked: false } } },
+  ];
+  await window.openOcrReview('fixture.json');
+  await click({}, ['data-bulk-apply']);
+  await click({}, ['data-go-preview']);
+  assert.match(panel.innerHTML, /2 cue/);
+  assert.match(panel.innerHTML, /这是你身为晚辈的礼/);
+  assert.match(panel.innerHTML, /你这个媳妇什么样子自己清楚/);
+  assert.match(panel.innerHTML, /Thừa ký tự/);
+  assert.doesNotMatch(panel.innerHTML, /Đã xoá khỏi file \.srt|Xoá cue nhiễu/);
+  await click({}, ['data-commit-save']);
+  assert.deepEqual(Array.from(committed, (change) => change.action), ['replace', 'replace']);
+  assert.equal(committed[0].original, '这是你身为晚辈的礼');
+  assert.equal(committed[1].original, '你这个媳妇什么样子自己清楚');
+
+  // Explicit whole-cue noise can still be deleted; the current OCR generator does not emit it.
+  fixture.cues = [{ original: '•••', ocrReview: { suggestion: { kind: 'noise', keep: null } } }];
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  assert.match(panel.innerHTML, /data-stage="delete"/);
+  await click({ stage: 'delete' });
+  assert.match(panel.innerHTML, /Đã xoá khỏi file \.srt/);
+  await click({}, ['data-commit-save']);
+  assert.equal(committed[0].action, 'delete');
 
   // Hour-long cue timestamp preserved in preview
   await window.openOcrReview('long.json');

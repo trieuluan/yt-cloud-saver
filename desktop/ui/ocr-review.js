@@ -22,9 +22,9 @@ const OcrReview = (() => {
   const canApply = (cue) => cue.ocrReview?.suggestion.kind === 'trim' && differs(cue);
   const duplicateLabels = { keep_first: 'Giữ #1', keep_second: 'Giữ #2', merge: 'Gộp 2 cue', keep_both: 'Giữ cả 2' };
   const isDuplicate = (cue) => cue.ocrReview?.suggestion.kind === 'duplicate';
-  const actionable = (cue) => Boolean(cue.ocrReview) && (isDuplicate(cue) || ((cue.ocrReview.suggestion.kind === 'trim' || cue.ocrReview.suggestion.kind === 'uncertain') && differs(cue)));
-  const problemLabel = (cue) => isDuplicate(cue) ? 'Cue trùng lặp' : cue.ocrReview?.suggestion.kind === 'trim' ? (cue.ocrReview.suggestion.keep && cue.original !== cue.ocrReview.suggestion.keep ? 'Thừa ký tự' : 'Nhiễu không phải thoại') : 'Chữ sai so với frame';
-  const categoryOf = (cue) => isDuplicate(cue) ? 'duplicate' : cue.ocrReview?.suggestion.kind === 'trim' ? 'noise' : 'mismatch';
+  const actionable = (cue) => Boolean(cue.ocrReview) && (isDuplicate(cue) || (cue.ocrReview.suggestion.kind === 'noise' && !cue.ocrReview.suggestion.keep) || ((cue.ocrReview.suggestion.kind === 'trim' || cue.ocrReview.suggestion.kind === 'uncertain') && differs(cue)));
+  const problemLabel = (cue) => isDuplicate(cue) ? 'Cue trùng lặp' : cue.ocrReview?.suggestion.kind === 'trim' && differs(cue) ? 'Thừa ký tự' : cue.ocrReview?.suggestion.kind === 'noise' && !cue.ocrReview.suggestion.keep ? 'Nhiễu không phải thoại' : 'Chữ sai so với frame';
+  const categoryOf = (cue) => isDuplicate(cue) ? 'duplicate' : cue.ocrReview?.suggestion.kind === 'trim' && differs(cue) ? 'trim' : cue.ocrReview?.suggestion.kind === 'noise' && !cue.ocrReview.suggestion.keep ? 'noise' : 'mismatch';
   const reviewQueue = (cues) => cues.map((cue, index) => ({ cue, index })).filter(({ cue }) => actionable(cue)).map(({ index }) => index);
   const signCues = (cues) => cues.map((cue, index) => ({ cue, index })).filter(({ cue }) => cue.ocrReview?.suggestion.kind === 'sign');
   const originalParts = (cue) => {
@@ -173,7 +173,7 @@ if (typeof document !== 'undefined') {
     if (activeFilter === 'pending') return items.filter(isPending);
     if (activeFilter === 'decided') return items.filter((it) => itemStatus(it) === 'decided');
     if (activeFilter === 'mismatch' || activeFilter === 'duplicate' || activeFilter === 'noise') {
-      return items.filter((it) => OcrReview.categoryOf(it.cue) === activeFilter);
+      return items.filter((it) => OcrReview.categoryOf(it.cue) === activeFilter || (activeFilter === 'noise' && OcrReview.categoryOf(it.cue) === 'trim'));
     }
     return items;
   };
@@ -181,7 +181,7 @@ if (typeof document !== 'undefined') {
   const badgeHtml = (cue) => {
     const cat = OcrReview.categoryOf(cue);
     if (cat === 'duplicate') return '<span class="sub-badge sub-badge-duplicate">Cue trùng lặp</span>';
-    if (cat === 'noise') return `<span class="sub-badge sub-badge-noise">${escape(OcrReview.problemLabel(cue))}</span>`;
+    if (cat === 'noise' || cat === 'trim') return `<span class="sub-badge sub-badge-noise">${escape(OcrReview.problemLabel(cue))}</span>`;
     return '<span class="sub-badge sub-badge-mismatch">Chữ sai so với frame</span>';
   };
 
@@ -191,7 +191,7 @@ if (typeof document !== 'undefined') {
       const cat = OcrReview.categoryOf(item.cue);
       if (cat === 'mismatch') mismatch += 1;
       else if (cat === 'duplicate') duplicate += 1;
-      else if (cat === 'noise') noise += 1;
+      else if (cat === 'noise' || cat === 'trim') noise += 1;
       if (itemStatus(item) === 'decided') decided += 1;
       else pending += 1;
     }
@@ -297,7 +297,7 @@ if (typeof document !== 'undefined') {
           if (st && st.action !== 'deferred') {
             const labelMap = { replace: 'Đã thay đề xuất', manual: 'Đã sửa tay', delete: 'Đã đánh dấu xoá', merge: 'Đã gộp 2 cue', keep: 'Giữ nguyên gốc', keep_first: `Giữ #${pad3(item.index)}`, keep_second: `Giữ #${pad3(item.index + 1)}` };
             subLineHtml = `<strong>${labelMap[st.action] || 'Đã sửa'}</strong> · ${escape(st.translated || cue.translated || '')}`;
-          } else if (cat === 'noise') {
+          } else if (cat === 'noise' || cat === 'trim') {
             const [prefix, , suffix] = OcrReview.originalParts(cue);
             subLineHtml = prefix || suffix
               ? `Đề xuất bỏ phần thừa: <strong>${escape([prefix, suffix].filter(Boolean).join('…'))}</strong>`
@@ -390,7 +390,7 @@ if (typeof document !== 'undefined') {
     const [trimPrefix, trimKeep, trimSuffix] = OcrReview.originalParts(cue);
     const trimExtra = [trimPrefix, trimSuffix].filter(Boolean).join('…');
     const shortTrimExtra = [...trimExtra].length > 12 ? `${[...trimExtra].slice(0, 12).join('')}…` : trimExtra;
-    const compareHtml = cat === 'noise'
+    const compareHtml = cat === 'noise' || cat === 'trim'
       ? trimExtra
         ? `
           <div class="compare-grid">
@@ -481,8 +481,8 @@ if (typeof document !== 'undefined') {
 
       <div class="action-footer">
         <div class="action-group">
-          ${cat === 'noise'
-            ? trimExtra
+          ${cat === 'noise' || cat === 'trim'
+            ? cat === 'trim'
               ? `<button type="button" class="sub-btn sub-btn-primary" data-stage="replace">✓ Bỏ <code>${escape(shortTrimExtra)}</code></button>`
               : `<button type="button" class="sub-btn sub-btn-primary" data-stage="delete">✓ Thay theo đề xuất</button>`
             : hasDiff
@@ -1122,10 +1122,7 @@ if (typeof document !== 'undefined') {
       const k = OcrReview.key(item);
       keys.push(k);
       prev[k] = staged[k] ? { ...staged[k] } : null;
-      const isNoise = OcrReview.categoryOf(item.cue) === 'noise';
-      staged[k] = isNoise
-        ? { action: 'delete', cueIndex: item.index, expectedStartMs: item.cue.startMs, expectedOriginal: item.cue.original }
-        : { action: 'replace', cueIndex: item.index, expectedStartMs: item.cue.startMs, expectedOriginal: item.cue.original, original: item.cue.ocrReview.suggestion.keep, translated: item.cue.translated };
+      staged[k] = { action: 'replace', cueIndex: item.index, expectedStartMs: item.cue.startMs, expectedOriginal: item.cue.original, original: item.cue.ocrReview.suggestion.keep, translated: item.cue.translated };
     }
     history.push({ keys, prev, viewState, currentKey });
     saveError = '';
@@ -1150,6 +1147,11 @@ if (typeof document !== 'undefined') {
   const commitSave = async () => {
     const changes = Object.values(staged).filter((c) => c.action !== 'deferred');
     if (!changes.length || busy) return;
+    if (changes.some((change) => change.action === 'delete' && bundle.cues[change.cueIndex]?.ocrReview?.suggestion?.keep && OcrReview.hanCount(bundle.cues[change.cueIndex].original) >= 4)) {
+      saveError = 'Không thể xoá cue có lời thoại và phần đề xuất giữ lại';
+      render();
+      return;
+    }
     busy = true;
     saveError = '';
     message = '';
@@ -1347,7 +1349,7 @@ if (typeof document !== 'undefined') {
       const cue = item.cue;
       if (action === 'replace') {
         stageAction(item, { action: 'replace', cueIndex: item.index, expectedStartMs: cue.startMs, expectedOriginal: cue.original, original: cue.ocrReview.suggestion.keep, translated: cue.translated });
-      } else if (action === 'delete') {
+      } else if (action === 'delete' && OcrReview.categoryOf(cue) === 'noise') {
         stageAction(item, { action: 'delete', cueIndex: item.index, expectedStartMs: cue.startMs, expectedOriginal: cue.original });
       } else if (action === 'keep') {
         stageAction(item, { action: 'keep', cueIndex: item.index, expectedStartMs: cue.startMs, expectedOriginal: cue.original });
