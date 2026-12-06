@@ -133,6 +133,16 @@ test('Subtitle Library V2 clean card renders 1 row, hides Bản tạm when pendi
   assert.doesNotMatch(css, /\.sub-dot-badge\.noise\s+\.lib-badge-dot\s*\{\s*background:\s*#ef4444;/);
 });
 
+test('subtitle card reserves chip space and aligns actions with the title', () => {
+  const css = fs.readFileSync(require.resolve('./styles.css'), 'utf8');
+  assert.match(css, /\.sub-v2-top\s*\{[^}]*align-items:\s*flex-start/);
+  assert.doesNotMatch(css, /\.sub-v2-card\.is-clean\s+\.sub-v2-top\s*\{/);
+  assert.match(css, /\.sub-v2-title\s*\{[^}]*-webkit-line-clamp:\s*2/);
+  assert.match(css, /\.sub-v2-card\s+\.lib-meta-slot\s*\{[^}]*display:\s*grid/);
+  assert.match(css, /\.sub-v2-card\s+\.lib-meta-slot\s*>\s*\*\s*\{[^}]*grid-area:\s*1\s*\/\s*1/);
+  assert.match(css, /\.sub-v2-card:focus-within\s+\.lib-yt-chip/);
+});
+
 test('AppTooltip checks truncation, timing constants, and non-overlapping positioning', () => {
   assert.equal(AppTooltip.OPEN_DELAY_MS, 400);
   assert.equal(AppTooltip.isTruncated({ scrollWidth: 200, clientWidth: 200, scrollHeight: 34, clientHeight: 34 }), false);

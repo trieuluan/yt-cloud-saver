@@ -4372,10 +4372,6 @@ body {
   min-width: 0;
 }
 
-.sub-v2-card.is-clean .sub-v2-top {
-  align-items: center;
-}
-
 .sub-v2-clean-main {
   flex: 1;
   min-width: 0;
@@ -4417,6 +4413,10 @@ body {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.sub-v2-card button {
+  min-height: 28px;
 }
 
 .sub-v2-actions .sub-btn:active,
@@ -4500,15 +4500,35 @@ body {
   white-space: nowrap;
 }
 
+.sub-v2-card .lib-meta-slot {
+  display: grid;
+}
+
+.sub-v2-card .lib-meta-slot > * {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.sub-v2-card .lib-yt-chip,
+.sub-v2-card .lib-id-chip {
+  display: inline-flex;
+  opacity: 0;
+  pointer-events: none;
+}
+
 .sub-v2-card:hover .lib-meta-text,
 .sub-v2-card:focus-within .lib-meta-text {
-  display: none;
+  opacity: 0;
 }
 
 .sub-v2-card:hover .lib-yt-chip,
 .sub-v2-card:focus-within .lib-yt-chip,
 .sub-v2-card:hover .lib-id-chip,
-.sub-v2-card:focus-within .lib-id-chip,
+.sub-v2-card:focus-within .lib-id-chip {
+  opacity: 1;
+  pointer-events: auto;
+}
+
 .lib-row:hover .lib-id-chip,
 .lib-row:focus-within .lib-id-chip {
   display: inline-flex;
