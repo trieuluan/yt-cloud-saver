@@ -119,6 +119,7 @@
           </div>
         </div>
         <p id="activityHint" class="hint-text hidden" style="margin-top:-4px"></p>
+        <div id="saveResultBanner" class="hidden" role="status"></div>
 
         <div id="jobsList" class="jobs-list">
           <p class="empty">Chưa có hoạt động nào.</p>
@@ -141,6 +142,80 @@
             <button id="connectDriveBtn" class="btn-secondary" type="button">Connect</button>
           </div>
           <p id="connectHint" class="hint-text hidden"></p>
+        </div>
+
+        <div class="settings-card backup-storage-card" id="backupStorageCard">
+          <div class="settings-card-head">
+            <div class="settings-card-head-main">
+              <h3 class="settings-card-title">Dung lượng &amp; bản sao lưu phụ đề</h3>
+              <div class="settings-card-sub">Thư mục cục bộ: <code id="backupStorageDir">subtitles</code></div>
+            </div>
+            <button type="button" class="btn-ghost" id="backupOpenFolderBtn">📁 Mở thư mục</button>
+          </div>
+
+          <div class="settings-metrics" id="backupStorageStats" role="status">
+            <div class="metric-box">
+              <span class="metric-label">Phụ đề chính</span>
+              <span class="metric-val" id="metricSubtitleVal">—</span>
+              <span class="metric-sub">.json đang dùng</span>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">Bản sao lưu</span>
+              <span class="metric-val" id="metricBackupVal">—</span>
+              <span class="metric-sub">.bak* xoay vòng</span>
+            </div>
+            <div class="metric-box" id="metricDupBox">
+              <span class="metric-label">Trùng nội dung</span>
+              <span class="metric-val" id="metricDupVal">—</span>
+              <span class="metric-sub">Khớp SHA-256</span>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-label">
+              <span class="settings-row-title">Số bản .bak tối đa mỗi video</span>
+              <span class="settings-row-desc">Tự bỏ qua nếu nội dung giống hệt bản gần nhất</span>
+            </div>
+            <div class="seg-mini" id="backupLimitSeg" role="group" aria-label="Số bản .bak tối đa mỗi video">
+              <button type="button" data-backup-cap="1">1 bản</button>
+              <button type="button" class="active" data-backup-cap="3">3 bản (Khuyến nghị)</button>
+              <button type="button" data-backup-cap="5">5 bản</button>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-label">
+              <span class="settings-row-title">Dọn bản sao lưu trùng nội dung</span>
+              <span class="settings-row-desc">Giữ bản mới nhất cho mỗi hash, chỉ xoá bản trùng</span>
+            </div>
+            <button type="button" class="sub-btn sub-btn-amber" id="backupDedupBtn" disabled>✓ Không còn bản trùng</button>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-label">
+              <span class="settings-row-title">Dọn bản .bak theo thời gian</span>
+              <span class="settings-row-desc">Không ảnh hưởng file phụ đề .json đang sử dụng</span>
+            </div>
+            <div class="settings-age-controls">
+              <select class="app-select" id="backupAgeSelect" aria-label="Chọn ngưỡng ngày dọn bản sao lưu">
+                <option value="7">Cũ hơn 7 ngày</option>
+                <option value="14" selected>Cũ hơn 14 ngày</option>
+                <option value="30">Cũ hơn 30 ngày</option>
+                <option value="all">Toàn bộ .bak</option>
+              </select>
+              <button type="button" class="btn-danger-ghost" id="backupCleanupBtn">Dọn ngay</button>
+            </div>
+          </div>
+
+          <div class="bak-confirm-bar hidden" id="backupSettingsConfirmBar" role="region" aria-label="Xác nhận dọn bản sao lưu">
+            <span class="bak-confirm-text" id="backupSettingsConfirmText"></span>
+            <div class="bak-confirm-actions">
+              <button type="button" class="sub-btn" id="backupSettingsCancelBtn">Huỷ</button>
+              <button type="button" class="sub-btn sub-btn-danger" id="backupSettingsExecBtn">Xác nhận xoá</button>
+            </div>
+          </div>
+
+          <p id="backupSettingsMessage" class="settings-status-msg hidden" role="status"></p>
         </div>
 
         <div class="field">

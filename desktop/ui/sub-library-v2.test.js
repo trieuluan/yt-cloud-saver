@@ -172,3 +172,43 @@ test('AppTooltip checks truncation, timing constants, and non-overlapping positi
   assert.equal(posFlip.placement, 'bottom');
   assert.equal(posFlip.top, 60);
 });
+
+test('Subtitle Library V2 card renders .bak pill normal and duplicate warning without leaking paths', () => {
+  const withDup = context.renderSubLibraryCard({
+    fileName: 'dup_vi.json',
+    videoId: '2lzyhJFHXdQ',
+    title: 'Video có bản trùng',
+    targetLang: 'Vietnamese',
+    source: 'hardsub-ocr',
+    lineCount: 1606,
+    mismatchCount: 0,
+    duplicateCount: 0,
+    noiseCount: 0,
+    reviewedCount: 5,
+    sizeBytes: 953241,
+    backupCount: 3,
+    backupDuplicateCount: 1,
+  });
+  assert.match(withDup, /class="bak-pill-btn has-dup"/);
+  assert.match(withDup, /3 bản \.bak · 1 trùng/);
+  assert.doesNotMatch(withDup, /\/Users\//);
+
+  const noDup = context.renderSubLibraryCard({
+    fileName: 'nodup_vi.json',
+    videoId: '2lzyhJFHXdQ',
+    title: 'Video không trùng',
+    targetLang: 'Vietnamese',
+    source: 'hardsub-ocr',
+    lineCount: 120,
+    mismatchCount: 0,
+    duplicateCount: 0,
+    noiseCount: 0,
+    reviewedCount: 0,
+    sizeBytes: 20480,
+    backupCount: 2,
+    backupDuplicateCount: 0,
+  });
+  assert.match(noDup, /class="bak-pill-btn"/);
+  assert.match(noDup, /2 bản \.bak</);
+  assert.doesNotMatch(noDup, /has-dup/);
+});

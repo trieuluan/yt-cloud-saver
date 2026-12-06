@@ -195,6 +195,7 @@ let latestLibraryItems = [];
 let latestLocalDownloads = {};
 let latestDownloadDir = '';
 let latestSubtitlesDir = '';
+let latestMaxSubtitleBackups = 3;
 let armedSubDeleteFile = null;
 let librarySearchQuery = '';
 let librarySort = 'newest';
@@ -482,6 +483,226 @@ function escapeHtml(str) {
     .replaceAll('"', '&quot;');
 }
 
+function formatStorageBytes(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function compactSubtitlesDir(dir) {
+  const raw = String(dir || '').trim();
+  if (!raw) return 'subtitles';
+  const norm = raw.replaceAll('\\', '/');
+  const idx = norm.indexOf('Application Support/');
+  if (idx >= 0) {
+    const parts = norm.slice(idx).split('/').filter(Boolean);
+    if (parts.length >= 3) return `${parts[0]}/.../${parts[parts.length - 1]}`;
+  }
+  const tail = norm.split('/').filter(Boolean).slice(-2);
+  return tail.length ? tail.join('/') : raw;
+}
+
+function formatBannerBackupTime(raw) {
+  const str = String(raw || '').trim();
+  if (!str) return '';
+  const d = new Date(str);
+  if (!Number.isNaN(d.getTime())) {
+    const dd = String(d.getDate()).padStart(2, '0');
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    return `${dd}/${mm} ${hh}:${mi}`;
+  }
+  return str;
+}
+
+window.showSaveResultBanner = (fileName, title, result) => {
+  const banner = document.getElementById('saveResultBanner');
+  if (!banner) return;
+  const subs = typeof latestTranslations !== 'undefined' && Array.isArray(latestTranslations) ? latestTranslations : [];
+  const subInfo = subs.find((item) => item.fileName === fileName);
+  const maxBackups = typeof latestMaxSubtitleBackups !== 'undefined' ? latestMaxSubtitleBackups : 3;
+  const cacheSizeText = subInfo?.sizeBytes ? ` (${formatStorageBytes(subInfo.sizeBytes)})` : '';
+  const backupName = result.backupFileName || (result.backupPath ? String(result.backupPath).split(/[\\/]/).pop() : '') || `${fileName}.bak`;
+  const backupMetaParts = [];
+  if (Number.isFinite(Number(result.backupSizeBytes)) && Number(result.backupSizeBytes) > 0) {
+    backupMetaParts.push(formatStorageBytes(result.backupSizeBytes));
+  }
+  if (Number(result.backupCount) > 0) {
+    backupMetaParts.push(`${Number(result.backupCount)}/${maxBackups}`);
+  }
+  if (result.backupDeduped) {
+    backupMetaParts.push('trùng hash');
+  }
+  const backupDetailText = backupMetaParts.length ? `${backupName} (${backupMetaParts.join(' · ')})` : backupName;
+  const copyTarget = result.backupPath || result.backupFileName || `subtitles/${fileName}`;
+  let lastExportPath = '';
+  let pendingUndoBackup = null;
+
+  banner.className = 'save-banner';
+  banner.innerHTML = `
+    <div class="save-banner-top">
+      <div class="save-banner-summary">
+        <span class="save-check-dot" aria-hidden="true">✓</span>
+        <div class="save-banner-text">
+          <span class="save-banner-headline">Đã lưu ${Number(result.cueCount).toLocaleString('vi-VN')} cue · ${Number(result.changedCount)} thay đổi</span>
+          <span class="save-banner-video" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+        </div>
+      </div>
+      <button type="button" class="save-banner-dismiss" data-save-close title="Đóng thông báo" aria-label="Đóng thông báo">✕</button>
+    </div>
+    <div class="save-banner-actions">
+      <div class="save-banner-action-group">
+        <button type="button" class="sub-btn sub-btn-primary" data-save-export>↓ Xuất .srt</button>
+        <button type="button" class="sub-btn" data-save-history>Lịch sử sửa</button>
+        <button type="button" class="sub-btn" data-save-undo>↶ Hoàn tác</button>
+      </div>
+      <button type="button" class="btn-ghost" data-save-details aria-expanded="false">Chi tiết ▾</button>
+    </div>
+    <div class="bak-confirm-bar is-restore hidden" data-save-undo-bar>
+      <span class="bak-confirm-text" data-save-undo-text></span>
+      <div class="bak-confirm-actions">
+        <button type="button" class="sub-btn" data-save-undo-cancel>Huỷ</button>
+        <button type="button" class="sub-btn sub-btn-primary" data-save-undo-exec>Khôi phục</button>
+      </div>
+    </div>
+    <div class="save-export-msg hidden" data-save-export-msg>
+      <span class="save-export-msg-text" data-save-export-text></span>
+      <button type="button" class="btn-ghost" data-save-reveal-export>Mở file</button>
+    </div>
+    <div class="save-detail-tray hidden">
+      <div class="save-detail-row">
+        <span class="save-detail-label">File cache</span>
+        <span class="save-detail-val" title="${escapeHtml(fileName)}">subtitles/${escapeHtml(fileName)}${escapeHtml(cacheSizeText)}</span>
+      </div>
+      <div class="save-detail-row">
+        <span class="save-detail-label">Bản sao lưu</span>
+        <span class="save-detail-val" title="${escapeHtml(result.backupPath || backupName)}">${escapeHtml(backupDetailText)}</span>
+      </div>
+      <div class="save-detail-foot">
+        <span class="save-detail-note">Chưa tự xuất .srt ra Downloads · Xuất thủ công khi cần</span>
+        <div class="save-detail-foot-actions">
+          <button type="button" class="btn-ghost" data-save-copy>Sao chép đường dẫn</button>
+          <button type="button" class="btn-ghost" data-save-open-folder>📁 Mở thư mục</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  banner.onclick = async (event) => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    try {
+      if (button.hasAttribute('data-save-close')) {
+        banner.classList.add('hidden');
+      } else if (button.hasAttribute('data-save-details')) {
+        const details = banner.querySelector('.save-detail-tray');
+        const isHidden = details.classList.toggle('hidden');
+        button.setAttribute('aria-expanded', String(!isHidden));
+        button.textContent = isHidden ? 'Chi tiết ▾' : 'Chi tiết ▴';
+      } else if (button.hasAttribute('data-save-copy')) {
+        await navigator.clipboard.writeText(copyTarget);
+        button.textContent = '✓ Đã sao chép';
+        setTimeout(() => { if (button.isConnected) button.textContent = 'Sao chép đường dẫn'; }, 1800);
+      } else if (button.hasAttribute('data-save-open-folder')) {
+        await invoke('open_subtitles_folder');
+      } else if (button.hasAttribute('data-save-export')) {
+        const path = await invoke('export_subtitle_srt', { fileName, mode: 'bilingual' });
+        lastExportPath = path;
+        const msgWrap = banner.querySelector('[data-save-export-msg]');
+        const msgText = banner.querySelector('[data-save-export-text]');
+        if (msgText) msgText.textContent = `Đã xuất .srt → ${path}`;
+        msgWrap?.classList.remove('hidden');
+      } else if (button.hasAttribute('data-save-reveal-export')) {
+        if (lastExportPath) await invoke('reveal_in_finder', { path: lastExportPath });
+      } else if (button.hasAttribute('data-save-history')) {
+        await window.openOcrReview(fileName, { initialState: 'history' });
+      } else if (button.hasAttribute('data-save-undo')) {
+        const backups = await invoke('list_subtitle_backups', { fileName });
+        if (!backups.length) throw new Error('Không có bản sao lưu');
+        pendingUndoBackup = backups[0];
+        const undoBar = banner.querySelector('[data-save-undo-bar]');
+        const undoText = banner.querySelector('[data-save-undo-text]');
+        const when = formatBannerBackupTime(pendingUndoBackup.createdAt);
+        const cueInfo = pendingUndoBackup.cueCount ? ` · ${Number(pendingUndoBackup.cueCount).toLocaleString('vi-VN')} cue` : '';
+        if (undoText) {
+          undoText.innerHTML = `Khôi phục bản .bak mới nhất (<strong>${escapeHtml(when)}${escapeHtml(cueInfo)}</strong>)? Bản hiện tại sẽ được sao lưu trước.`;
+        }
+        undoBar?.classList.remove('hidden');
+      } else if (button.hasAttribute('data-save-undo-cancel')) {
+        pendingUndoBackup = null;
+        banner.querySelector('[data-save-undo-bar]')?.classList.add('hidden');
+      } else if (button.hasAttribute('data-save-undo-exec')) {
+        if (!pendingUndoBackup) return;
+        await invoke('restore_subtitle_backup', { fileName, backupName: pendingUndoBackup.fileName });
+        pendingUndoBackup = null;
+        banner.classList.add('hidden');
+        await loadState();
+        showToast('Đã khôi phục bản sao lưu');
+      }
+    } catch (error) { showToast(`Không thực hiện được: ${error}`); }
+  };
+};
+
+async function confirmDeleteSubtitle(fileName) {
+  try {
+    const backups = await invoke('list_subtitle_backups', { fileName });
+    const bytes = backups.reduce((sum, backup) => sum + (Number(backup.sizeBytes) || 0), 0);
+    const subs = typeof latestTranslations !== 'undefined' && Array.isArray(latestTranslations) ? latestTranslations : [];
+    const subInfo = subs.find((item) => item.fileName === fileName);
+    const videoTitle = subInfo?.title || fileName;
+    const sizeText = formatStorageBytes(bytes);
+    const countPill = backups.length
+      ? `<span class="bak-count-pill">${backups.length} bản .bak · ${escapeHtml(sizeText)}</span>`
+      : '';
+    const infoHtml = backups.length
+      ? `<div class="subtitle-delete-info">Video này đang có <strong>${backups.length} bản sao lưu</strong> (<strong>${escapeHtml(sizeText)}</strong>). Bạn có thể giữ lại các bản <code>.bak</code> để khôi phục sau hoặc xoá sạch cùng file phụ đề.</div>`
+      : '<div class="subtitle-delete-info">File phụ đề cache sẽ bị xoá khỏi thư viện cục bộ (không có bản sao lưu <code>.bak</code> đi kèm).</div>';
+    const actionsHtml = backups.length
+      ? `<button type="button" class="sub-btn sub-btn-danger" data-all>🗑 Xoá sub và cả ${backups.length} bản sao lưu (${escapeHtml(sizeText)})</button><button type="button" class="sub-btn" data-keep>Xoá sub, giữ ${backups.length} bản sao lưu</button><button type="button" class="btn-ghost" data-cancel>Huỷ</button>`
+      : '<button type="button" class="sub-btn sub-btn-danger" data-keep>🗑 Xoá phụ đề</button><button type="button" class="btn-ghost" data-cancel>Huỷ</button>';
+    const dialog = document.createElement('dialog');
+    dialog.className = 'subtitle-delete-dialog';
+    dialog.innerHTML = `
+      <div class="subtitle-delete-head">
+        <div class="subtitle-delete-title-wrap">
+          <h2 class="subtitle-delete-title">Xoá phụ đề?</h2>
+          ${countPill}
+        </div>
+        <button type="button" class="subtitle-delete-close" data-cancel aria-label="Đóng">✕</button>
+      </div>
+      <div class="subtitle-delete-body">
+        <p class="subtitle-delete-video" title="${escapeHtml(videoTitle)}">${escapeHtml(videoTitle)}</p>
+        <div class="subtitle-delete-file">subtitles/${escapeHtml(fileName)}</div>
+        ${infoHtml}
+      </div>
+      <div class="subtitle-delete-actions">${actionsHtml}</div>
+    `;
+    document.body.appendChild(dialog);
+    dialog.addEventListener('click', (event) => {
+      if (event.target === dialog) {
+        dialog.close('cancel');
+        return;
+      }
+      const button = event.target.closest('button');
+      if (!button) return;
+      dialog.close(button.hasAttribute('data-keep') ? 'keep' : button.hasAttribute('data-all') ? 'all' : 'cancel');
+    });
+    const choice = await new Promise((resolve) => {
+      dialog.addEventListener('close', () => resolve(dialog.returnValue), { once: true });
+      dialog.showModal();
+      dialog.querySelector('[data-cancel]')?.focus();
+    });
+    dialog.remove();
+    if (choice !== 'keep' && choice !== 'all') return;
+    await invoke('delete_subtitle_cache', { fileName, deleteBackups: choice === 'all' });
+    await loadState();
+    if (typeof refreshBackupStats === 'function') await refreshBackupStats();
+    showToast('Đã xoá phụ đề');
+  } catch (error) { showToast(`Không xoá được phụ đề: ${error}`); }
+}
+
 function joinRemote(base, sub) {
   const clean = String(base || '').replace(/\/+$/, '');
   if (!sub) return clean;
@@ -514,7 +735,158 @@ function switchTab(tab) {
   tabActivity.classList.toggle('active', tab === 'activity');
   tabSettings.classList.toggle('active', tab === 'settings');
   tabAi.classList.toggle('active', tab === 'ai');
+  if (tab === 'settings') refreshBackupStats();
 }
+
+let pendingBackupSettingsAction = null;
+
+function setBackupSettingsMessage(text, isError = false) {
+  const message = document.getElementById('backupSettingsMessage');
+  if (!message) return;
+  if (!text) {
+    message.textContent = '';
+    message.classList.add('hidden');
+    return;
+  }
+  message.textContent = text;
+  message.classList.remove('hidden');
+  message.style.borderColor = isError ? 'var(--sub-rose-bd)' : 'var(--sub-blue-bd)';
+  message.style.background = isError ? 'var(--sub-rose-bg)' : 'var(--sub-blue-bg)';
+  message.style.color = isError ? 'var(--sub-rose-tx)' : 'var(--sub-blue-tx)';
+}
+
+function syncBackupLimitSegment(cap) {
+  const seg = document.getElementById('backupLimitSeg');
+  if (!seg) return;
+  const activeCap = String(cap || 3);
+  seg.querySelectorAll('button[data-backup-cap]').forEach((btn) => {
+    const isActive = btn.getAttribute('data-backup-cap') === activeCap;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-pressed', String(isActive));
+  });
+}
+
+async function refreshBackupStats() {
+  const subVal = document.getElementById('metricSubtitleVal');
+  const bakVal = document.getElementById('metricBackupVal');
+  const dupVal = document.getElementById('metricDupVal');
+  const dupBox = document.getElementById('metricDupBox');
+  const dedupBtn = document.getElementById('backupDedupBtn');
+  const dirEl = document.getElementById('backupStorageDir');
+  const ageSelect = document.getElementById('backupAgeSelect');
+  const subDir = typeof latestSubtitlesDir !== 'undefined' ? latestSubtitlesDir : '';
+  if (dirEl && subDir) {
+    dirEl.textContent = compactSubtitlesDir(subDir);
+    dirEl.title = subDir;
+  }
+  if (!subVal && !bakVal) return;
+  try {
+    const stats = await invoke('get_backup_storage_stats');
+    const subCount = Number(stats.subtitleCount) || 0;
+    const subBytes = Number(stats.subtitleBytes) || 0;
+    const bakCount = Number(stats.backupCount) || 0;
+    const bakBytes = Number(stats.backupBytes) || 0;
+    const dupCount = Number(stats.duplicateCount) || 0;
+    const dupBytes = Number(stats.duplicateBytes) || 0;
+    if (subVal) subVal.textContent = `${subCount} tệp · ${formatStorageBytes(subBytes)}`;
+    if (bakVal) bakVal.textContent = `${bakCount} tệp · ${formatStorageBytes(bakBytes)}`;
+    if (dupVal) dupVal.textContent = `${dupCount} tệp · ${formatStorageBytes(dupBytes)}`;
+    dupBox?.classList.toggle('warn', dupCount > 0);
+    if (dedupBtn) {
+      dedupBtn.disabled = dupCount === 0;
+      dedupBtn.textContent = dupCount > 0
+        ? `Gộp & xoá ${dupCount} bản trùng (${formatStorageBytes(dupBytes)})`
+        : '✓ Không còn bản trùng';
+    }
+    const allOpt = ageSelect?.querySelector?.('option[value="all"]');
+    if (allOpt) {
+      allOpt.textContent = bakCount > 0 ? `Toàn bộ .bak (${formatStorageBytes(bakBytes)})` : 'Toàn bộ .bak';
+    }
+    const cleanBtn = document.getElementById('backupCleanupBtn');
+    if (cleanBtn) cleanBtn.disabled = bakCount === 0;
+  } catch (error) {
+    setBackupSettingsMessage(`Không tải được thống kê: ${error}`, true);
+  }
+}
+
+document.getElementById('backupOpenFolderBtn')?.addEventListener('click', async () => {
+  try {
+    await invoke('open_subtitles_folder');
+  } catch (error) {
+    setBackupSettingsMessage(`Không mở được thư mục: ${error}`, true);
+  }
+});
+
+document.getElementById('backupLimitSeg')?.addEventListener('click', async (event) => {
+  const btn = event.target.closest('button[data-backup-cap]');
+  if (!btn) return;
+  const cap = Number(btn.getAttribute('data-backup-cap'));
+  syncBackupLimitSegment(cap);
+  try {
+    await invoke('save_app_config', { patch: { maxSubtitleBackups: cap } });
+    if (typeof latestMaxSubtitleBackups !== 'undefined') latestMaxSubtitleBackups = cap;
+    setBackupSettingsMessage(`Đã lưu giới hạn ${cap} bản .bak tối đa mỗi video.`);
+  } catch (error) {
+    setBackupSettingsMessage(`Không lưu được cấu hình: ${error}`, true);
+    await loadState();
+  }
+});
+
+document.getElementById('backupDedupBtn')?.addEventListener('click', () => {
+  const bar = document.getElementById('backupSettingsConfirmBar');
+  const text = document.getElementById('backupSettingsConfirmText');
+  const execBtn = document.getElementById('backupSettingsExecBtn');
+  const dupVal = document.getElementById('metricDupVal')?.textContent || '';
+  pendingBackupSettingsAction = { kind: 'dedup' };
+  if (text) {
+    text.innerHTML = `Gộp &amp; xoá các bản <strong>.bak trùng SHA-256</strong> (${escapeHtml(dupVal)})? Chỉ giữ bản mới nhất cho mỗi hash, file phụ đề chính không bị ảnh hưởng.`;
+  }
+  if (execBtn) execBtn.textContent = 'Gộp & xoá trùng';
+  bar?.classList.remove('hidden');
+});
+
+document.getElementById('backupCleanupBtn')?.addEventListener('click', () => {
+  const ageSelect = document.getElementById('backupAgeSelect');
+  const val = ageSelect?.value || '14';
+  const label = ageSelect?.options?.[ageSelect.selectedIndex]?.text || `Cũ hơn ${val} ngày`;
+  const bar = document.getElementById('backupSettingsConfirmBar');
+  const text = document.getElementById('backupSettingsConfirmText');
+  const execBtn = document.getElementById('backupSettingsExecBtn');
+  pendingBackupSettingsAction = { kind: val === 'all' ? 'clearAll' : 'age', days: Number(val) };
+  if (text) {
+    text.innerHTML = `Xoá các bản sao lưu <strong>${escapeHtml(label)}</strong>? File phụ đề <code>.json</code> đang dùng được giữ nguyên.`;
+  }
+  if (execBtn) execBtn.textContent = 'Xác nhận xoá';
+  bar?.classList.remove('hidden');
+});
+
+document.getElementById('backupSettingsCancelBtn')?.addEventListener('click', () => {
+  pendingBackupSettingsAction = null;
+  document.getElementById('backupSettingsConfirmBar')?.classList.add('hidden');
+});
+
+document.getElementById('backupSettingsExecBtn')?.addEventListener('click', async () => {
+  const action = pendingBackupSettingsAction;
+  const bar = document.getElementById('backupSettingsConfirmBar');
+  if (!action) return;
+  pendingBackupSettingsAction = null;
+  bar?.classList.add('hidden');
+  try {
+    let result;
+    if (action.kind === 'dedup') {
+      result = await invoke('dedup_subtitle_backups', { fileName: null });
+    } else if (action.kind === 'clearAll') {
+      result = await invoke('clear_all_backups');
+    } else {
+      result = await invoke('cleanup_old_backups', { olderThanDays: action.days });
+    }
+    setBackupSettingsMessage(`Đã xoá ${Number(result.deleted) || 0} bản .bak, giải phóng ${formatStorageBytes(result.freedBytes)}.`);
+    await refreshBackupStats();
+    await loadState();
+  } catch (error) {
+    setBackupSettingsMessage(`Không dọn được: ${error}`, true);
+  }
+});
 
 function renderProviderModelsDropdown(provider) {
   const list = aiModelLists[provider] || [];
@@ -1332,6 +1704,7 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
   const metaParts = [`${sub.lineCount || 0} cue`, sizeLabel].filter(Boolean);
   const recentCls = recentText ? ' is-recent' : '';
   const freshHtml = recentText ? `<span class="sub-fresh-pill">✓ ${escapeHtml(recentText)}</span>` : '';
+  const backupBadge = sub.backupCount ? `<button type="button" class="bak-pill-btn${sub.backupDuplicateCount ? ' has-dup' : ''}" data-ocr-review="${escapeHtml(sub.fileName)}" data-ocr-review-state="history">${Number(sub.backupCount)} bản .bak${sub.backupDuplicateCount ? ` · ${Number(sub.backupDuplicateCount)} trùng` : ''}</button>` : '';
 
   if (pendingCount > 0) {
     const allBadges = computeSubBadges(sub, pendingCount);
@@ -1364,6 +1737,7 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
             ${freshHtml}
             ${badgesHtml}
             ${overflowHtml}
+            ${backupBadge}
           </div>
           <div class="lib-meta-slot">
             <span class="lib-meta-text">${escapeHtml(metaParts.join(' · '))}</span>
@@ -1394,7 +1768,7 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
         <div class="sub-v2-clean-main">
           <span class="sub-v2-title" tabindex="0" data-tooltip="${escapeHtml(title)}" data-tooltip-truncate data-tooltip-sub="Hiện khi hover hoặc focus bàn phím · Không che nút bên phải">${escapeHtml(title)}</span>
           <div class="sub-v2-clean-sub">
-            <div class="lib-badges">${freshHtml}${statusLeftHtml}</div>
+            <div class="lib-badges">${freshHtml}${statusLeftHtml}${backupBadge}</div>
             <div class="lib-meta-slot">
               <span class="lib-meta-text">${escapeHtml(cleanMetaParts.join(' · '))}</span>
               ${renderYouTubeOrIdChip(sub.videoId)}
@@ -1973,6 +2347,10 @@ async function loadState() {
       : 'Chưa kết nối';
     connectDriveBtn.textContent = hasRemote ? 'Kết nối lại' : 'Kết nối';
 
+    if (data.config) {
+      latestMaxSubtitleBackups = Number(data.config.maxSubtitleBackups ?? 3) || 3;
+      syncBackupLimitSegment(latestMaxSubtitleBackups);
+    }
     if (data.config && !configHydrated) {
       configHydrated = true;
       remoteInput.value = data.config.rcloneRemote || '';
@@ -2029,6 +2407,11 @@ async function loadState() {
     latestLastSyncedAt = data.lastSyncedAt || null;
     latestDownloadDir = data.config?.downloadDir || '';
     latestSubtitlesDir = data.subtitlesDir || '';
+    const storageDirEl = document.getElementById('backupStorageDir');
+    if (storageDirEl && latestSubtitlesDir) {
+      storageDirEl.textContent = compactSubtitlesDir(latestSubtitlesDir);
+      storageDirEl.title = latestSubtitlesDir;
+    }
     try {
       const [libItems, localMap] = await Promise.all([
         invoke('get_cloud_library'),
@@ -3020,24 +3403,8 @@ jobsList.addEventListener('click', async (e) => {
   if (subDeleteBtn) {
     e.stopPropagation();
     const fileName = subDeleteBtn.getAttribute('data-sub-delete');
-    if (armedSubDeleteFile !== fileName) {
-      armedSubDeleteFile = fileName;
-      subDeleteBtn.classList.add('is-armed');
-      const lbl = subDeleteBtn.querySelector('[data-sub-delete-label]');
-      const hint = subDeleteBtn.querySelector('[data-sub-delete-hint]');
-      if (lbl) lbl.textContent = '🗑 Bấm lại để xoá';
-      if (hint) hint.textContent = 'Chắc chắn?';
-      return;
-    }
-    armedSubDeleteFile = null;
     jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
-    try {
-      await invoke('delete_subtitle_cache', { fileName });
-      await loadState();
-      showToast('✓ Đã xoá phụ đề');
-    } catch (err) {
-      showToast(`Không xoá được phụ đề: ${err}`);
-    }
+    await confirmDeleteSubtitle(fileName);
     return;
   }
   if (cancelId) {
@@ -3100,8 +3467,7 @@ jobsList.addEventListener('click', async (e) => {
       activityHint.textContent = `Re-whisper failed: ${err}`;
     }
   } else if (deleteSub) {
-    await invoke('delete_subtitle_cache', { fileName: deleteSub });
-    await loadState();
+    await confirmDeleteSubtitle(deleteSub);
   }
 });
 

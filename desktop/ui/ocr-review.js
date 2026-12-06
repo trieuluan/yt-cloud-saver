@@ -106,7 +106,33 @@ if (typeof module !== 'undefined') module.exports = OcrReview;
 if (typeof document !== 'undefined') {
   const panel = document.getElementById('ocrReviewPanel');
   let fileName, bundle, filter, viewState, currentKey, staged, history, busy, message, opener, zoomTrigger, token;
-  let previewFilter = 'all', previewSearch = '', saveError = '';
+  let previewFilter = 'all', previewSearch = '', saveError = '', backups = [], backupLimit = null, pendingBackupAction = null;
+  const formatBytes = (bytes) => {
+    const n = Math.max(0, Number(bytes) || 0);
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  };
+  const formatBackupTime = (raw) => {
+    const str = String(raw || '').trim();
+    if (!str) return '—';
+    const d = new Date(str);
+    if (!Number.isNaN(d.getTime())) {
+      const dd = String(d.getDate()).padStart(2, '0');
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mi = String(d.getMinutes()).padStart(2, '0');
+      return `${dd}/${mm} ${hh}:${mi}`;
+    }
+    return str;
+  };
+  const formatBackupSource = (source) => {
+    const s = String(source || '').toLowerCase();
+    if (!s || s === 'unknown') return 'Bản sao lưu';
+    if (s.includes('ocr')) return 'Trước sửa OCR';
+    if (s.includes('whisper')) return 'Trước Whisper';
+    return String(source);
+  };
   const evidenceCache = new Map();
   const pad3 = (n) => String(Math.max(1, Number(n) || 1)).padStart(3, '0');
   const time = (ms) => {
@@ -803,15 +829,18 @@ if (typeof document !== 'undefined') {
         </div>
       `;
     } else if (isError) {
+      const isBakErr = /backup|\.bak/i.test(saveError);
       bannerHtml = `
-        <div class="state-banner error" role="alert">
-          <div class="state-banner-body">
-            <div class="state-banner-title">Không ghi được file phụ đề</div>
-            <div class="state-banner-desc">
-              ${escape(saveError)}. File phụ đề gốc chưa bị thay đổi.
-            </div>
+        <div class="state-banner-err" role="alert">
+          <div class="state-banner-err-title">${isBakErr ? 'Không tạo được bản sao lưu (.bak)' : 'Không ghi được file phụ đề'}</div>
+          <div class="state-banner-err-desc">
+            Lỗi: <code>${escape(saveError)}</code><br/>
+            Đã dừng lưu để bảo vệ file phụ đề gốc — <strong>${fmtCount(origCount)} cue hiện tại chưa bị thay đổi</strong>.
           </div>
-          <button type="button" class="sub-btn sub-btn-xs" data-history-open-folder>Mở thư mục</button>
+          <div class="state-banner-err-actions">
+            <button type="button" class="sub-btn sub-btn-primary" data-commit-save>↻ Thử ghi lại</button>
+            <button type="button" class="sub-btn" data-history-open-folder>📁 Mở thư mục sub</button>
+          </div>
         </div>
       `;
     } else if (message) {
@@ -921,6 +950,31 @@ if (typeof document !== 'undefined') {
       primaryBtnHtml = `<button type="button" class="sub-btn sub-btn-primary" data-commit-save>✓ Ghi ${fmtCount(changedCount)} thay đổi vào file sub</button>`;
     }
 
+    const oldestBackup = backups.length ? backups[backups.length - 1] : null;
+    const oldestTime = oldestBackup ? formatBackupTime(oldestBackup.createdAt) : '';
+    const oldestSize = oldestBackup ? formatBytes(oldestBackup.sizeBytes) : '';
+    let footerSafetyHtml = `
+        <div class="bak-safety-line">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+          <span>Tự động tạo bản sao lưu <span class="bak-code">.bak</span> trước khi ghi đè file phụ đề</span>
+        </div>
+    `;
+    if (!isEmpty && backupLimit === 1 && backups.length >= 1) {
+      footerSafetyHtml = `
+        <div class="bak-warn-line" role="status">
+          <span aria-hidden="true">⚠️</span>
+          <span><strong>Chính sách 1 bản:</strong> Đã có 1 bản .bak (${escape(oldestTime)} · ${escape(oldestSize)}). Lưu lần này sẽ <strong>ghi đè mất bản gốc ban đầu</strong>.</span>
+        </div>
+      `;
+    } else if (!isEmpty && backupLimit && backups.length >= backupLimit) {
+      footerSafetyHtml = `
+        <div class="bak-info-line" role="status">
+          <span aria-hidden="true">🛡</span>
+          <span><strong>Xoay vòng ${backupLimit} bản:</strong> Đang giữ ${backups.length}/${backupLimit} bản — lưu lần này tạo bản mới và xoá bản cũ nhất (${escape(oldestTime)}).</span>
+        </div>
+      `;
+    }
+
     return `
       <div class="ocr-topbar">
         <div class="ocr-topbar-row">
@@ -955,10 +1009,7 @@ if (typeof document !== 'undefined') {
       </div>
 
       <footer class="commit-footer">
-        <div class="bak-safety-line">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
-          <span>Tự động tạo bản sao lưu <span class="bak-code">.bak</span> trước khi ghi đè file phụ đề</span>
-        </div>
+        ${footerSafetyHtml}
         <div class="commit-actions-row">
           ${footerLeftHtml}
           <div class="commit-right-group">
@@ -1001,6 +1052,77 @@ if (typeof document !== 'undefined') {
       ? `<strong>Trạng thái hiện tại:</strong> Đã ghi nhận ${loggedEntries.length} mục sửa trong cache JSON cho phiên trước.`
       : '<strong>Trạng thái hiện tại:</strong> Bản phụ đề đã sạch và lưu xong. Chưa có log từng cue được lưu lại trong cache JSON cho phiên trước (chỉ có khi commit từ trình duyệt OCR có ghi nhật ký).';
 
+    const totalBakBytes = backups.reduce((sum, item) => sum + (Number(item.sizeBytes) || 0), 0);
+    const dupBackups = backups.filter((item) => item.isDuplicate);
+    const dupBytes = dupBackups.reduce((sum, item) => sum + (Number(item.sizeBytes) || 0), 0);
+    const cap = backupLimit || 3;
+    const bakRowsHtml = backups.length
+      ? backups.map((backup, index) => {
+          const timeText = formatBackupTime(backup.createdAt);
+          let tagHtml = `<span class="bak-tag">${escape(formatBackupSource(backup.source))}</span>`;
+          if (backup.isDuplicate) {
+            const refIdx = backup.duplicateOf ? backups.findIndex((b) => b.fileName === backup.duplicateOf) : -1;
+            const dupLabel = refIdx >= 0 ? `Trùng bản #${refIdx + 1}` : 'Trùng nội dung';
+            tagHtml = `<span class="bak-tag dup">${escape(dupLabel)}</span>`;
+          } else if (backup.isLegacy || (index === backups.length - 1 && backups.length > 1)) {
+            tagHtml = '<span class="bak-tag orig">Bản gốc đầu tiên</span>';
+          }
+          const hashPart = backup.sha256Prefix ? ` · sha256:${escape(String(backup.sha256Prefix).slice(0, 6))}…` : '';
+          const dupNote = backup.isDuplicate ? ' (giống hệt)' : '';
+          return `
+            <div class="bak-row${backup.isDuplicate ? ' is-dup' : ''}">
+              <div class="bak-row-info">
+                <div class="bak-row-top">
+                  <span class="bak-time">${escape(timeText)}</span>
+                  ${tagHtml}
+                </div>
+                <div class="bak-row-sub">${escape(formatBytes(backup.sizeBytes))} · ${fmtCount(backup.cueCount)} cue${hashPart}${dupNote}</div>
+              </div>
+              <div class="bak-row-actions">
+                <button type="button" class="sub-btn" data-backup-restore="${index}" ${busy ? 'disabled' : ''}>Khôi phục</button>
+                <button type="button" class="btn-danger-ghost" data-backup-delete="${index}" ${busy ? 'disabled' : ''}>Xoá</button>
+              </div>
+            </div>
+          `;
+        }).join('')
+      : '<div class="bak-empty">Chưa có bản sao lưu (.bak) nào cho video này.</div>';
+
+    let bakConfirmHtml = '';
+    if (pendingBackupAction) {
+      const act = pendingBackupAction;
+      const targetBak = Number.isInteger(act.index) ? backups[act.index] : null;
+      let confirmBody = '';
+      let confirmBtnText = 'Xác nhận';
+      let confirmBtnCls = 'sub-btn sub-btn-danger';
+      let barCls = 'bak-confirm-bar';
+      if (act.kind === 'clear') {
+        confirmBody = `Xoá toàn bộ <strong>${backups.length} bản .bak</strong>?<div class="bak-confirm-bullets">• Giải phóng: <strong>${escape(formatBytes(totalBakBytes))}</strong><br/>• File phụ đề hiện tại (<strong>${fmtCount(origCount)} cue</strong>) được giữ nguyên</div>`;
+        confirmBtnText = `🗑 Xoá ${backups.length} bản`;
+      } else if (act.kind === 'dedup') {
+        confirmBody = `Xoá <strong>${dupBackups.length} bản trùng nội dung</strong> (giải phóng <strong>${escape(formatBytes(dupBytes))}</strong>)? Bản mới nhất vẫn giữ nguyên.`;
+        confirmBtnText = `Gộp ${dupBackups.length} bản trùng`;
+      } else if (act.kind === 'delete' && targetBak) {
+        confirmBody = `Xoá bản sao lưu <strong>${escape(formatBackupTime(targetBak.createdAt))}</strong> (giải phóng <strong>${escape(formatBytes(targetBak.sizeBytes))}</strong>)? File phụ đề hiện tại (<strong>${fmtCount(origCount)} cue</strong>) được giữ nguyên.`;
+        confirmBtnText = 'Xoá 1 bản';
+      } else if (act.kind === 'restore' && targetBak) {
+        barCls = 'bak-confirm-bar is-restore';
+        confirmBtnCls = 'sub-btn sub-btn-primary';
+        confirmBody = `Khôi phục bản <strong>${escape(formatBackupTime(targetBak.createdAt))}</strong> (${fmtCount(targetBak.cueCount)} cue)? Phụ đề hiện tại sẽ được sao lưu an toàn trước khi ghi đè.`;
+        confirmBtnText = 'Khôi phục';
+      }
+      if (confirmBody) {
+        bakConfirmHtml = `
+          <div class="${barCls}" role="region" aria-label="Xác nhận thao tác bản sao lưu">
+            <div class="bak-confirm-text">${confirmBody}</div>
+            <div class="bak-confirm-actions">
+              <button type="button" class="sub-btn" data-backup-confirm-cancel ${busy ? 'disabled' : ''}>Huỷ</button>
+              <button type="button" class="${confirmBtnCls}" data-backup-confirm-exec ${busy ? 'disabled' : ''}>${confirmBtnText}</button>
+            </div>
+          </div>
+        `;
+      }
+    }
+
     return `
       <div class="ocr-topbar">
         <div class="ocr-topbar-row">
@@ -1020,6 +1142,21 @@ if (typeof document !== 'undefined') {
       ${message ? `<div class="ocr-review-notice" style="margin:10px 16px 0;" role="status">${escape(message)}</div>` : ''}
 
       <div class="detail-body">
+        <section class="bak-panel">
+          <div class="bak-panel-head">
+            <div class="bak-panel-title-wrap">
+              <span class="bak-panel-title">Bản sao lưu cục bộ (.bak)</span>
+              <span class="bak-count-pill">${backups.length}/${cap} · ${escape(formatBytes(totalBakBytes))}</span>
+              ${dupBackups.length ? `<span class="bak-dup-pill">${dupBackups.length} bản trùng nội dung</span>` : ''}
+            </div>
+            <div class="bak-head-actions">
+              ${dupBackups.length ? `<button type="button" class="sub-btn sub-btn-amber" data-backup-dedup ${busy ? 'disabled' : ''}>Gộp bản trùng</button>` : ''}
+              <button type="button" class="btn-danger-ghost" data-backup-clear ${!backups.length || busy ? 'disabled' : ''}>Dọn .bak</button>
+            </div>
+          </div>
+          <div class="bak-list">${bakRowsHtml}</div>
+          ${bakConfirmHtml}
+        </section>
         <div class="stats-row">
           <span class="stat-chip"><strong>${stats.applied}</strong> Đề xuất đã áp dụng</span>
           <span class="stat-chip"><strong>${stats.merged}</strong> Gộp trùng</span>
@@ -1169,13 +1306,11 @@ if (typeof document !== 'undefined') {
       saveError = '';
       previewFilter = 'all';
       previewSearch = '';
+      const savedFile = fileName;
+      const title = bundle?.title || savedFile;
       window.closeOcrReview();
       if (typeof loadState === 'function') await loadState();
-      const hint = document.getElementById('activityHint');
-      if (hint) {
-        hint.classList.remove('hidden');
-        hint.textContent = `Đã lưu ${result.cueCount} cue · ${result.changedCount ?? changes.length} thay đổi · Backup: ${result.backupFileName || result.backupPath}`;
-      }
+      window.showSaveResultBanner?.(savedFile, title, result);
     } catch (error) {
       busy = false;
       saveError = String(error?.message || error || 'Không rõ nguyên nhân');
@@ -1191,6 +1326,7 @@ if (typeof document !== 'undefined') {
     panel.classList.add('hidden');
     fileName = null;
     bundle = null;
+    pendingBackupAction = null;
     evidenceCache.clear();
     opener?.focus?.();
   };
@@ -1211,6 +1347,9 @@ if (typeof document !== 'undefined') {
     previewSearch = '';
     saveError = '';
     evidenceCache.clear();
+    backups = [];
+    backupLimit = null;
+    pendingBackupAction = null;
     focusActivity(true);
     panel.classList.remove('hidden');
     render();
@@ -1219,12 +1358,73 @@ if (typeof document !== 'undefined') {
       if (fileName !== name) return;
       bundle = snapshot.bundle;
       token = snapshot.token;
+      backups = (await invoke('list_subtitle_backups', { fileName: name })) || [];
+      const dashboard = await invoke('get_dashboard_state');
+      if (fileName !== name) return;
+      backupLimit = dashboard?.config?.maxSubtitleBackups || 3;
     } catch (error) {
       if (fileName !== name) return;
       message = `Lỗi tải dữ liệu: ${error}`;
     }
     render();
   };
+
+  panel.addEventListener('click', async (event) => {
+    const cancelBtn = event.target.closest('[data-backup-confirm-cancel]');
+    if (cancelBtn && !busy) {
+      pendingBackupAction = null;
+      render();
+      return;
+    }
+    const execBtn = event.target.closest('[data-backup-confirm-exec]');
+    if (execBtn && !busy && pendingBackupAction) {
+      const act = pendingBackupAction;
+      const targetBak = Number.isInteger(act.index) ? backups[act.index] : null;
+      pendingBackupAction = null;
+      busy = true;
+      try {
+        if (act.kind === 'clear') {
+          await invoke('clear_subtitle_backups', { fileName });
+        } else if (act.kind === 'dedup') {
+          await invoke('dedup_subtitle_backups', { fileName });
+        } else if (act.kind === 'restore' && targetBak) {
+          await invoke('restore_subtitle_backup', { fileName, backupName: targetBak.fileName });
+        } else if (act.kind === 'delete' && targetBak) {
+          await invoke('delete_subtitle_backup', { fileName, backupName: targetBak.fileName });
+        }
+        backups = (await invoke('list_subtitle_backups', { fileName })) || [];
+        if (act.kind === 'restore') {
+          const snapshot = await invoke('get_queue_snapshot', { fileName });
+          bundle = snapshot.bundle;
+          token = snapshot.token;
+          message = 'Đã khôi phục bản sao lưu.';
+        } else if (act.kind === 'dedup') {
+          message = 'Đã gộp các bản sao lưu trùng nội dung.';
+        } else {
+          message = 'Đã dọn bản sao lưu.';
+        }
+        if (typeof loadState === 'function') await loadState();
+      } catch (error) {
+        message = `Không thực hiện được: ${error}`;
+      } finally {
+        busy = false;
+        render();
+      }
+      return;
+    }
+    const button = event.target.closest('[data-backup-clear], [data-backup-dedup], [data-backup-delete], [data-backup-restore]');
+    if (!button || busy) return;
+    if (button.hasAttribute('data-backup-clear')) {
+      pendingBackupAction = { kind: 'clear' };
+    } else if (button.hasAttribute('data-backup-dedup')) {
+      pendingBackupAction = { kind: 'dedup' };
+    } else if (button.hasAttribute('data-backup-restore')) {
+      pendingBackupAction = { kind: 'restore', index: Number(button.getAttribute('data-backup-restore')) };
+    } else if (button.hasAttribute('data-backup-delete')) {
+      pendingBackupAction = { kind: 'delete', index: Number(button.getAttribute('data-backup-delete')) };
+    }
+    render();
+  });
 
   panel.addEventListener('input', (event) => {
     if (event.target.id === 'ocr-edit-text') {

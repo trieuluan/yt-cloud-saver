@@ -617,6 +617,20 @@ async fn cleanup_old_backups(
 }
 
 #[tauri::command]
+async fn dedup_subtitle_backups(
+    state: State<'_, AppState>, file_name: Option<String>,
+) -> Result<subtitle_backup::BackupCleanupResult, String> {
+    subtitle_backup::dedup_subtitle_backups(&state.data_dir, file_name.as_deref())
+}
+
+#[tauri::command]
+async fn clear_all_backups(
+    state: State<'_, AppState>,
+) -> Result<subtitle_backup::BackupCleanupResult, String> {
+    subtitle_backup::clear_all_backups(&state.data_dir)
+}
+
+#[tauri::command]
 async fn open_subtitles_folder(state: State<'_, AppState>) -> Result<(), String> {
     let dir = state.data_dir.join("subtitles");
     let _ = std::fs::create_dir_all(&dir);
@@ -799,6 +813,16 @@ pub fn run() {
                     .permission("mcp-bridge:default"),
             )?;
 
+            #[cfg(debug_assertions)]
+            let data_dir = std::env::var_os("YTCS_DATA_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    app.path()
+                        .app_data_dir()
+                        .unwrap_or_else(|_| std::env::temp_dir().join("yt-cloud-saver-data"))
+                });
+            #[cfg(not(debug_assertions))]
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -919,6 +943,8 @@ pub fn run() {
             clear_subtitle_backups,
             get_backup_storage_stats,
             cleanup_old_backups,
+            dedup_subtitle_backups,
+            clear_all_backups,
             open_subtitles_folder,
             backup_subtitles_cloud,
             restore_subtitles_cloud,

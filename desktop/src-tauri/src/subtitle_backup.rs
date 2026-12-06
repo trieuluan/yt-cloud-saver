@@ -491,6 +491,45 @@ pub fn clear_subtitle_backups(data_dir: &Path, file_name: &str) -> Result<Backup
     delete_all_backups(data_dir, file_name)
 }
 
+/// Delete duplicate backups (same SHA-256 as a newer backup), keeping the newest per hash.
+/// When `file_name` is `None`, deduplicates across every subtitle group (including orphans).
+pub fn dedup_subtitle_backups(data_dir: &Path, file_name: Option<&str>) -> Result<BackupCleanupResult, String> {
+    if let Some(name) = file_name {
+        validate_sub_name(name)?;
+    }
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|e| e.to_string())?;
+    let map = scan_all(&subs_dir(data_dir));
+    let mut dups = Vec::new();
+    match file_name {
+        Some(name) => {
+            if let Some(files) = map.get(name) {
+                for (f, is_dup) in files.iter().zip(duplicate_flags(files)) {
+                    if is_dup {
+                        dups.push(f.clone());
+                    }
+                }
+            }
+        }
+        None => {
+            for files in map.values() {
+                for (f, is_dup) in files.iter().zip(duplicate_flags(files)) {
+                    if is_dup {
+                        dups.push(f.clone());
+                    }
+                }
+            }
+        }
+    }
+    delete_files(&dups)
+}
+
+/// Delete every `.bak*` file in the subtitles directory (including orphans). Never touches `.json`.
+pub fn clear_all_backups(data_dir: &Path) -> Result<BackupCleanupResult, String> {
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|e| e.to_string())?;
+    let all: Vec<BackupFile> = scan_all(&subs_dir(data_dir)).into_values().flatten().collect();
+    delete_files(&all)
+}
+
 /// Caller must hold `QUEUE_DECISIONS_LOCK`.
 pub(crate) fn delete_all_backups(data_dir: &Path, file_name: &str) -> Result<BackupCleanupResult, String> {
     validate_sub_name(file_name)?;
@@ -828,5 +867,43 @@ mod tests {
         fs::remove_file(sb.subs().join("a.json")).unwrap();
         restore_latest_if_missing(&sb.0, "a.json");
         assert_eq!(fs::read_to_string(sb.subs().join("a.json")).unwrap(), body);
+    }
+
+    #[test]
+    fn dedup_removes_duplicates_for_single_file_and_all_files() {
+        let sb = Sandbox::new();
+        let body_a = sb.write("a.json", "dup-a");
+        let body_b = sb.write("b.json", "dup-b");
+        fs::write(sb.subs().join("a.json.bak.20261201-000000"), &body_a).unwrap();
+        fs::write(sb.subs().join("a.json.bak.20261202-000000"), "{\"cues\":[]}").unwrap();
+        fs::write(sb.subs().join("a.json.bak.20261203-000000"), &body_a).unwrap();
+        fs::write(sb.subs().join("b.json.bak.20261201-000000"), &body_b).unwrap();
+        fs::write(sb.subs().join("b.json.bak.20261202-000000"), &body_b).unwrap();
+
+        let single = dedup_subtitle_backups(&sb.0, Some("a.json")).unwrap();
+        assert_eq!((single.deleted, single.freed_bytes), (1, body_a.len() as u64));
+        assert_eq!(list_subtitle_backups(&sb.0, "a.json").unwrap().len(), 2);
+        assert_eq!(list_subtitle_backups(&sb.0, "b.json").unwrap().len(), 2);
+
+        let all = dedup_subtitle_backups(&sb.0, None).unwrap();
+        assert_eq!((all.deleted, all.freed_bytes), (1, body_b.len() as u64));
+        assert_eq!(list_subtitle_backups(&sb.0, "b.json").unwrap().len(), 1);
+        assert!(sb.names().contains(&"a.json".to_string()));
+        assert!(sb.names().contains(&"b.json".to_string()));
+    }
+
+    #[test]
+    fn clear_all_backups_removes_every_bak_and_keeps_json() {
+        let sb = Sandbox::new();
+        let body_a = sb.write("a.json", "x");
+        let body_b = sb.write("b.json", "y");
+        fs::write(sb.subs().join("a.json.bak.20261201-000000"), &body_a).unwrap();
+        fs::write(sb.subs().join("b.json.bak"), &body_b).unwrap();
+        fs::write(sb.subs().join("orphan.json.bak.20261201-000000"), b"orphan").unwrap();
+
+        let res = clear_all_backups(&sb.0).unwrap();
+        assert_eq!(res.deleted, 3);
+        assert_eq!(res.freed_bytes, (body_a.len() + body_b.len() + 6) as u64);
+        assert_eq!(sb.names(), vec!["a.json".to_string(), "b.json".to_string()]);
     }
 }

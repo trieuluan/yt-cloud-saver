@@ -86,9 +86,11 @@ async function interactionCheck() {
   const vm = require('node:vm');
   const fs = require('node:fs');
   const listeners = {};
+  const backupCalls = [];
+  let confirmed = false;
   const classList = { add() {}, remove() {}, toggle() {}, contains: () => true };
   const node = { classList, focus() {}, setAttribute() {}, removeAttribute() {}, firstChild: { textContent: '' }, querySelector: () => node, querySelectorAll: () => [], scrollHeight: 10, clientHeight: 10, dataset: {} };
-  const panel = { ...node, innerHTML: '', addEventListener: (name, handler) => { listeners[name] = handler; } };
+  const panel = { ...node, innerHTML: '', addEventListener: (name, handler) => { (listeners[name] ||= []).push(handler); } };
   const document = { activeElement: node, getElementById: (id) => id === 'ocrReviewPanel' ? panel : node, querySelector: () => node, addEventListener() {} };
   const fixture = {
     title: 'Fixture',
@@ -124,6 +126,14 @@ async function interactionCheck() {
       }
       return { bundle: structuredClone(fixture), decisions: [], token: 'fixture-token', unresolved: 0 };
     }
+    if (command === 'list_subtitle_backups') {
+      return [
+        { fileName: 'fixture.json.bak.20261206-035200', createdAt: '2026-12-06T03:52:00+07:00', source: 'hardsub-ocr', sizeBytes: 632832, cueCount: 1606, sha256Prefix: '9f2a4c112233', isDuplicate: false, duplicateOf: null, isLegacy: false },
+        { fileName: 'fixture.json.bak.20261204-191400', createdAt: '2026-12-04T19:14:00+07:00', source: 'hardsub-ocr', sizeBytes: 632832, cueCount: 1606, sha256Prefix: '9f2a4c112233', isDuplicate: true, duplicateOf: 'fixture.json.bak.20261206-035200', isLegacy: false },
+      ];
+    }
+    if (command === 'get_dashboard_state') return { config: { maxSubtitleBackups: 1 } };
+    if (['restore_subtitle_backup', 'delete_subtitle_backup', 'clear_subtitle_backups', 'dedup_subtitle_backups'].includes(command)) { backupCalls.push(command); return {}; }
     if (command === 'export_subtitle_srt') {
       return '/tmp/Clean Video.srt';
     }
@@ -138,10 +148,10 @@ async function interactionCheck() {
       return { token: 'new-token', backupPath: '/tmp/fixture.json.bak', backupFileName: 'fixture.json.bak.20261206-035200', backupCount: 1, backupSizeBytes: 10, backupDeduped: false, changedCount: 1, cueCount: 1 };
     }
   };
-  const window = {};
+  const window = { confirm: () => confirmed };
   vm.runInNewContext(fs.readFileSync(require.resolve('./ocr-review.js'), 'utf8'), { window, document, invoke, escapeHtml: (value) => String(value), console });
 
-  const click = (dataset, attributes = []) => listeners.click({
+  const click = (dataset, attributes = []) => listeners.click[1]({
     target: {
       matches: () => false,
       closest: () => ({
@@ -188,7 +198,7 @@ async function interactionCheck() {
   assert.match(panel.innerHTML, /Đề xuất sửa theo frame/);
   await click({}, ['data-edit']);
   assert.match(panel.innerHTML, /Đang sửa trực tiếp cue #002/);
-  listeners.submit({
+  listeners.submit[0]({
     target: {
       matches: (selector) => selector === '[data-edit-form]',
       elements: { text: { value: '前面山路太滑了' }, translated: { value: 'trơn lắm' } },
@@ -203,7 +213,8 @@ async function interactionCheck() {
   assert.match(panel.innerHTML, /0 giữ nguyên/);
   assert.equal((panel.innerHTML.match(/data-commit-save/g) || []).length, 1);
   assert.match(panel.innerHTML, /✓ Ghi 2 thay đổi vào file sub/);
-  assert.match(panel.innerHTML, /bak-safety-line/);
+  assert.match(panel.innerHTML, /bak-warn-line/);
+  assert.match(panel.innerHTML, /ghi đè mất bản gốc ban đầu/);
   assert.match(panel.innerHTML, /\.bak/);
   // Preserves YTCL-71 labels & hides zero-count breakdown pills & hides Duyệt tiếp (0)
   assert.match(panel.innerHTML, /Thừa ký tự/);
@@ -225,13 +236,13 @@ async function interactionCheck() {
   assert.match(panel.innerHTML, /<button[^>]*data-undo[^>]*disabled/);
   assert.match(panel.innerHTML, /<button[^>]*disabled[^>]*data-commit-save/);
 
-  deferredCommit.reject(new Error('EACCES: read-only'));
+  deferredCommit.reject(new Error('Backup failed: EACCES: Permission denied'));
   await pendingSave;
   assert.match(panel.innerHTML, /Lưu thất bại/);
-  assert.match(panel.innerHTML, /state-banner error/);
-  assert.match(panel.innerHTML, /Không ghi được file phụ đề/);
-  assert.match(panel.innerHTML, /EACCES: read-only/);
-  assert.match(panel.innerHTML, /File phụ đề gốc chưa bị thay đổi\./);
+  assert.match(panel.innerHTML, /state-banner-err/);
+  assert.match(panel.innerHTML, /Không tạo được bản sao lưu \(\.bak\)/);
+  assert.match(panel.innerHTML, /EACCES: Permission denied/);
+  assert.match(panel.innerHTML, /cue hiện tại chưa bị thay đổi/);
   assert.match(panel.innerHTML, /data-history-open-folder/);
   assert.match(panel.innerHTML, /↻ Thử ghi lại/);
   assert.doesNotMatch(panel.innerHTML, /<button[^>]*disabled[^>]*data-commit-save/);
@@ -280,6 +291,27 @@ async function interactionCheck() {
   // Open read-only History mode for clean OCR subtitle
   await window.openOcrReview('clean.json', { initialState: 'history' });
   assert.match(panel.innerHTML, /Lịch sử sửa/);
+  assert.match(panel.innerHTML, /bak-panel/);
+  assert.match(panel.innerHTML, /1 bản trùng nội dung/);
+  assert.match(panel.innerHTML, /Trùng bản #1/);
+  assert.match(panel.innerHTML, /sha256:9f2a4c…/);
+  for (const [attribute, command] of [
+    ['data-backup-restore', 'restore_subtitle_backup'],
+    ['data-backup-dedup', 'dedup_subtitle_backups'],
+    ['data-backup-delete', 'delete_subtitle_backup'],
+    ['data-backup-clear', 'clear_subtitle_backups'],
+  ]) {
+    const button = { hasAttribute: (name) => name === attribute, getAttribute: () => '0' };
+    await listeners.click[0]({ target: { closest: (sel) => (sel.includes(attribute) ? button : null) } });
+    assert.match(panel.innerHTML, /bak-confirm-bar/);
+    assert(!backupCalls.includes(command));
+    await listeners.click[0]({ target: { closest: (sel) => (sel === '[data-backup-confirm-cancel]' ? {} : null) } });
+    assert.doesNotMatch(panel.innerHTML, /bak-confirm-bar/);
+    assert(!backupCalls.includes(command));
+    await listeners.click[0]({ target: { closest: (sel) => (sel.includes(attribute) ? button : null) } });
+    await listeners.click[0]({ target: { closest: (sel) => (sel === '[data-backup-confirm-exec]' ? {} : null) } });
+    assert(backupCalls.includes(command));
+  }
   assert.match(panel.innerHTML, /Đã sạch/);
   assert.match(panel.innerHTML, /Chế độ chỉ đọc · Bản đã lưu/);
   assert.match(panel.innerHTML, /Quay lại Thư viện/);
