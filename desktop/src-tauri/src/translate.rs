@@ -1155,7 +1155,281 @@ struct CloudWhisperResponse {
     segments: Vec<CloudWhisperSegment>,
     #[serde(default)]
     words: Vec<CloudWhisperWord>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    language: Option<String>,
 }
+
+/// A missing confidence or speech evidence must not be treated as a reliable match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioLanguageDetection {
+    pub language: String,
+    pub confidence: Option<f64>,
+    pub has_speech: bool,
+    /// Both samples lacked transcript text; this does not prove silence.
+    pub both_samples_without_speech: bool,
+}
+
+fn language_sample(duration: f64, retry: bool, is_livestream: bool) -> Option<(f64, f64)> {
+    if !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    let len = if duration < 60.0 {
+        (duration * 0.8).min(25.0)
+    } else {
+        30.0
+    };
+    let start = if is_livestream {
+        duration * if retry { 0.5 } else { 0.3 }
+    } else if duration < 60.0 && !retry {
+        (duration * 0.1).min(3.0)
+    } else {
+        duration * if retry { 0.5 } else { 0.15 }
+    };
+    Some((start, len.min(duration - start)))
+}
+
+fn parse_language_detection(json: &str, stderr: &str) -> Option<AudioLanguageDetection> {
+    let value: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    let valid_language = |s: &str| {
+        let s = s.trim();
+        ((2..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphabetic()))
+            .then(|| s.to_ascii_lowercase())
+    };
+    let mut language = value
+        .pointer("/result/language")
+        .or_else(|| value.get("language"))
+        .and_then(Value::as_str)
+        .and_then(valid_language);
+    let mut confidence = value
+        .pointer("/result/language_probability")
+        .or_else(|| value.get("language_probability"))
+        .and_then(Value::as_f64)
+        .filter(|p| (0.0..=1.0).contains(p));
+    for line in stderr.lines() {
+        let lower = line.to_ascii_lowercase();
+        let Some(pos) = lower.find("auto-detected language:") else {
+            continue;
+        };
+        let rest = line[pos + "auto-detected language:".len()..].trim();
+        let stderr_language = rest.split_whitespace().next().and_then(valid_language);
+        if language.is_none() {
+            language = stderr_language.clone();
+        }
+        if confidence.is_none() && stderr_language == language {
+            confidence = rest
+                .split("(p = ")
+                .nth(1)
+                .and_then(|s| s.split(')').next())
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|p| (0.0..=1.0).contains(p));
+        }
+    }
+    let has_speech = value
+        .get("transcription")
+        .and_then(Value::as_array)
+        .is_some_and(|segments| {
+            segments.iter().any(|s| {
+                s.get("no_speech_prob")
+                    .and_then(Value::as_f64)
+                    .is_none_or(|p| p < 0.6)
+                    && s.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.trim().is_empty())
+            })
+        })
+        || value
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.trim().is_empty());
+    Some(AudioLanguageDetection {
+        language: language?,
+        confidence,
+        has_speech,
+        both_samples_without_speech: false,
+    })
+}
+
+fn has_explicit_no_speech(json: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(json) else { return false };
+    let segments = value.get("transcription").or_else(|| value.get("segments")).and_then(Value::as_array);
+    segments.is_some_and(|segments| !segments.is_empty() && segments.iter().all(|segment| {
+        segment.get("no_speech_prob").and_then(Value::as_f64).is_some_and(|p| (0.6..=1.0).contains(&p))
+    }))
+}
+
+/// Local Whisper probe. `duration_secs` must be the actual video duration.
+/// Returns an uncertain result when Whisper omits confidence or speech evidence.
+pub async fn detect_audio_language_30s(
+    video_path: &Path,
+    duration_secs: f64,
+    is_livestream: bool,
+    data_dir: &Path,
+    bin_dir: &Path,
+    config: &AppConfig,
+) -> Result<Option<AudioLanguageDetection>, String> {
+    let first_sample =
+        language_sample(duration_secs, false, is_livestream).ok_or("Invalid video duration")?;
+    let ffmpeg = find_binary("ffmpeg", bin_dir).ok_or("ffmpeg missing")?;
+    let whisper = find_binary("whisper-cli", bin_dir).or_else(|| find_binary("whisper", bin_dir));
+    let model_name = if config.whisper_model.is_empty() {
+        "small"
+    } else {
+        &config.whisper_model
+    };
+    let model = whisper_model_path(data_dir, model_name);
+    let local = whisper.filter(|_| model.is_file());
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = TempDir(std::env::temp_dir().join(format!("ytcs-language-{}", uuid::Uuid::new_v4())));
+    fs::create_dir(&dir.0).map_err(|e| format!("Cannot create language probe directory: {e}"))?;
+    let mut last: Option<AudioLanguageDetection> = None;
+    let mut missing_speech = 0;
+    let mut speech = None;
+    for (index, (start, len)) in [
+        first_sample,
+        language_sample(duration_secs, true, is_livestream).unwrap(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let wav = dir.0.join(format!("sample-{index}.wav"));
+        let prefix = dir.0.join(format!("result-{index}"));
+        let output = Command::new(&ffmpeg)
+            .args(["-v", "error", "-ss", &start.to_string(), "-i"])
+            .arg(video_path)
+            .args([
+                "-t",
+                &len.to_string(),
+                "-vn",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&wav)
+            .env("PATH", build_env_path(bin_dir))
+            .output()
+            .await
+            .map_err(|e| format!("ffmpeg failed: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "ffmpeg failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let explicit_no_speech;
+        let detection = if let Some(whisper) = &local {
+            let output = Command::new(whisper)
+                .arg("-m")
+                .arg(&model)
+                .args(["-l", "auto", "-f"])
+                .arg(&wav)
+                .arg("-oj")
+                .arg("-of")
+                .arg(&prefix)
+                .env("PATH", build_env_path(bin_dir))
+                .output()
+                .await
+                .map_err(|e| format!("whisper-cli failed: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "whisper-cli failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            let json = fs::read_to_string(prefix.with_extension("json")).unwrap_or_default();
+            explicit_no_speech = has_explicit_no_speech(&json);
+            let evidence: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+            if evidence
+                .get("transcription")
+                .and_then(Value::as_array)
+                .is_none()
+                && evidence.get("text").and_then(Value::as_str).is_none()
+            {
+                None
+            } else {
+                parse_language_detection(&json, &String::from_utf8_lossy(&output.stderr))
+            }
+        } else {
+            let key = config.whisper_cloud_api_key.trim();
+            if key.is_empty() {
+                return Err("Whisper Cloud API Key is required for language detection".into());
+            }
+            let base = if config.whisper_cloud_base_url.trim().is_empty() {
+                "https://api.groq.com/openai/v1"
+            } else {
+                config.whisper_cloud_base_url.trim().trim_end_matches('/')
+            };
+            let cloud_model = if config.whisper_cloud_model.trim().is_empty() {
+                "whisper-large-v3-turbo"
+            } else {
+                config.whisper_cloud_model.trim()
+            };
+            let bytes = fs::read(&wav).map_err(|e| format!("Cannot read audio sample: {e}"))?;
+            let part = reqwest::multipart::Part::bytes(bytes)
+                .file_name("sample.wav")
+                .mime_str("audio/wav")
+                .map_err(|e| e.to_string())?;
+            let form = reqwest::multipart::Form::new()
+                .part("file", part)
+                .text("model", cloud_model.to_string())
+                .text("response_format", "verbose_json");
+            let response = reqwest::Client::new()
+                .post(format!("{base}/audio/transcriptions"))
+                .bearer_auth(key)
+                .multipart(form)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = response.status();
+            let body = response.text().await.map_err(|e| e.to_string())?;
+            if !status.is_success() {
+                return Err(format!("Whisper Cloud HTTP {status}"));
+            }
+            explicit_no_speech = has_explicit_no_speech(&body);
+            parse_language_detection(&body, "")
+        };
+        if explicit_no_speech && detection.as_ref().is_some_and(|d| !d.has_speech) {
+            missing_speech += 1;
+        }
+        if detection.as_ref().is_some_and(|d| d.has_speech) && index == 0 {
+            return Ok(detection);
+        }
+        if let (Some(previous), Some(current)) = (&last, &detection) {
+            if previous.has_speech && current.has_speech && previous.language != current.language {
+                return Ok(None);
+            }
+        }
+        if detection.as_ref().is_some_and(|d| d.has_speech && d.confidence.is_some_and(|p| p >= 0.70)) {
+            return Ok(detection);
+        }
+        if detection.as_ref().is_some_and(|d| d.has_speech) {
+            speech = detection.clone();
+        }
+        if detection.is_some() {
+            last = detection;
+        }
+    }
+    if let Some(detection) = speech {
+        return Ok(Some(detection));
+    }
+    if missing_speech != 2 {
+        return Ok(None);
+    }
+    if let Some(detection) = &mut last {
+        detection.both_samples_without_speech = true;
+    }
+    Ok(last)
+}
+
+
 
 pub async fn test_whisper_cloud_connection(config: &AppConfig) -> Result<String, String> {
     let base = if config.whisper_cloud_base_url.trim().is_empty() {
@@ -5069,8 +5343,10 @@ fn format_srt_time(ms: u64) -> String {
     format!("{h:02}:{m:02}:{s:02},{rem_ms:03}")
 }
 
-pub fn iso639_2_lang_code(target_lang: &str) -> &'static str {
-    match target_lang.trim().to_ascii_lowercase().as_str() {
+pub fn lang_key(language: &str) -> Option<&'static str> {
+    let normalized = language.trim().to_lowercase();
+    let base = normalized.split(['-', '_']).next().unwrap_or("");
+    let code = match base {
         "vietnamese" | "vi" | "vie" | "tiếng việt" | "tieng viet" => "vie",
         "english" | "en" | "eng" => "eng",
         "chinese" | "simplified chinese" | "traditional chinese" | "zh" | "zho" | "chi" => "zho",
@@ -5083,8 +5359,17 @@ pub fn iso639_2_lang_code(target_lang: &str) -> &'static str {
         "indonesian" | "id" | "ind" => "ind",
         "russian" | "ru" | "rus" => "rus",
         "portuguese" | "pt" | "por" => "por",
-        _ => "und",
-    }
+        _ => return None,
+    };
+    Some(code)
+}
+
+pub fn languages_match(a: &str, b: &str) -> bool {
+    lang_key(a).is_some_and(|key| Some(key) == lang_key(b))
+}
+
+pub fn iso639_2_lang_code(target_lang: &str) -> &'static str {
+    lang_key(target_lang).unwrap_or("und")
 }
 
 pub fn normalize_cues_for_mov_text(cues: &[SubtitleCue]) -> Vec<SubtitleCue> {
@@ -5372,6 +5657,41 @@ pub async fn restore_subtitles_from_cloud(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn language_probe_parsing() {
+        use super::parse_language_detection;
+        let result = parse_language_detection(
+            r#"{"result":{"language":"vi"},"transcription":[{"text":"Xin chào"}]}"#,
+            "whisper: auto-detected language: vi (p = 0.95)",
+        )
+        .unwrap();
+        assert_eq!(result.language, "vi");
+        assert_eq!(result.confidence, Some(0.95));
+        assert!(result.has_speech);
+        let result =
+            parse_language_detection("not json", "auto-detected language: en (p = 0.82)").unwrap();
+        assert_eq!(result.language, "en");
+        assert_eq!(result.confidence, Some(0.82));
+        assert!(!result.has_speech);
+        assert!(parse_language_detection("{}", "no language").is_none());
+        let result = parse_language_detection(
+            r#"{"language":"vi","text":"hello"}"#,
+            "auto-detected language: en (p = 0.99)",
+        )
+        .unwrap();
+        assert_eq!(result.confidence, None);
+    }
+
+    #[test]
+    fn language_probe_sampling() {
+        use super::language_sample;
+        assert_eq!(language_sample(120.0, false, false), Some((18.0, 30.0)));
+        assert_eq!(language_sample(120.0, true, false), Some((60.0, 30.0)));
+        assert_eq!(language_sample(120.0, false, true), Some((36.0, 30.0)));
+        assert_eq!(language_sample(10.0, false, false), Some((1.0, 8.0)));
+        assert_eq!(language_sample(0.0, false, false), None);
+        assert_eq!(language_sample(f64::NAN, false, false), None);
+    }
     use super::*;
 
     fn set_queue_decision(

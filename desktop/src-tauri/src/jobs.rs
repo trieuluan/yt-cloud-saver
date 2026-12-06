@@ -3,7 +3,7 @@ use crate::tools::{
     build_env_path, find_binary, scan_remote_videos, scan_subtitle_video_ids, verify_remote_ready,
     CloudFileInfo,
 };
-use crate::translate::{classify_track_error, iso639_2_lang_code, translate_video_subtitles, write_srt_file, TrackError, TranslateEvent};
+use crate::translate::{classify_track_error, iso639_2_lang_code, languages_match, translate_video_subtitles, write_srt_file, TrackError, TranslateEvent};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -538,6 +538,37 @@ fn execution_config(job: &Job, current: &AppConfig) -> AppConfig {
     cfg
 }
 
+#[derive(Default, Deserialize)]
+struct DownloadInfo {
+    #[serde(default)]
+    subtitles: Option<HashMap<String, serde_json::Value>>,
+    duration: Option<f64>,
+    #[serde(default)]
+    is_live: Option<bool>,
+    live_status: Option<String>,
+}
+
+impl DownloadInfo {
+    fn has_target_subtitles(&self, target: &str) -> bool {
+        self.subtitles.iter().flat_map(|subtitles| subtitles.iter()).any(|(lang, tracks)| {
+            tracks.as_array().is_some_and(|tracks| !tracks.is_empty()) && languages_match(lang, target)
+        })
+    }
+}
+
+fn take_download_info(dir: &Path) -> Option<DownloadInfo> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut info = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with(".info.json")) {
+            info = fs::read(&path).ok().and_then(|data| serde_json::from_slice(&data).ok());
+            let _ = fs::remove_file(path);
+        }
+    }
+    info
+}
+
 #[derive(Default)]
 struct SubtitleProbe {
     target_softsub: bool,
@@ -550,12 +581,9 @@ trait LanguageProbe {
     fn probe(&self, video: &Path, target: &str) -> SubtitleProbe;
 }
 
-struct UncertainLanguageProbe;
-
-impl LanguageProbe for UncertainLanguageProbe {
+impl LanguageProbe for SubtitleProbe {
     fn probe(&self, _video: &Path, _target: &str) -> SubtitleProbe {
-        // ponytail: detection unavailable; implement verified audio and OCR probes before skipping.
-        SubtitleProbe::default()
+        SubtitleProbe { target_softsub: self.target_softsub, audio: self.audio.clone(), no_speech: self.no_speech, foreign_hardsub: self.foreign_hardsub }
     }
 }
 
@@ -567,7 +595,7 @@ fn should_skip_subtitles(mode: SubtitleEmbedMode, probe: &impl LanguageProbe, vi
             let result = probe.probe(video, target);
             result.target_softsub || (result.foreign_hardsub == Some(false)
                 && (result.no_speech || result.audio.as_ref().is_some_and(|(lang, confidence)|
-                    lang.eq_ignore_ascii_case(target) && *confidence >= 0.70)))
+                    languages_match(lang, target) && *confidence >= 0.70)))
         }
     }
 }
@@ -588,8 +616,8 @@ async fn mux_subtitles(ffmpeg: &Path, video: &Path, srt: &Path, output: &Path, t
     let streams = subtitle_streams(ffmpeg, video).await?;
     let code = iso639_2_lang_code(target);
     let index = streams.len();
-    let same = streams.iter().any(|(lang, _)| lang == code);
-    let has_default = streams.iter().any(|(lang, default)| lang == code && *default);
+    let same = streams.iter().any(|(lang, _)| languages_match(lang, target));
+    let has_default = streams.iter().any(|(lang, default)| languages_match(lang, target) && *default);
     let mut cmd = Command::new(ffmpeg);
     cmd.arg("-y").arg("-i").arg(video).arg("-i").arg(srt)
         .args(["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map", "1:s:0", "-c", "copy", "-c:s", "mov_text"])
@@ -614,7 +642,7 @@ mod subtitle_mode_tests {
             }
         }
         let video = Path::new("unused.mp4");
-        let decide = |mode, p| should_skip_subtitles(mode, &MockProbe(p), video, "vi");
+        let decide = |mode, p| should_skip_subtitles(mode, &MockProbe(p), video, "Vietnamese");
         let audio = |lang: &str, confidence, hard| SubtitleProbe { audio: Some((lang.into(), confidence)), foreign_hardsub: hard, ..Default::default() };
         assert!(decide(SubtitleEmbedMode::Auto, audio("vi", 0.95, Some(false))));
         assert!(!decide(SubtitleEmbedMode::Auto, audio("zh", 0.92, Some(true))));
@@ -629,7 +657,38 @@ mod subtitle_mode_tests {
         assert!(!decide(SubtitleEmbedMode::Auto, audio("vi", 0.69, Some(false))));
         assert!(!decide(SubtitleEmbedMode::Auto, audio("vi", 0.95, None)));
         assert!(!decide(SubtitleEmbedMode::Auto, SubtitleProbe { no_speech: true, foreign_hardsub: Some(true), ..Default::default() }));
-        assert!(!should_skip_subtitles(SubtitleEmbedMode::Auto, &UncertainLanguageProbe, video, "vi"));
+        assert!(!should_skip_subtitles(SubtitleEmbedMode::Auto, &SubtitleProbe::default(), video, "vi"));
+    }
+
+    #[test]
+    fn language_names_codes_and_tags_match_in_decisions_and_info() {
+        let video = Path::new("unused.mp4");
+        for target in ["Vietnamese", "vi", "vie", "Tiếng Việt"] {
+            for source in ["vi", "vi-VN", "vie", "vietnamese"] {
+                assert!(languages_match(source, target), "{source} {target}");
+                let probe = SubtitleProbe { audio: Some((source.into(), 0.95)), foreign_hardsub: Some(false), ..Default::default() };
+                assert!(should_skip_subtitles(SubtitleEmbedMode::Auto, &probe, video, target));
+                let info: DownloadInfo = serde_json::from_value(serde_json::json!({"subtitles": {source: [{}]}})).unwrap();
+                assert!(info.has_target_subtitles(target), "{source} {target}");
+            }
+        }
+        for source in ["zh", "en", "und", "mystery"] {
+            assert!(!languages_match(source, "Vietnamese"));
+            assert!(!should_skip_subtitles(SubtitleEmbedMode::Auto, &SubtitleProbe { audio: Some((source.into(), 0.95)), foreign_hardsub: Some(false), ..Default::default() }, video, "Vietnamese"));
+        }
+        assert!(!languages_match("mystery", "mystery"));
+        assert!(!languages_match("und", "und"));
+        for source in ["chinese", "simplified chinese", "traditional chinese", "zh", "zh-Hans", "zh-CN", "zho", "chi"] {
+            assert!(languages_match(source, "Chinese"), "{source}");
+        }
+    }
+
+    #[test]
+    fn manual_subtitles_only_from_info() {
+        let info: DownloadInfo = serde_json::from_str(r#"{"subtitles":{"vi-VN":[{}]},"automatic_captions":{"en":[{}]},"language":"en","duration":90,"is_live":false}"#).unwrap();
+        assert!(info.has_target_subtitles("vi"));
+        assert!(!info.has_target_subtitles("en"));
+        assert_eq!(info.duration, Some(90.0));
     }
 
     #[tokio::test]
@@ -2562,7 +2621,9 @@ impl JobManager {
         verify_remote_ready(&self.bin_dir, &job.remote).await?;
         let retained = if config.keep_local { job.file_name.as_ref().map(|name| job_dir.join(name)).filter(|p| p.is_file()) } else { None };
         let file_path = match retained { Some(path) => path, None => self.download_video(job, job_dir, &config.cookies_browser).await? };
+        let info = take_download_info(job_dir);
         let mode = config.subtitle_mode;
+        let mut probe = SubtitleProbe::default();
         let mut decision = "skipped_by_mode";
         let mut reason = None;
         if mode != SubtitleEmbedMode::Skip {
@@ -2570,10 +2631,34 @@ impl JobManager {
             if mode == SubtitleEmbedMode::Auto {
                 self.update_job(&job.id, None, None, Some(JobStage::Code("checking_sub_lang")), None, None).await;
             }
-            let skip = should_skip_subtitles(mode, &UncertainLanguageProbe, &file_path, &config.target_lang);
+            if mode == SubtitleEmbedMode::Auto {
+                probe.target_softsub = info.as_ref().is_some_and(|i| i.has_target_subtitles(&config.target_lang));
+                if !probe.target_softsub {
+                    if let Some(ffmpeg) = ffmpeg.as_ref() {
+                        if let Ok(streams) = subtitle_streams(ffmpeg, &file_path).await {
+                            probe.target_softsub = streams.iter().any(|(lang, _)| languages_match(lang, &config.target_lang));
+                        }
+                    }
+                }
+            }
+            if mode == SubtitleEmbedMode::Auto && !probe.target_softsub {
+                if let Some(duration) = info.as_ref().and_then(|i| i.duration) {
+                    let live = info.as_ref().is_some_and(|i| i.is_live.unwrap_or(false) || i.live_status.as_deref() == Some("was_live"));
+                    if let Ok(Some(audio)) = crate::translate::detect_audio_language_30s(&file_path, duration, live, &self.data_dir, &self.bin_dir, config).await {
+                        probe.no_speech = !audio.has_speech && audio.both_samples_without_speech;
+                        if audio.has_speech {
+                            probe.audio = Some((audio.language, audio.confidence.unwrap_or(0.0) as f32));
+                        }
+                        if probe.no_speech || probe.audio.as_ref().is_some_and(|(lang, confidence)| languages_match(lang, &config.target_lang) && *confidence >= 0.70) {
+                            probe.foreign_hardsub = crate::ocr::pipeline::has_foreign_hardsub(&self.data_dir, &self.bin_dir, config, &file_path, job_dir, &|_| {}).await.ok();
+                        }
+                    }
+                }
+            }
+            let skip = should_skip_subtitles(mode, &probe, &file_path, &config.target_lang);
             if skip {
                 decision = "skipped_same_lang";
-                reason = Some("Target-language subtitle already present".to_string());
+                reason = Some(if probe.target_softsub { "Đã có phụ đề ngôn ngữ đích" } else if probe.no_speech { "Không phát hiện lời nói hoặc hardsub ngoại ngữ" } else { "Audio cùng ngôn ngữ đích, không phát hiện hardsub ngoại ngữ" }.to_string());
                 self.update_job(&job.id, None, None, Some(JobStage::Code("sub_skipped_same_lang")), None, None).await;
             } else {
                 decision = "failed_fallback";
@@ -2596,6 +2681,8 @@ impl JobManager {
             let mut state = self.inner.lock().await;
             if let Some(entry) = state.jobs.iter_mut().find(|j| j.id == job.id && j.status != "cancelled") {
                 entry.subtitle_decision = Some(decision.into()); entry.subtitle_reason = reason;
+                entry.detected_audio_lang = probe.audio.as_ref().map(|(lang, _)| lang.clone());
+                entry.has_foreign_hardsub = probe.foreign_hardsub;
             }
             self.persist_locked(&state.jobs);
         }
@@ -2644,6 +2731,7 @@ impl JobManager {
         let mut args: Vec<String> = vec![
             "--newline".into(),
             "--no-playlist".into(),
+            "--write-info-json".into(),
             "--windows-filenames".into(),
             "-f".into(),
             format_selector(&job.quality).into(),
@@ -2726,7 +2814,7 @@ impl JobManager {
         for entry in entries.flatten() {
             let p = entry.path();
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name.ends_with(".part") || name.ends_with(".ytdl") {
+            if name.ends_with(".part") || name.ends_with(".ytdl") || name.ends_with(".info.json") {
                 continue;
             }
             if name.ends_with(".mp4") {

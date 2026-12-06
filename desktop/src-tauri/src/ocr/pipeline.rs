@@ -17,6 +17,7 @@ pub struct OcrVideoSession {
     /// `(start_sec, len_sec)` — Segment 0 is a fast 180s (3-min) opening chunk on long videos!
     pub segments: Vec<(f64, f64)>,
     pub duration_ms: Option<u64>,
+    pub probe_has_foreign_text: bool,
 }
 
 /// Builds segment slices `(start_sec, duration_sec)`.
@@ -664,6 +665,42 @@ fn list_sorted_jpegs(dir: &Path, prefix: &str) -> Vec<PathBuf> {
     files
 }
 
+// ponytail: Script heuristic cannot identify unaccented Vietnamese; treat it as foreign.
+// Replace with language identification if reliable local language models become available.
+fn foreign_probe_text(text: &str) -> bool {
+    let mut vietnamese = false;
+    let mut letters = false;
+    for c in text.chars() {
+        if matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
+        {
+            return true;
+        }
+        if c.is_alphabetic()
+            && !c.is_ascii_alphabetic()
+            && !matches!(c, '\u{00c0}'..='\u{024f}' | '\u{1e00}'..='\u{1eff}')
+        {
+            return true;
+        }
+        letters |= c.is_alphabetic();
+        vietnamese |= "ăâđêôơưĂÂĐÊÔƠƯàáảãạèéẻẽẹìíỉĩịòóỏõọùúủũụỳýỷỹỵÀÁẢÃẠÈÉẺẼẸÌÍỈĨỊÒÓỎÕỌÙÚỦŨỤ"
+            .contains(c)
+            || matches!(
+                c,
+                '\u{1ea0}'
+                    ..='\u{1ef9}'
+                        | '\u{0300}'
+                        | '\u{0301}'
+                        | '\u{0303}'
+                        | '\u{0309}'
+                        | '\u{0323}'
+                        | '\u{0302}'
+                        | '\u{0306}'
+                        | '\u{031b}'
+            );
+    }
+    letters && !vietnamese
+}
+
 /// Step 1: Downloads lightweight H.264 video stream and runs Fast 12-frame Hardsub Probe.
 /// Returns `Ok(None)` when `ocr_mode == "auto"` and no Hardsub is present so caller falls back to Whisper.
 pub async fn prepare_video_ocr_session<F>(
@@ -679,22 +716,39 @@ pub async fn prepare_video_ocr_session<F>(
 where
     F: Fn(crate::translate::TranslateEvent),
 {
-    let ytdlp =
-        find_binary("yt-dlp", bin_dir).ok_or_else(|| "yt-dlp is not installed".to_string())?;
-    let ffmpeg =
-        find_binary("ffmpeg", bin_dir).ok_or_else(|| "ffmpeg is required for Hardsub Video OCR".to_string())?;
-
-    let video_path = download_lowres_video_for_ocr(
-        &ytdlp,
-        &ffmpeg,
-        bin_dir,
-        config,
-        url,
-        video_id,
-        tmp_dir,
-        on_event,
+    prepare_video_ocr_session_inner(
+        data_dir, bin_dir, config, url, video_id, tmp_dir, force_ocr, on_event, None,
     )
-    .await?;
+    .await
+}
+
+async fn prepare_video_ocr_session_inner<F>(
+    data_dir: &Path,
+    bin_dir: &Path,
+    config: &AppConfig,
+    url: &str,
+    video_id: &str,
+    tmp_dir: &Path,
+    force_ocr: bool,
+    on_event: &F,
+    local_video: Option<&Path>,
+) -> Result<Option<OcrVideoSession>, String>
+where
+    F: Fn(crate::translate::TranslateEvent),
+{
+    let ffmpeg = find_binary("ffmpeg", bin_dir)
+        .ok_or_else(|| "ffmpeg is required for Hardsub Video OCR".to_string())?;
+
+    let video_path = if let Some(path) = local_video {
+        path.to_path_buf()
+    } else {
+        let ytdlp =
+            find_binary("yt-dlp", bin_dir).ok_or_else(|| "yt-dlp is not installed".to_string())?;
+        download_lowres_video_for_ocr(
+            &ytdlp, &ffmpeg, bin_dir, config, url, video_id, tmp_dir, on_event,
+        )
+        .await?
+    };
 
     let probe_meta = Command::new(&ffmpeg)
         .args(["-hide_banner", "-i", &video_path.to_string_lossy()])
@@ -703,6 +757,9 @@ where
         .map_err(|e| format!("ffmpeg probe failed: {e}"))?;
     let meta_stderr = String::from_utf8_lossy(&probe_meta.stderr);
     let (duration_ms, vid_w, vid_h) = parse_ffmpeg_probe_stderr(&meta_stderr);
+    if local_video.is_some() && duration_ms == 0 {
+        return Err("OCR probe could not determine video duration".to_string());
+    }
     let dur_sec = ((duration_ms as f64) / 1000.0).max(8.0);
 
     on_event(crate::translate::TranslateEvent::stage(
@@ -724,7 +781,7 @@ where
         "fps=1/{step_sec:.3},crop=iw:ih*{band_h:.4}:0:ih*{band_y:.4},scale='min(640,iw)':-2"
     );
 
-    let _ = Command::new(&ffmpeg)
+    let probe_output = Command::new(&ffmpeg)
         .args([
             "-y",
             "-ss",
@@ -741,22 +798,34 @@ where
             &probe_dir.join("probe_%03d.jpg").to_string_lossy(),
         ])
         .output()
-        .await;
+        .await
+        .map_err(|e| format!("ffmpeg OCR frame extraction failed: {e}"))?;
+    if !probe_output.status.success() {
+        return Err(format!(
+            "ffmpeg OCR frame extraction failed: {}",
+            String::from_utf8_lossy(&probe_output.stderr)
+        ));
+    }
 
     let probe_files = list_sorted_jpegs(&probe_dir, "probe_");
+    if probe_files.is_empty() {
+        return Err("OCR probe extracted no frames".to_string());
+    }
     let lang_hint = config.whisper_language.clone();
     let d_dir = data_dir.to_path_buf();
 
-    let probe_res =
-        tokio::task::spawn_blocking(move || -> Result<(Option<LockedRoiInfo>, String), String> {
+    let probe_res = tokio::task::spawn_blocking(
+        move || -> Result<(Option<LockedRoiInfo>, String, bool), String> {
             let mut backend = create_ocr_backend(&d_dir, 0.06)?;
             let engine_name = backend.engine_name().to_string();
             let mut hit_ys: Vec<(f32, f32)> = Vec::new();
             let mut text_counts: HashMap<String, usize> = HashMap::new();
             let mut valid_frames = 0usize;
+            let mut foreign_text = false;
 
             for p in &probe_files {
-                let Ok(img) = image::open(p) else { continue };
+                let img =
+                    image::open(p).map_err(|e| format!("OCR probe frame read failed: {e}"))?;
                 let rgb = img.to_rgb8();
                 let (w, h) = rgb.dimensions();
                 let boxes = backend.recognize_image(rgb.as_raw(), w, h, &lang_hint)?;
@@ -771,6 +840,7 @@ where
                         let full_cy = band_y + b.center_y() * band_h;
                         let full_h = b.height * band_h;
                         hit_ys.push((full_cy, full_h));
+                        foreign_text |= foreign_probe_text(&b.text);
                         frame_texts.push(norm);
                     }
                 }
@@ -784,7 +854,7 @@ where
             let distinct_texts = text_counts.len();
             let min_hits = if dur_sec < 20.0 { 1 } else { 2 };
             if valid_frames < min_hits || (valid_frames >= 3 && distinct_texts <= 1) {
-                return Ok((None, engine_name));
+                return Ok((None, engine_name, false));
             }
 
             hit_ys.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -812,18 +882,22 @@ where
                     },
                 }),
                 engine_name,
+                foreign_text,
             ))
-        })
-        .await
-        .map_err(|e| format!("OCR probe task error: {e}"))??;
+        },
+    )
+    .await
+    .map_err(|e| format!("OCR probe task error: {e}"))??;
 
     let _ = fs::remove_dir_all(&probe_dir);
 
-    let (locked_roi, engine_name) = match probe_res {
-        (Some(roi), eng) => (roi, eng),
-        (None, eng) => {
+    let (locked_roi, engine_name, probe_has_foreign_text) = match probe_res {
+        (Some(roi), eng, foreign) => (roi, eng, foreign),
+        (None, eng, _) => {
             if !force_ocr && config.ocr_mode != "ocr_only" {
-                let _ = fs::remove_file(&video_path);
+                if local_video.is_none() {
+                    let _ = fs::remove_file(&video_path);
+                }
                 on_event(crate::translate::TranslateEvent::stage(
                     18,
                     "prepare",
@@ -843,6 +917,7 @@ where
                     },
                 },
                 eng,
+                false,
             )
         }
     };
@@ -854,7 +929,37 @@ where
         locked_roi,
         segments: build_segment_plan(dur_sec),
         duration_ms: (duration_ms > 0).then_some(duration_ms),
+        probe_has_foreign_text,
     }))
+}
+
+/// Probe a local video. Errors must be treated as uncertain by the caller.
+pub async fn has_foreign_hardsub<F>(
+    data_dir: &Path,
+    bin_dir: &Path,
+    config: &AppConfig,
+    video_path: &Path,
+    tmp_dir: &Path,
+    on_event: &F,
+) -> Result<bool, String>
+where
+    F: Fn(crate::translate::TranslateEvent),
+{
+    let mut probe_config = config.clone();
+    probe_config.ocr_mode = "auto".to_string();
+    let session = prepare_video_ocr_session_inner(
+        data_dir,
+        bin_dir,
+        &probe_config,
+        "",
+        "",
+        tmp_dir,
+        false,
+        on_event,
+        Some(video_path),
+    )
+    .await?;
+    Ok(session.is_some_and(|s| s.probe_has_foreign_text))
 }
 
 /// Scans a single `(seg_start_sec, seg_len_sec)` slice using a SINGLE-PASS `ffmpeg` decode
@@ -1155,6 +1260,24 @@ fn add_roi_suggestions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreign_probe_text_classifies_scripts() {
+        for text in [
+            "你好",
+            "こんにちは",
+            "한국어",
+            "Hello world",
+            "Xin chao",
+            "Tiếng Việt 中文",
+            "Привет",
+        ] {
+            assert!(foreign_probe_text(text), "{text}");
+        }
+        for text in ["Xin chào", "Tiếng Việt", "ĐƯỜNG", "Vie\u{323}t", "123 !"] {
+            assert!(!foreign_probe_text(text), "{text}");
+        }
+    }
 
     #[test]
     fn ocr_review_roi_preserves_original_and_short_cue() {
