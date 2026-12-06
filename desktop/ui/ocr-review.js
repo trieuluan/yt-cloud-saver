@@ -42,7 +42,8 @@ const OcrReview = (() => {
     ? [...(bundle.signs || []).map((cue, index) => ({ source: 'sign', index, cue })), ...signCues(bundle.cues || []).map(({ cue, index }) => ({ source: 'proposal', index, cue }))]
     : reviewQueue(bundle.cues || []).map((index) => ({ source: 'ocr', index, cue: bundle.cues[index] }));
   const key = (item) => `${item.source}:${item.index}`;
-  const status = (item, saved) => item.source === 'ocr' ? (item.cue.ocrReview.decision in duplicateLabels ? 'accepted' : item.cue.ocrReview.decision) || saved[key(item)] || 'pending' : saved[key(item)] || (item.source === 'proposal' && item.cue.ocrReview.decision) || 'pending';
+  const isAcceptedDecision = (decision) => decision === 'accepted' || decision === 'manual' || decision in duplicateLabels;
+  const status = (item, saved) => item.source === 'ocr' ? (isAcceptedDecision(item.cue.ocrReview.decision) ? 'accepted' : item.cue.ocrReview.decision) || saved[key(item)] || 'pending' : saved[key(item)] || (item.source === 'proposal' && item.cue.ocrReview.decision) || 'pending';
   const counts = (list, saved) => list.reduce((result, item) => { result[status(item, saved)] += 1; return result; }, { pending: 0, accepted: 0, kept: 0, deferred: 0 });
   const filtered = (list, saved, filter) => list.filter((item) => status(item, saved) === filter);
   const jumpIndex = (value, length) => /^\d+$/.test(String(value)) && Number(value) >= 1 && Number(value) <= length ? Number(value) - 1 : -1;
@@ -78,8 +79,24 @@ const OcrReview = (() => {
     return { beforeHtml, afterHtml, changedChars };
   };
   const resolveViewState = (opts = {}) => (opts?.mode === 'history' || opts?.initialState === 'history' || opts?.initialState === '5') ? 'history' : 'list';
+  const historyCategoryOf = (action) => {
+    if (action === 'manual') return 'manual';
+    if (action === 'merge' || action === 'keep_first' || action === 'keep_second' || action === 'merged') return 'merge';
+    if (action === 'delete' || action === 'deleted') return 'delete';
+    if (action === 'keep' || action === 'kept') return 'keep';
+    return 'trim';
+  };
+  const historyActionLabel = (action, category) => {
+    if (category === 'manual') return 'Sửa tay';
+    if (category === 'merge') return 'Gộp 2 cue';
+    if (category === 'delete') return 'Xoá cue';
+    if (category === 'keep') return 'Giữ nguyên';
+    return action === 'replace' ? 'Sửa theo OCR' : 'Bỏ ký tự thừa';
+  };
   const summarizeHistory = (bundle) => {
     const cues = Array.isArray(bundle?.cues) ? bundle.cues : [];
+    const rawHistory = Array.isArray(bundle?.ocrReviewHistory) ? bundle.ocrReviewHistory : [];
+    const hasDetailedHistory = rawHistory.length > 0;
     const loggedEntries = [];
     const stats = { applied: 0, merged: 0, deleted: 0, manual: 0 };
     cues.forEach((cue, index) => {
@@ -91,14 +108,157 @@ const OcrReview = (() => {
       else if (decision === 'manual') stats.manual += 1;
       loggedEntries.push({ index, cue, decision });
     });
+
+    const entries = [];
+    const keptEntries = [];
+    const touchedAfterIndices = new Set();
+
+    if (hasDetailedHistory) {
+      rawHistory.forEach((h, idx) => {
+        const category = historyCategoryOf(h?.action);
+        const cueIdx = h?.cueIndexAfter ?? h?.cueIndexBefore ?? idx;
+        if (Number.isInteger(h?.cueIndexAfter)) touchedAfterIndices.add(h.cueIndexAfter);
+        const item = {
+          historyKey: `h:${idx}:${cueIdx}`,
+          id: cueIdx + 1,
+          action: h?.action || category,
+          category,
+          actionLabel: historyActionLabel(h?.action, category),
+          source: h?.source || bundle?.source || 'hardsub-ocr',
+          editedAt: h?.editedAt || '',
+          startMs: h?.startMsAfter ?? h?.startMsBefore ?? 0,
+          endMs: h?.endMsAfter ?? h?.endMsBefore ?? 0,
+          originalBefore: h?.originalBefore ?? '',
+          originalAfter: category === 'delete' ? null : (h?.originalAfter ?? ''),
+          translatedBefore: h?.translatedBefore ?? '',
+          translatedAfter: category === 'delete' ? (h?.translatedBefore ?? '') : (h?.translatedAfter ?? h?.translatedBefore ?? ''),
+          mergedFrom: Array.isArray(h?.mergedFrom)
+            ? h.mergedFrom.map((m) => ({
+                id: (m?.cueIndex ?? 0) + 1,
+                startMs: m?.startMs ?? 0,
+                endMs: m?.endMs ?? 0,
+                original: m?.original ?? '',
+                translated: m?.translated ?? '',
+              }))
+            : [],
+          reason: h?.reason || '',
+          hasBeforeText: true,
+        };
+        if (category === 'keep') keptEntries.push(item);
+        else entries.push(item);
+      });
+    } else {
+      cues.forEach((cue, index) => {
+        const decision = cue?.ocrReview?.decision;
+        if (!decision) return;
+        const category = historyCategoryOf(decision);
+        if (category === 'keep') return;
+        touchedAfterIndices.add(index);
+        entries.push({
+          historyKey: `legacy:${index}`,
+          id: index + 1,
+          action: decision,
+          category,
+          actionLabel: historyActionLabel(decision, category),
+          source: bundle?.source || 'hardsub-ocr',
+          editedAt: '',
+          startMs: cue?.startMs ?? 0,
+          endMs: cue?.endMs ?? 0,
+          originalBefore: null,
+          originalAfter: category === 'delete' ? null : (cue?.original || ''),
+          translatedBefore: '',
+          translatedAfter: cue?.translated || '',
+          mergedFrom: [],
+          reason: cue?.ocrReview?.suggestion?.reason || '',
+          hasBeforeText: false,
+        });
+      });
+    }
+
+    const counts = {
+      all: entries.length,
+      trim: entries.filter((e) => e.category === 'trim').length,
+      manual: entries.filter((e) => e.category === 'manual').length,
+      merge: entries.filter((e) => e.category === 'merge').length,
+      delete: entries.filter((e) => e.category === 'delete').length,
+    };
+
+    const unchangedSamples = [];
+    for (const k of keptEntries) {
+      if (unchangedSamples.length >= 10) break;
+      unchangedSamples.push(k);
+    }
+    for (let i = 0; i < cues.length && unchangedSamples.length < 10; i += 1) {
+      if (touchedAfterIndices.has(i)) continue;
+      const cue = cues[i];
+      unchangedSamples.push({
+        historyKey: `keep:${i}`,
+        id: i + 1,
+        action: 'keep',
+        category: 'keep',
+        actionLabel: 'Giữ nguyên',
+        source: bundle?.source || 'hardsub-ocr',
+        editedAt: '',
+        startMs: cue?.startMs ?? 0,
+        endMs: cue?.endMs ?? 0,
+        originalBefore: cue?.original || '',
+        originalAfter: cue?.original || '',
+        translatedBefore: cue?.translated || '',
+        translatedAfter: cue?.translated || '',
+        mergedFrom: [],
+        reason: '',
+        hasBeforeText: true,
+      });
+    }
+
+    const activeChangedCount = entries.filter((e) => e.category !== 'delete').length;
+    const unchangedTotal = Math.max(0, cues.length - activeChangedCount);
+    const latestEditedAt = rawHistory.reduce((latest, item) => {
+      const t = String(item?.editedAt || '');
+      return t > latest ? t : latest;
+    }, '');
+
     return {
       origCount: cues.length,
       sourceLabel: bundle?.source || 'hardsub-ocr',
       loggedEntries,
       stats,
+      hasDetailedHistory,
+      isLegacy: !hasDetailedHistory && entries.length > 0,
+      entries,
+      counts,
+      unchangedTotal,
+      unchangedSamples,
+      latestEditedAt,
     };
   };
-  return { duplicateLabels, isDuplicate, hanCount, safeTrim, differs, canApply, actionable, problemLabel, categoryOf, evidenceStats, matches, bulk, undoEntries, previousDecision, isOcrSource, jobCaches, hasReview, reviewQueue, signCues, originalParts, isProtected, nextPending, firstPending, snapshotState, decisionChanges, items, key, status, counts, filtered, jumpIndex, charDiffHtml, resolveViewState, summarizeHistory };
+  const filterHistoryEntries = (entries, opts = {}) => {
+    const { filter = 'all', query = '', showUnchanged = false, unchangedSamples = [] } = opts;
+    let pool = showUnchanged && filter === 'all' ? [...entries, ...unchangedSamples] : [...entries];
+    if (filter !== 'all') {
+      pool = pool.filter((item) => item.category === filter);
+    }
+    const q = String(query || '').trim().toLowerCase();
+    if (q) {
+      const qNum = q.replace(/^#/, '');
+      pool = pool.filter((item) =>
+        String(item.id).includes(qNum) ||
+        String(item.originalBefore || '').toLowerCase().includes(q) ||
+        String(item.originalAfter || '').toLowerCase().includes(q) ||
+        String(item.translatedBefore || '').toLowerCase().includes(q) ||
+        String(item.translatedAfter || '').toLowerCase().includes(q)
+      );
+    }
+    return pool;
+  };
+  const findHistoryJumpTarget = (entries, rawQuery) => {
+    const digits = String(rawQuery || '').trim().replace(/^#/, '');
+    if (!/^\d+$/.test(digits)) return null;
+    const targetId = Number(digits);
+    const match = entries.find((item) => item.id === targetId || item.mergedFrom?.some((m) => m.id === targetId));
+    return match ? match.historyKey : null;
+  };
+  return { duplicateLabels, isDuplicate, hanCount, safeTrim, differs, canApply, actionable, problemLabel, categoryOf, evidenceStats, matches, bulk, undoEntries, previousDecision, isOcrSource, jobCaches, hasReview, reviewQueue, signCues, originalParts, isProtected, nextPending, firstPending, snapshotState, decisionChanges, items, key, status, counts, filtered, jumpIndex, charDiffHtml, resolveViewState, summarizeHistory, filterHistoryEntries, findHistoryJumpTarget };
 })();
 
 if (typeof module !== 'undefined') module.exports = OcrReview;
@@ -107,6 +267,8 @@ if (typeof document !== 'undefined') {
   const panel = document.getElementById('ocrReviewPanel');
   let fileName, bundle, filter, viewState, currentKey, staged, history, busy, message, opener, zoomTrigger, token;
   let previewFilter = 'all', previewSearch = '', saveError = '', backups = [], backupLimit = null, pendingBackupAction = null;
+  let historyFilter = 'all', historySearch = '', historyJumpInput = '', historyJumpKey = null, historyShowUnchanged = false, historyExpandInitialized = false, historyExpandAll = false, historyRenderCap = 50;
+  const historyExpandedKeys = new Set();
   const formatBytes = (bytes) => {
     const n = Math.max(0, Number(bytes) || 0);
     if (n < 1024) return `${n} B`;
@@ -1020,108 +1182,199 @@ if (typeof document !== 'undefined') {
     `;
   };
 
+  const formatHistorySource = (source) => {
+    const s = String(source || '').toLowerCase();
+    if (s === 'manual') return 'Sửa tay';
+    if (s === 'bulk-trim') return 'Áp dụng hàng loạt';
+    if (s === 'trim' || s === 'ocr-suggestion' || s.includes('ocr')) return 'Đề xuất OCR';
+    return source ? String(source) : 'Đề xuất OCR';
+  };
+
   const renderHistory = () => {
-    const { origCount, sourceLabel, loggedEntries, stats } = OcrReview.summarizeHistory(bundle);
-    const beforeHtml = loggedEntries.length
-      ? loggedEntries.map(({ index, cue, decision }) => `
-          <div class="srt-item">
-            <div class="srt-item-top"><span class="cue-id">#${pad3(index + 1)}</span><span class="mono-time">${shortTime(cue.startMs)} – ${shortTime(cue.endMs)}</span></div>
-            <div class="srt-zh">${escape(cue.original)}</div>
-            <div class="srt-vi">${escape(decision)}</div>
-          </div>
-        `).join('')
-      : `<div class="srt-item">
-           <div class="srt-item-top"><span class="cue-id">Không có diff chi tiết</span><span>—</span></div>
-           <div class="srt-vi">Các lần sửa thủ công hoặc bản sạch sẵn không lưu snapshot từng cue.</div>
-         </div>`;
-
-    const afterHtml = loggedEntries.length
-      ? loggedEntries.map(({ index, cue }) => `
-          <div class="srt-item fixed">
-            <div class="srt-item-top"><span class="cue-id">#${pad3(index + 1)} · Đã lưu</span><span class="mono-time">${shortTime(cue.startMs)} – ${shortTime(cue.endMs)}</span></div>
-            <div class="srt-zh">${escape(cue.original)}</div>
-            <div class="srt-vi">${escape(cue.translated || '')}</div>
-          </div>
-        `).join('')
-      : `<div class="srt-item fixed">
-           <div class="srt-item-top"><span class="cue-id">File .srt hiện hành</span><span>Sẵn sàng xuất</span></div>
-           <div class="srt-zh">Có thể xuất .srt ngay hoặc mở thư mục phụ đề để kiểm tra bản .bak.</div>
-         </div>`;
-
-    const noticeText = loggedEntries.length
-      ? `<strong>Trạng thái hiện tại:</strong> Đã ghi nhận ${loggedEntries.length} mục sửa trong cache JSON cho phiên trước.`
-      : '<strong>Trạng thái hiện tại:</strong> Bản phụ đề đã sạch và lưu xong. Chưa có log từng cue được lưu lại trong cache JSON cho phiên trước (chỉ có khi commit từ trình duyệt OCR có ghi nhật ký).';
-
-    const totalBakBytes = backups.reduce((sum, item) => sum + (Number(item.sizeBytes) || 0), 0);
-    const dupBackups = backups.filter((item) => item.isDuplicate);
-    const dupBytes = dupBackups.reduce((sum, item) => sum + (Number(item.sizeBytes) || 0), 0);
-    const cap = backupLimit || 3;
-    const bakRowsHtml = backups.length
-      ? backups.map((backup, index) => {
-          const timeText = formatBackupTime(backup.createdAt);
-          let tagHtml = `<span class="bak-tag">${escape(formatBackupSource(backup.source))}</span>`;
-          if (backup.isDuplicate) {
-            const refIdx = backup.duplicateOf ? backups.findIndex((b) => b.fileName === backup.duplicateOf) : -1;
-            const dupLabel = refIdx >= 0 ? `Trùng bản #${refIdx + 1}` : 'Trùng nội dung';
-            tagHtml = `<span class="bak-tag dup">${escape(dupLabel)}</span>`;
-          } else if (backup.isLegacy || (index === backups.length - 1 && backups.length > 1)) {
-            tagHtml = '<span class="bak-tag orig">Bản gốc đầu tiên</span>';
-          }
-          const hashPart = backup.sha256Prefix ? ` · sha256:${escape(String(backup.sha256Prefix).slice(0, 6))}…` : '';
-          const dupNote = backup.isDuplicate ? ' (giống hệt)' : '';
-          return `
-            <div class="bak-row${backup.isDuplicate ? ' is-dup' : ''}">
-              <div class="bak-row-info">
-                <div class="bak-row-top">
-                  <span class="bak-time">${escape(timeText)}</span>
-                  ${tagHtml}
-                </div>
-                <div class="bak-row-sub">${escape(formatBytes(backup.sizeBytes))} · ${fmtCount(backup.cueCount)} cue${hashPart}${dupNote}</div>
-              </div>
-              <div class="bak-row-actions">
-                <button type="button" class="sub-btn" data-backup-restore="${index}" ${busy ? 'disabled' : ''}>Khôi phục</button>
-                <button type="button" class="btn-danger-ghost" data-backup-delete="${index}" ${busy ? 'disabled' : ''}>Xoá</button>
-              </div>
-            </div>
-          `;
-        }).join('')
-      : '<div class="bak-empty">Chưa có bản sao lưu (.bak) nào cho video này.</div>';
-
-    let bakConfirmHtml = '';
-    if (pendingBackupAction) {
-      const act = pendingBackupAction;
-      const targetBak = Number.isInteger(act.index) ? backups[act.index] : null;
-      let confirmBody = '';
-      let confirmBtnText = 'Xác nhận';
-      let confirmBtnCls = 'sub-btn sub-btn-danger';
-      let barCls = 'bak-confirm-bar';
-      if (act.kind === 'clear') {
-        confirmBody = `Xoá toàn bộ <strong>${backups.length} bản .bak</strong>?<div class="bak-confirm-bullets">• Giải phóng: <strong>${escape(formatBytes(totalBakBytes))}</strong><br/>• File phụ đề hiện tại (<strong>${fmtCount(origCount)} cue</strong>) được giữ nguyên</div>`;
-        confirmBtnText = `🗑 Xoá ${backups.length} bản`;
-      } else if (act.kind === 'dedup') {
-        confirmBody = `Xoá <strong>${dupBackups.length} bản trùng nội dung</strong> (giải phóng <strong>${escape(formatBytes(dupBytes))}</strong>)? Bản mới nhất vẫn giữ nguyên.`;
-        confirmBtnText = `Gộp ${dupBackups.length} bản trùng`;
-      } else if (act.kind === 'delete' && targetBak) {
-        confirmBody = `Xoá bản sao lưu <strong>${escape(formatBackupTime(targetBak.createdAt))}</strong> (giải phóng <strong>${escape(formatBytes(targetBak.sizeBytes))}</strong>)? File phụ đề hiện tại (<strong>${fmtCount(origCount)} cue</strong>) được giữ nguyên.`;
-        confirmBtnText = 'Xoá 1 bản';
-      } else if (act.kind === 'restore' && targetBak) {
-        barCls = 'bak-confirm-bar is-restore';
-        confirmBtnCls = 'sub-btn sub-btn-primary';
-        confirmBody = `Khôi phục bản <strong>${escape(formatBackupTime(targetBak.createdAt))}</strong> (${fmtCount(targetBak.cueCount)} cue)? Phụ đề hiện tại sẽ được sao lưu an toàn trước khi ghi đè.`;
-        confirmBtnText = 'Khôi phục';
+    const summary = OcrReview.summarizeHistory(bundle);
+    const { origCount, sourceLabel, entries, counts, unchangedTotal, unchangedSamples, latestEditedAt } = summary;
+    if (!historyExpandInitialized) {
+      historyExpandedKeys.clear();
+      if (entries.length > 0 && entries.length <= 5) {
+        historyExpandAll = true;
+        for (const item of entries) historyExpandedKeys.add(item.historyKey);
+      } else {
+        historyExpandAll = false;
       }
-      if (confirmBody) {
-        bakConfirmHtml = `
-          <div class="${barCls}" role="region" aria-label="Xác nhận thao tác bản sao lưu">
-            <div class="bak-confirm-text">${confirmBody}</div>
-            <div class="bak-confirm-actions">
-              <button type="button" class="sub-btn" data-backup-confirm-cancel ${busy ? 'disabled' : ''}>Huỷ</button>
-              <button type="button" class="${confirmBtnCls}" data-backup-confirm-exec ${busy ? 'disabled' : ''}>${confirmBtnText}</button>
-            </div>
-          </div>
-        `;
-      }
+      historyExpandInitialized = true;
     }
+
+    const filteredEntries = OcrReview.filterHistoryEntries(entries, {
+      filter: historyFilter,
+      query: historySearch,
+      showUnchanged: historyShowUnchanged,
+      unchangedSamples,
+    });
+    const visibleEntries = filteredEntries.slice(0, historyRenderCap);
+    const allVisibleOpen = visibleEntries.length > 0 && visibleEntries.every((item) => historyExpandedKeys.has(item.historyKey));
+    const isEmpty = entries.length === 0;
+    const updatedTimeText = latestEditedAt ? formatBackupTime(latestEditedAt) : (backups[0]?.createdAt ? formatBackupTime(backups[0].createdAt) : '—');
+
+    const bannerHtml = summary.isLegacy
+      ? `<div class="state-banner legacy" role="status">
+           <span><strong>Chưa ghi lịch sử chi tiết cho phiên này:</strong> File cũ chưa lưu bản gốc trước khi sửa. Đang liệt kê ${fmtCount(entries.length)} cue từ <code>ocrReview.decision</code>.</span>
+         </div>`
+      : `<div class="state-banner readonly">
+           <span><strong>Chế độ chỉ đọc:</strong> Đối chiếu trực tiếp <strong>Bản gốc</strong> và <strong>Bản hiện tại</strong> theo từng cue.</span>
+           <span class="mono-time">Cập nhật: ${escape(updatedTimeText)}</span>
+         </div>`;
+
+    const toolbarHtml = isEmpty ? '' : `
+      <div class="history-toolbar">
+        <div class="history-toolbar-top">
+          <div class="search-box">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="search" class="search-input" placeholder="Tìm chữ Hán, tiếng Việt hoặc #cue…" value="${escape(historySearch)}" data-history-search />
+          </div>
+          <div class="history-jump-wrap">
+            <input type="text" class="history-jump-input" placeholder="#369" value="${escape(historyJumpInput)}" data-history-jump-input aria-label="Tới số cue" />
+            <button type="button" class="sub-btn sub-btn-sm" data-history-jump-btn>Tới cue</button>
+          </div>
+        </div>
+        <div class="history-filter-chips" role="tablist" aria-label="Lọc theo loại thao tác">
+          <button type="button" class="filter-chip${historyFilter === 'all' ? ' active' : ''}" data-history-filter="all">Tất cả <span class="chip-count">${fmtCount(counts.all)}</span></button>
+          <button type="button" class="filter-chip${historyFilter === 'trim' ? ' active' : ''}" data-history-filter="trim">Bỏ ký tự thừa <span class="chip-count">${fmtCount(counts.trim)}</span></button>
+          <button type="button" class="filter-chip${historyFilter === 'manual' ? ' active' : ''}" data-history-filter="manual">Sửa tay <span class="chip-count">${fmtCount(counts.manual)}</span></button>
+          <button type="button" class="filter-chip${historyFilter === 'merge' ? ' active' : ''}" data-history-filter="merge">Gộp <span class="chip-count">${fmtCount(counts.merge)}</span></button>
+          <button type="button" class="filter-chip${historyFilter === 'delete' ? ' active' : ''}" data-history-filter="delete">Xoá <span class="chip-count">${fmtCount(counts.delete)}</span></button>
+        </div>
+      </div>
+    `;
+
+    const renderHistoryRow = (entry) => {
+      const isOpen = historyExpandedKeys.has(entry.historyKey);
+      const isHighlight = historyJumpKey === entry.historyKey;
+      const diff = entry.hasBeforeText
+        ? OcrReview.charDiffHtml(entry.originalBefore || '', entry.originalAfter || '', escape)
+        : { beforeHtml: '', afterHtml: escape(entry.originalAfter || '') };
+
+      let compactPreview = '';
+      if (entry.category === 'delete') {
+        compactPreview = entry.hasBeforeText
+          ? `<span class="diff-del">${escape(entry.originalBefore)}</span> <span class="c-arrow">→</span> <span class="cue-meta-sub">Đã xoá</span>`
+          : `<span class="cue-meta-sub">Đã xoá khỏi file .srt</span>`;
+      } else if (entry.category === 'keep') {
+        compactPreview = `<span>${escape(entry.originalAfter || '')}</span>`;
+      } else if (!entry.hasBeforeText) {
+        compactPreview = `<span class="cue-meta-sub">Chưa ghi bản gốc</span> <span class="c-arrow">→</span> <span>${escape(entry.originalAfter || '')}</span>`;
+      } else {
+        compactPreview = `${diff.beforeHtml} <span class="c-arrow">→</span> ${diff.afterHtml}`;
+      }
+
+      let beforeDetailHtml = '';
+      if (!entry.hasBeforeText) {
+        beforeDetailHtml = '<span class="cue-meta-sub">Chưa ghi bản gốc trước sửa (file cũ)</span>';
+      } else if (entry.category === 'merge' && entry.mergedFrom.length) {
+        beforeDetailHtml = `<div class="merge-sub">${entry.mergedFrom.map((m) =>
+          `<div class="merge-sub-row"><span class="cue-id">#${m.id}</span><span class="mono-time">${shortTime(m.startMs)} – ${shortTime(m.endMs)}</span><span class="diff-zh">${escape(m.original)}</span></div>`
+        ).join('')}</div>`;
+      } else if (entry.category === 'delete') {
+        beforeDetailHtml = `<span class="diff-zh"><span class="diff-del">${escape(entry.originalBefore)}</span></span>`;
+      } else {
+        beforeDetailHtml = `<span class="diff-zh">${diff.beforeHtml}</span>`;
+      }
+
+      let afterDetailHtml = '';
+      if (entry.category === 'delete') {
+        afterDetailHtml = '<span class="cue-meta-sub">Đã xoá khỏi file .srt (không còn trong bản hiện tại)</span>';
+      } else if (entry.category === 'merge') {
+        afterDetailHtml = `<span class="diff-zh"><span class="diff-add">${escape(entry.originalAfter || '')}</span></span>`;
+      } else {
+        afterDetailHtml = `<span class="diff-zh">${diff.afterHtml}</span>`;
+      }
+
+      const viText = entry.translatedBefore && entry.translatedAfter && entry.translatedBefore !== entry.translatedAfter
+        ? `${entry.translatedBefore} → ${entry.translatedAfter}`
+        : (entry.translatedAfter || entry.translatedBefore || '');
+      const metaParts = [formatHistorySource(entry.source)];
+      if (entry.editedAt) metaParts.push(formatBackupTime(entry.editedAt));
+      if (entry.reason) metaParts.push(entry.reason);
+
+      return `
+        <div class="c-item${isOpen ? ' open' : ''}${isHighlight ? ' is-highlight' : ''}" data-history-key="${escape(entry.historyKey)}">
+          <button type="button" class="c-item-summary" data-history-toggle="${escape(entry.historyKey)}" aria-expanded="${isOpen ? 'true' : 'false'}">
+            <div class="c-item-main">
+              <span class="cue-id">#${entry.id}</span>
+              <span class="mono-time">${shortTime(entry.startMs)} – ${shortTime(entry.endMs)}</span>
+              <span class="act-chip act-${entry.category}">${escape(entry.actionLabel)}</span>
+              <span class="c-inline-preview">${compactPreview}</span>
+            </div>
+            <span class="c-chevron" aria-hidden="true">${isOpen ? '▾' : '▸'}</span>
+          </button>
+          <div class="c-item-detail">
+            ${entry.category === 'keep' ? `
+              <div class="diff-line keep-line">
+                <span class="diff-tag">Giữ nguyên</span>
+                <div><span class="diff-zh">${escape(entry.originalAfter || '')}</span></div>
+              </div>
+            ` : `
+              <div class="diff-line before">
+                <span class="diff-tag">Gốc</span>
+                <div>${beforeDetailHtml}</div>
+              </div>
+              <div class="diff-line ${entry.category === 'delete' ? 'deleted-after' : 'after'}">
+                <span class="diff-tag">${entry.category === 'delete' ? 'Đã xoá' : 'Hiện tại'}</span>
+                <div>${afterDetailHtml}</div>
+              </div>
+            `}
+            <div class="a-card-foot">
+              <span class="cue-vi">${escape(viText)}</span>
+              <span class="cue-meta-sub">${escape(metaParts.join(' · '))}</span>
+            </div>
+          </div>
+        </div>
+      `;
+    };
+
+    let bodyContent = '';
+    if (isEmpty) {
+      bodyContent = `
+        <div class="empty-box">
+          <div class="empty-title">Không có thay đổi nào</div>
+          <div class="empty-desc">Bản phụ đề này đã sạch sẵn (${fmtCount(origCount)} cue giữ nguyên), chưa phát sinh thao tác sửa, xoá hoặc gộp cue nào.</div>
+          <div class="action-group" style="margin-top:4px;">
+            <button type="button" class="sub-btn sub-btn-primary" data-history-export ${busy ? 'disabled' : ''}>↓ Xuất .srt</button>
+            <button type="button" class="btn-ghost" data-history-open-folder ${busy ? 'disabled' : ''}>📁 Mở thư mục sub</button>
+          </div>
+        </div>
+      `;
+    } else if (!filteredEntries.length) {
+      bodyContent = `
+        <div class="empty-box">
+          <div class="empty-title">Không có mục nào khớp bộ lọc</div>
+          <div class="empty-desc">Thử xoá từ khoá tìm kiếm hoặc chọn bộ lọc "Tất cả".</div>
+          <button type="button" class="sub-btn" data-history-reset-filter>Đặt lại bộ lọc</button>
+        </div>
+      `;
+    } else {
+      bodyContent = `
+        <div class="c-list-head">
+          <span class="cue-meta-sub">Bấm vào từng dòng để xem chi tiết Gốc ↔ Hiện tại</span>
+          <button type="button" class="btn-ghost btn-xs" data-history-toggle-all>${allVisibleOpen ? 'Thu gọn tất cả' : 'Mở rộng tất cả'}</button>
+        </div>
+        <div class="c-list">
+          ${visibleEntries.map(renderHistoryRow).join('')}
+        </div>
+        ${filteredEntries.length > visibleEntries.length ? `
+          <div class="history-more-bar">
+            <span class="cue-meta-sub">Đang hiển thị ${fmtCount(visibleEntries.length)}/${fmtCount(filteredEntries.length)} mục khớp bộ lọc</span>
+            <button type="button" class="sub-btn sub-btn-sm" data-history-show-more>Hiển thị thêm</button>
+          </div>
+        ` : ''}
+      `;
+    }
+
+    const unchangedBarHtml = !isEmpty && unchangedTotal > 0 ? `
+      <div class="unchanged-bar">
+        <span><strong>${fmtCount(unchangedTotal)} cue giữ nguyên</strong> (ẩn mặc định để tập trung vào chỗ đã sửa)</span>
+        <button type="button" class="btn-ghost btn-xs" data-history-toggle-unchanged>${historyShowUnchanged ? 'Ẩn cue giữ nguyên' : 'Xem mẫu giữ nguyên'}</button>
+      </div>
+    ` : '';
 
     return `
       <div class="ocr-topbar">
@@ -1135,54 +1388,17 @@ if (typeof document !== 'undefined') {
         </div>
         <div class="video-meta-bar">
           <span class="video-meta-title">${escape(bundle.title || fileName)}</span>
-          <span class="video-meta-count">${origCount} cue · ${escape(sourceLabel)}</span>
+          <span class="video-meta-count">${fmtCount(origCount)} cue · ${escape(sourceLabel)}</span>
         </div>
       </div>
 
       ${message ? `<div class="ocr-review-notice" style="margin:10px 16px 0;" role="status">${escape(message)}</div>` : ''}
 
       <div class="detail-body">
-        <section class="bak-panel">
-          <div class="bak-panel-head">
-            <div class="bak-panel-title-wrap">
-              <span class="bak-panel-title">Bản sao lưu cục bộ (.bak)</span>
-              <span class="bak-count-pill">${backups.length}/${cap} · ${escape(formatBytes(totalBakBytes))}</span>
-              ${dupBackups.length ? `<span class="bak-dup-pill">${dupBackups.length} bản trùng nội dung</span>` : ''}
-            </div>
-            <div class="bak-head-actions">
-              ${dupBackups.length ? `<button type="button" class="sub-btn sub-btn-amber" data-backup-dedup ${busy ? 'disabled' : ''}>Gộp bản trùng</button>` : ''}
-              <button type="button" class="btn-danger-ghost" data-backup-clear ${!backups.length || busy ? 'disabled' : ''}>Dọn .bak</button>
-            </div>
-          </div>
-          <div class="bak-list">${bakRowsHtml}</div>
-          ${bakConfirmHtml}
-        </section>
-        <div class="stats-row">
-          <span class="stat-chip"><strong>${stats.applied}</strong> Đề xuất đã áp dụng</span>
-          <span class="stat-chip"><strong>${stats.merged}</strong> Gộp trùng</span>
-          <span class="stat-chip"><strong>${stats.deleted}</strong> Xoá nhiễu</span>
-          <span class="stat-chip"><strong>${stats.manual}</strong> Sửa tay</span>
-        </div>
-
-        <div class="history-notice">${noticeText}</div>
-
-        <div class="summary-split">
-          <div class="srt-panel">
-            <div class="srt-head">
-              <span>Bản gốc (trước sửa)</span>
-              <span class="video-meta-count">${loggedEntries.length} mục có log</span>
-            </div>
-            <div class="srt-list">${beforeHtml}</div>
-          </div>
-
-          <div class="srt-panel after">
-            <div class="srt-head after">
-              <span>Bản hiện tại (đã lưu)</span>
-              <span class="video-meta-count">${origCount} cue sạch</span>
-            </div>
-            <div class="srt-list">${afterHtml}</div>
-          </div>
-        </div>
+        ${bannerHtml}
+        ${toolbarHtml}
+        ${bodyContent}
+        ${unchangedBarHtml}
       </div>
 
       <div class="action-footer">
@@ -1346,6 +1562,15 @@ if (typeof document !== 'undefined') {
     previewFilter = 'all';
     previewSearch = '';
     saveError = '';
+    historyFilter = 'all';
+    historySearch = '';
+    historyJumpInput = '';
+    historyJumpKey = null;
+    historyShowUnchanged = false;
+    historyExpandInitialized = false;
+    historyExpandAll = false;
+    historyRenderCap = 50;
+    historyExpandedKeys.clear();
     evidenceCache.clear();
     backups = [];
     backupLimit = null;
@@ -1441,6 +1666,19 @@ if (typeof document !== 'undefined') {
         el.focus();
         el.setSelectionRange?.(start, end);
       }
+    } else if (event.target.matches('[data-history-search]')) {
+      const start = event.target.selectionStart;
+      const end = event.target.selectionEnd;
+      historySearch = event.target.value;
+      historyJumpKey = null;
+      render();
+      const el = panel.querySelector('[data-history-search]');
+      if (el) {
+        el.focus();
+        el.setSelectionRange?.(start, end);
+      }
+    } else if (event.target.matches('[data-history-jump-input]')) {
+      historyJumpInput = event.target.value;
     }
   });
 
@@ -1468,10 +1706,34 @@ if (typeof document !== 'undefined') {
     });
   });
 
+  const jumpToHistoryCue = () => {
+    const summary = OcrReview.summarizeHistory(bundle);
+    const allPool = historyShowUnchanged ? [...summary.entries, ...summary.unchangedSamples] : summary.entries;
+    const targetKey = OcrReview.findHistoryJumpTarget(allPool, historyJumpInput);
+    if (!targetKey) {
+      message = historyJumpInput.trim() ? `Không tìm thấy cue ${historyJumpInput.trim()} trong lịch sử.` : '';
+      render();
+      return;
+    }
+    message = '';
+    historyFilter = 'all';
+    historySearch = '';
+    historyJumpKey = targetKey;
+    historyExpandedKeys.add(targetKey);
+    const idx = summary.entries.findIndex((e) => e.historyKey === targetKey);
+    if (idx >= historyRenderCap) historyRenderCap = idx + 20;
+    render();
+    const row = panel.querySelector(`[data-history-key="${targetKey}"]`);
+    row?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+  };
+
   panel.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && event.target.form?.matches('[data-edit-form]')) {
       event.preventDefault();
       event.target.form.requestSubmit();
+    } else if (event.key === 'Enter' && event.target.matches('[data-history-jump-input]')) {
+      event.preventDefault();
+      jumpToHistoryCue();
     }
   });
 
@@ -1509,6 +1771,57 @@ if (typeof document !== 'undefined') {
         message = `Không mở được thư mục sub: ${error}`;
         render();
       }
+      return;
+    }
+    if (button.dataset.historyFilter) {
+      historyFilter = button.dataset.historyFilter;
+      historyJumpKey = null;
+      render();
+      return;
+    }
+    if (button.hasAttribute('data-history-jump-btn')) {
+      jumpToHistoryCue();
+      return;
+    }
+    if (button.dataset.historyToggle) {
+      const k = button.dataset.historyToggle;
+      if (historyExpandedKeys.has(k)) historyExpandedKeys.delete(k);
+      else historyExpandedKeys.add(k);
+      render();
+      return;
+    }
+    if (button.hasAttribute('data-history-toggle-all')) {
+      const summary = OcrReview.summarizeHistory(bundle);
+      const filtered = OcrReview.filterHistoryEntries(summary.entries, {
+        filter: historyFilter,
+        query: historySearch,
+        showUnchanged: historyShowUnchanged,
+        unchangedSamples: summary.unchangedSamples,
+      }).slice(0, historyRenderCap);
+      const allOpen = filtered.length > 0 && filtered.every((item) => historyExpandedKeys.has(item.historyKey));
+      if (allOpen) {
+        for (const item of filtered) historyExpandedKeys.delete(item.historyKey);
+      } else {
+        for (const item of filtered) historyExpandedKeys.add(item.historyKey);
+      }
+      render();
+      return;
+    }
+    if (button.hasAttribute('data-history-toggle-unchanged')) {
+      historyShowUnchanged = !historyShowUnchanged;
+      render();
+      return;
+    }
+    if (button.hasAttribute('data-history-reset-filter')) {
+      historyFilter = 'all';
+      historySearch = '';
+      historyJumpKey = null;
+      render();
+      return;
+    }
+    if (button.hasAttribute('data-history-show-more')) {
+      historyRenderCap += 50;
+      render();
       return;
     }
     if (button.dataset.previewCat && !button.disabled) {

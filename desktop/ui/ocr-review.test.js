@@ -81,6 +81,123 @@ const loggedHistory = OcrReview.summarizeHistory({
 assert.equal(loggedHistory.loggedEntries.length, 2);
 assert.equal(loggedHistory.stats.applied, 1);
 assert.equal(loggedHistory.stats.manual, 1);
+assert.equal(loggedHistory.isLegacy, true);
+assert.equal(loggedHistory.entries.length, 2);
+
+// decision: 'manual' is treated as accepted in status/counts
+assert.equal(OcrReview.status({ source: 'ocr', index: 0, cue: { ocrReview: { decision: 'manual' } } }, {}), 'accepted');
+assert.deepEqual(OcrReview.counts([{ source: 'ocr', index: 0, cue: { ocrReview: { decision: 'manual' } } }], {}), { pending: 0, accepted: 1, kept: 0, deferred: 0 });
+
+// summarizeHistory with ocrReviewHistory (trim, manual, merge, delete, keep)
+const richHistory = OcrReview.summarizeHistory({
+  source: 'hardsub-ocr',
+  cues: [
+    { original: '这是你身为晚辈的礼', translated: 'Lễ nghĩa đâu rồi!', startMs: 1423000, endMs: 1425000 },
+    { original: '你妈就是这么教你的', translated: 'Mẹ dạy thế à?', startMs: 1426800, endMs: 1429300 },
+    { original: '也教你化学，以后叫我王老师就行', translated: 'Dạy hoá nữa', startMs: 18000, endMs: 20800 },
+    { original: ' giữ nguyên ', translated: 'giữ nguyên', startMs: 30000, endMs: 32000 },
+  ],
+  ocrReviewHistory: [
+    {
+      editedAt: '2026-12-06T16:07:00Z',
+      action: 'trim',
+      source: 'trim',
+      cueIndexBefore: 0,
+      cueIndexAfter: 0,
+      startMsBefore: 1423000,
+      endMsBefore: 1425000,
+      startMsAfter: 1423000,
+      endMsAfter: 1425000,
+      originalBefore: '这是你身为晚辈的礼！',
+      originalAfter: '这是你身为晚辈的礼',
+      translatedBefore: 'Lễ nghĩa đâu rồi!',
+      translatedAfter: 'Lễ nghĩa đâu rồi!',
+      mergedFrom: [],
+      reason: 'Chuỗi chính xác lặp trong vùng phụ đề',
+    },
+    {
+      editedAt: '2026-12-06T16:07:00Z',
+      action: 'manual',
+      source: 'manual',
+      cueIndexBefore: 1,
+      cueIndexAfter: 1,
+      startMsBefore: 1426800,
+      endMsBefore: 1429300,
+      startMsAfter: 1426800,
+      endMsAfter: 1429300,
+      originalBefore: '你妈就是这么教你的？—',
+      originalAfter: '你妈就是这么教你的',
+      translatedBefore: 'Mẹ dạy thế?',
+      translatedAfter: 'Mẹ dạy thế à?',
+      mergedFrom: [],
+      reason: null,
+    },
+    {
+      editedAt: '2026-12-06T16:07:00Z',
+      action: 'merge',
+      source: 'duplicate',
+      cueIndexBefore: 3,
+      cueIndexAfter: 2,
+      startMsBefore: 19000,
+      endMsBefore: 20800,
+      startMsAfter: 18000,
+      endMsAfter: 20800,
+      originalBefore: '以后叫我王老师就行',
+      originalAfter: '也教你化学，以后叫我王老师就行',
+      translatedBefore: 'Gọi thầy Vương',
+      translatedAfter: 'Dạy hoá nữa',
+      mergedFrom: [
+        { cueIndex: 2, startMs: 18000, endMs: 19000, original: '也教你化学', translated: 'Dạy hoá' },
+        { cueIndex: 3, startMs: 19000, endMs: 20800, original: '以后叫我王老师就行', translated: 'Gọi thầy Vương' },
+      ],
+      reason: '2 cue trùng lặp',
+    },
+    {
+      editedAt: '2026-12-06T16:07:00Z',
+      action: 'delete',
+      source: 'noise',
+      cueIndexBefore: 4,
+      cueIndexAfter: null,
+      startMsBefore: 5500,
+      endMsBefore: 6000,
+      startMsAfter: null,
+      endMsAfter: null,
+      originalBefore: 'bnic-TUV',
+      originalAfter: null,
+      translatedBefore: 'nhiễu',
+      translatedAfter: null,
+      mergedFrom: [],
+      reason: 'Nhiễu không phải thoại',
+    },
+    {
+      editedAt: '2026-12-06T16:07:00Z',
+      action: 'keep',
+      source: 'trim',
+      cueIndexBefore: 5,
+      cueIndexAfter: 3,
+      startMsBefore: 30000,
+      endMsBefore: 32000,
+      startMsAfter: 30000,
+      endMsAfter: 32000,
+      originalBefore: ' giữ nguyên ',
+      originalAfter: ' giữ nguyên ',
+      translatedBefore: 'giữ nguyên',
+      translatedAfter: 'giữ nguyên',
+      mergedFrom: [],
+      reason: null,
+    },
+  ],
+});
+assert.equal(richHistory.hasDetailedHistory, true);
+assert.equal(richHistory.isLegacy, false);
+assert.deepEqual(richHistory.counts, { all: 4, trim: 1, manual: 1, merge: 1, delete: 1 });
+assert.equal(richHistory.unchangedTotal, 1);
+assert.equal(OcrReview.filterHistoryEntries(richHistory.entries, { filter: 'manual' }).length, 1);
+assert.equal(OcrReview.filterHistoryEntries(richHistory.entries, { query: 'Lễ nghĩa' }).length, 1);
+assert.equal(OcrReview.filterHistoryEntries(richHistory.entries, { query: '#5' }).length, 1);
+assert.equal(OcrReview.filterHistoryEntries(richHistory.entries, { filter: 'all', showUnchanged: true, unchangedSamples: richHistory.unchangedSamples }).length, 5);
+assert.equal(OcrReview.findHistoryJumpTarget(richHistory.entries, '#3'), richHistory.entries[2].historyKey);
+assert.equal(OcrReview.findHistoryJumpTarget(richHistory.entries, '999'), null);
 
 async function interactionCheck() {
   const vm = require('node:vm');
@@ -159,6 +276,15 @@ async function interactionCheck() {
         disabled: false,
         hasAttribute: (name) => attributes.includes(name),
       }),
+    },
+  });
+  const historyInput = (attr, value) => listeners.input[0]({
+    target: {
+      id: '',
+      value,
+      selectionStart: value.length,
+      selectionEnd: value.length,
+      matches: (sel) => sel === attr,
     },
   });
 
@@ -288,30 +414,11 @@ async function interactionCheck() {
   await click({ stage: 'replace' });
   assert.match(panel.innerHTML, /01:04:53\.250 – 01:04:54\.250/);
 
-  // Open read-only History mode for clean OCR subtitle
+  // Open read-only History mode for clean OCR subtitle (empty state)
   await window.openOcrReview('clean.json', { initialState: 'history' });
   assert.match(panel.innerHTML, /Lịch sử sửa/);
-  assert.match(panel.innerHTML, /bak-panel/);
-  assert.match(panel.innerHTML, /1 bản trùng nội dung/);
-  assert.match(panel.innerHTML, /Trùng bản #1/);
-  assert.match(panel.innerHTML, /sha256:9f2a4c…/);
-  for (const [attribute, command] of [
-    ['data-backup-restore', 'restore_subtitle_backup'],
-    ['data-backup-dedup', 'dedup_subtitle_backups'],
-    ['data-backup-delete', 'delete_subtitle_backup'],
-    ['data-backup-clear', 'clear_subtitle_backups'],
-  ]) {
-    const button = { hasAttribute: (name) => name === attribute, getAttribute: () => '0' };
-    await listeners.click[0]({ target: { closest: (sel) => (sel.includes(attribute) ? button : null) } });
-    assert.match(panel.innerHTML, /bak-confirm-bar/);
-    assert(!backupCalls.includes(command));
-    await listeners.click[0]({ target: { closest: (sel) => (sel === '[data-backup-confirm-cancel]' ? {} : null) } });
-    assert.doesNotMatch(panel.innerHTML, /bak-confirm-bar/);
-    assert(!backupCalls.includes(command));
-    await listeners.click[0]({ target: { closest: (sel) => (sel.includes(attribute) ? button : null) } });
-    await listeners.click[0]({ target: { closest: (sel) => (sel === '[data-backup-confirm-exec]' ? {} : null) } });
-    assert(backupCalls.includes(command));
-  }
+  assert.doesNotMatch(panel.innerHTML, /bak-panel/);
+  assert.match(panel.innerHTML, /Không có thay đổi nào/);
   assert.match(panel.innerHTML, /Đã sạch/);
   assert.match(panel.innerHTML, /Chế độ chỉ đọc · Bản đã lưu/);
   assert.match(panel.innerHTML, /Quay lại Thư viện/);
@@ -322,6 +429,73 @@ async function interactionCheck() {
   assert.doesNotMatch(panel.innerHTML, /Quay lại duyệt/);
   await click({}, ['data-history-export']);
   assert.match(panel.innerHTML, /Đã xuất \.srt: \/tmp\/Clean Video\.srt/);
+
+  // History mode with <=5 entries (auto-expanded) + filter + search + jump + toggle
+  fixture.ocrReviewHistory = richHistory.entries.map((e, i) => ({
+    editedAt: '2026-12-06T16:07:00Z',
+    action: e.action,
+    source: e.source,
+    cueIndexBefore: i,
+    cueIndexAfter: e.category === 'delete' ? null : i,
+    startMsBefore: e.startMs,
+    endMsBefore: e.endMs,
+    startMsAfter: e.category === 'delete' ? null : e.startMs,
+    endMsAfter: e.category === 'delete' ? null : e.endMs,
+    originalBefore: e.originalBefore,
+    originalAfter: e.originalAfter,
+    translatedBefore: e.translatedBefore,
+    translatedAfter: e.translatedAfter,
+    mergedFrom: e.mergedFrom.map((m) => ({ ...m, cueIndex: m.id - 1 })),
+    reason: e.reason,
+  }));
+  await window.openOcrReview('fixture.json', { initialState: 'history' });
+  assert.match(panel.innerHTML, /class="c-item open"/);
+  assert.match(panel.innerHTML, /Tất cả <span class="chip-count">4<\/span>/);
+  assert.match(panel.innerHTML, /Bỏ ký tự thừa <span class="chip-count">1<\/span>/);
+  assert.match(panel.innerHTML, /Sửa tay <span class="chip-count">1<\/span>/);
+  assert.match(panel.innerHTML, /Gộp <span class="chip-count">1<\/span>/);
+  assert.match(panel.innerHTML, /Xoá <span class="chip-count">1<\/span>/);
+  await click({ historyFilter: 'manual' });
+  assert.match(panel.innerHTML, /Sửa tay/);
+  assert.doesNotMatch(panel.innerHTML, /bnic-TUV/);
+  await click({}, ['data-history-reset-filter']);
+  historyInput('[data-history-search]', 'bnic-TUV');
+  assert.match(panel.innerHTML, /bnic-TUV/);
+  assert.doesNotMatch(panel.innerHTML, /这是你身为晚辈的礼/);
+  historyInput('[data-history-search]', '');
+  historyInput('[data-history-jump-input]', '#2');
+  await click({}, ['data-history-jump-btn']);
+  assert.match(panel.innerHTML, /is-highlight/);
+  await click({}, ['data-history-toggle-all']);
+  assert.doesNotMatch(panel.innerHTML, /class="c-item open/);
+
+  // History mode with >5 entries (auto-collapsed)
+  fixture.ocrReviewHistory = Array.from({ length: 8 }, (_, i) => ({
+    editedAt: '2026-12-06T16:07:00Z',
+    action: 'trim',
+    source: 'trim',
+    cueIndexBefore: i,
+    cueIndexAfter: i,
+    startMsBefore: 1000 * i,
+    endMsBefore: 1000 * i + 500,
+    startMsAfter: 1000 * i,
+    endMsAfter: 1000 * i + 500,
+    originalBefore: `文本${i}!`,
+    originalAfter: `文本${i}`,
+    translatedBefore: `Dòng ${i}`,
+    translatedAfter: `Dòng ${i}`,
+    mergedFrom: [],
+    reason: 'trim',
+  }));
+  await window.openOcrReview('fixture.json', { initialState: 'history' });
+  assert.doesNotMatch(panel.innerHTML, /class="c-item open/);
+
+  // Legacy file without ocrReviewHistory but with ocrReview.decision
+  delete fixture.ocrReviewHistory;
+  fixture.cues = [{ original: '文本0', translated: 'Dòng 0', startMs: 0, endMs: 500, ocrReview: { decision: 'manual' } }];
+  await window.openOcrReview('fixture.json', { initialState: 'history' });
+  assert.match(panel.innerHTML, /Chưa ghi lịch sử chi tiết cho phiên này/);
+  assert.match(panel.innerHTML, /文本0/);
 
   const css = fs.readFileSync(require.resolve('./styles.css'), 'utf8');
   assert.match(css, /\.ocr-review\s+\.ocr-topbar\s+\.ocr-h1\s*\{[^}]*font-size:\s*14px/);
