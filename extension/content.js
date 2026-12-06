@@ -4,13 +4,54 @@
   const SUB_OVERLAY_ID = 'yt-cloud-saver-subs';
   const SIGN_OVERLAY_ID = 'yt-cloud-saver-signs';
   const ACTIVE_STATUSES = new Set(['queued', 'downloading', 'uploading']);
+  const SUBTITLE_API = globalThis.YTCS_SUBTITLE_MODE || {};
+  const modeCtrl = SUBTITLE_API.createModeController
+    ? SUBTITLE_API.createModeController('auto')
+    : {
+        getDefaultMode: () => 'auto',
+        setDefaultMode: () => 'auto',
+        getActiveMode: () => 'auto',
+        hasUserOverride: () => false,
+        selectMode: () => 'auto',
+        resetOverride: () => {},
+        onVideoChange: () => 'auto',
+        buildSavePayload: (p) => ({ ...p }),
+        consumeForSave: (p) => ({ ...p }),
+      };
+  const MODE_META = SUBTITLE_API.MODE_META || {
+    auto: {
+      value: 'auto',
+      label: 'Tự động',
+      icon: '✨',
+      desc: 'Bỏ qua nếu video đã là tiếng Việt (không có hardsub ngoại ngữ).',
+    },
+    always: {
+      value: 'always',
+      label: 'Luôn gắn',
+      icon: '📝',
+      desc: 'Luôn dịch/OCR và gắn track phụ đề vào MP4.',
+    },
+    skip: {
+      value: 'skip',
+      label: 'Bỏ qua',
+      icon: '⏭',
+      desc: 'Chỉ tải & lưu MP4 gốc, không dịch phụ đề.',
+    },
+  };
 
   let currentJob = null;
   let isSavedInCloud = false;
   let pollTimer = null;
+  let hostEl = null;
+  let splitEl = null;
   let buttonEl = null;
+  let caretEl = null;
   let labelEl = null;
+  let modeTagEl = null;
   let progressEl = null;
+  let chipEl = null;
+  let chipTextEl = null;
+  let chipBtnEl = null;
   let subBtnEl = null;
   let dubBtnEl = null;
 
@@ -159,13 +200,118 @@
 
   const PLAYER_BAR_HOST_ID = 'ytcs-player-bar-host';
   let saveMenuEl = null;
+  let menuModeSectionEl = null;
+  let menuDoneSectionEl = null;
+  let menuAttachAnywayEl = null;
   let removeConfirmArmed = false;
 
-  function closeSaveMenu() {
-    if (saveMenuEl) saveMenuEl.classList.remove('open');
+  function isYouTubeLightTheme() {
+    const html = document.documentElement;
+    const darkAttr = html.getAttribute('dark');
+    if (darkAttr === 'false') return true;
+    if (html.hasAttribute('dark') && darkAttr !== 'false') return false;
+    const bg = window.getComputedStyle(document.body || html).backgroundColor;
+    const m = bg && bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+    if (m) {
+      const lum = (0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3])) / 255;
+      return lum > 0.5;
+    }
+    return false;
+  }
+
+  function syncTheme() {
+    if (!hostEl) return;
+    hostEl.classList.toggle('light', isYouTubeLightTheme());
+  }
+
+  function closeSaveMenu(restoreFocus = false) {
+    if (saveMenuEl) {
+      saveMenuEl.classList.remove('open', 'open-up', 'align-right');
+    }
+    if (caretEl) caretEl.setAttribute('aria-expanded', 'false');
     removeConfirmArmed = false;
     const remBtn = saveMenuEl?.querySelector('[data-act="remove"]');
     if (remBtn) remBtn.textContent = '🗑 Remove from Cloud';
+    if (restoreFocus && caretEl) {
+      caretEl.focus();
+    }
+  }
+
+  function positionSaveMenu() {
+    if (!saveMenuEl || !splitEl) return;
+    saveMenuEl.classList.remove('open-up', 'align-right');
+    const rect = splitEl.getBoundingClientRect();
+    const menuRect = saveMenuEl.getBoundingClientRect();
+    const menuH = menuRect.height || 240;
+    const menuW = menuRect.width || 276;
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const spaceAbove = rect.top;
+    if (spaceBelow < menuH + 12 && spaceAbove > spaceBelow) {
+      saveMenuEl.classList.add('open-up');
+    }
+    if (rect.left + menuW > window.innerWidth - 16 && rect.right - menuW >= 16) {
+      saveMenuEl.classList.add('align-right');
+    }
+  }
+
+  function renderModeMenuOptions() {
+    if (!menuModeSectionEl) return;
+    const defaultMode = modeCtrl.getDefaultMode();
+    const activeMode = modeCtrl.getActiveMode();
+    menuModeSectionEl.querySelectorAll('.mode-opt').forEach((opt) => {
+      const m = opt.dataset.mode;
+      const isSelected = m === activeMode;
+      const isDefault = m === defaultMode;
+      opt.classList.toggle('selected', isSelected);
+      opt.setAttribute('aria-checked', String(isSelected));
+      const badge = opt.querySelector('.badge-default');
+      if (badge) badge.hidden = !isDefault;
+      const check = opt.querySelector('.mode-check');
+      if (check) check.textContent = isSelected ? '✓' : '';
+    });
+  }
+
+  function openSaveMenu(focusFirst = false) {
+    if (!saveMenuEl) return;
+    const isDone = currentJob?.status === 'done' || isSavedInCloud;
+    if (menuModeSectionEl) menuModeSectionEl.hidden = isDone;
+    if (menuDoneSectionEl) menuDoneSectionEl.hidden = !isDone;
+    if (menuAttachAnywayEl) {
+      menuAttachAnywayEl.hidden = currentJob?.subtitleDecision !== 'skipped_same_lang';
+    }
+    renderModeMenuOptions();
+    saveMenuEl.classList.add('open');
+    if (caretEl) caretEl.setAttribute('aria-expanded', 'true');
+    positionSaveMenu();
+    if (focusFirst) {
+      const items = getVisibleMenuItems();
+      const selected = items.find((el) => el.classList.contains('selected')) || items[0];
+      selected?.focus();
+    }
+  }
+
+  function getVisibleMenuItems() {
+    if (!saveMenuEl) return [];
+    const container =
+      menuDoneSectionEl && !menuDoneSectionEl.hidden ? menuDoneSectionEl : menuModeSectionEl;
+    if (!container) return [];
+    return Array.from(container.querySelectorAll('button:not([hidden])'));
+  }
+
+  async function refreshDefaultModeFromConfig() {
+    try {
+      const res = await sendBg('GET_CONFIG');
+      const nextDefault = SUBTITLE_API.resolveDefaultModeFromConfig
+        ? SUBTITLE_API.resolveDefaultModeFromConfig(res)
+        : 'auto';
+      modeCtrl.setDefaultMode(nextDefault);
+      renderModeMenuOptions();
+      if (!currentJob || (!ACTIVE_STATUSES.has(currentJob.status) && currentJob.status !== 'done')) {
+        renderJobState(currentJob);
+      }
+    } catch {
+      // Desktop offline or unreachable — keep fallback "auto"
+    }
   }
 
   function createButtonHost() {
@@ -175,6 +321,7 @@
     host.style.alignItems = 'center';
     host.style.marginLeft = '8px';
     host.style.position = 'relative';
+    hostEl = host;
 
     const shadow = host.attachShadow({ mode: 'closed' });
     shadow.innerHTML = `
@@ -182,45 +329,100 @@
         :host {
           font-family: "Roboto", "Arial", sans-serif;
           position: relative;
-        }
-        button {
-          position: relative;
-          overflow: hidden;
           display: inline-flex;
           align-items: center;
+          flex-wrap: wrap;
           gap: 6px;
+        }
+        .split-wrap {
+          position: relative;
+          display: inline-flex;
+          align-items: center;
+        }
+        .split-save {
+          position: relative;
+          display: inline-flex;
+          align-items: stretch;
           height: 36px;
-          padding: 0 14px;
-          border: none;
           border-radius: 18px;
+          overflow: hidden;
           background: rgba(255, 255, 255, 0.1);
           color: var(--yt-spec-text-primary, #f1f1f1);
-          font-size: 14px;
-          font-weight: 500;
-          line-height: 36px;
-          cursor: pointer;
-          transition: background 0.15s ease, color 0.15s ease;
-          white-space: nowrap;
+          transition: background 140ms cubic-bezier(0.23, 1, 0.32, 1), color 140ms cubic-bezier(0.23, 1, 0.32, 1);
         }
-        html[dark="false"] button,
-        :host(.light) button {
-          background: rgba(0, 0, 0, 0.05);
+        :host(.light) .split-save {
+          background: rgba(0, 0, 0, 0.06);
           color: #0f0f0f;
         }
-        button:hover {
-          background: rgba(255, 255, 255, 0.2);
-        }
-        button[data-state="active"] {
+        .split-save[data-state="active"] {
           background: rgba(62, 166, 255, 0.18);
           color: #3ea6ff;
         }
-        button[data-state="done"] {
+        .split-save[data-state="done"] {
           background: rgba(43, 166, 64, 0.2);
           color: #4ade80;
         }
-        button[data-state="error"] {
+        :host(.light) .split-save[data-state="done"] {
+          background: rgba(22, 163, 74, 0.14);
+          color: #15803d;
+        }
+        .split-save[data-state="error"] {
           background: rgba(255, 78, 69, 0.2);
           color: #ff6b6b;
+        }
+        :host(.light) .split-save[data-state="error"] {
+          background: rgba(220, 38, 38, 0.12);
+          color: #dc2626;
+        }
+        .split-main, .split-caret {
+          border: none;
+          background: transparent;
+          color: inherit;
+          cursor: pointer;
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          font-family: inherit;
+          font-size: 13px;
+          font-weight: 500;
+          padding: 0 12px;
+          min-height: 36px;
+          white-space: nowrap;
+          transition: background 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
+        }
+        .split-main {
+          padding: 0 10px 0 12px;
+        }
+        .split-caret {
+          padding: 0 10px 0 8px;
+          border-left: 1px solid rgba(255, 255, 255, 0.14);
+          font-size: 11px;
+        }
+        :host(.light) .split-caret {
+          border-left-color: rgba(0, 0, 0, 0.12);
+        }
+        .split-main:hover, .split-caret:hover {
+          background: rgba(255, 255, 255, 0.12);
+        }
+        :host(.light) .split-main:hover, :host(.light) .split-caret:hover {
+          background: rgba(0, 0, 0, 0.06);
+        }
+        .split-main:active, .split-caret:active {
+          transform: scale(0.97);
+        }
+        .split-main:focus-visible, .split-caret:focus-visible {
+          outline: 2px solid #3ea6ff;
+          outline-offset: -2px;
+        }
+        .mode-tag {
+          font-size: 10.5px;
+          opacity: 0.85;
+          padding: 1px 6px;
+          border-radius: 999px;
+          background: rgba(255, 255, 255, 0.12);
+        }
+        :host(.light) .mode-tag {
+          background: rgba(0, 0, 0, 0.08);
         }
         .progress {
           position: absolute;
@@ -229,50 +431,181 @@
           height: 3px;
           width: 0%;
           background: #3ea6ff;
-          transition: width 0.25s ease;
+          transition: width 220ms cubic-bezier(0.23, 1, 0.32, 1);
+          pointer-events: none;
         }
         svg {
-          width: 18px;
-          height: 18px;
+          width: 17px;
+          height: 17px;
           flex-shrink: 0;
           fill: currentColor;
         }
         .save-menu {
           position: absolute;
-          bottom: calc(100% + 8px);
-          top: auto;
-          right: 0;
-          width: 215px;
+          top: calc(100% + 8px);
+          bottom: auto;
+          left: 0;
+          width: 276px;
+          max-width: calc(100vw - 32px);
           background: #1b1f29;
           border: 1px solid #2e3444;
           border-radius: 12px;
           padding: 6px;
-          box-shadow: 0 -12px 32px rgba(0, 0, 0, 0.55);
+          box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
           display: none;
           flex-direction: column;
-          gap: 2px;
+          gap: 3px;
           z-index: 9999;
+          transform-origin: top left;
+        }
+        .save-menu.open-up {
+          top: auto;
+          bottom: calc(100% + 8px);
+          transform-origin: bottom left;
+        }
+        .save-menu.align-right {
+          left: auto;
+          right: 0;
+        }
+        :host(.light) .save-menu {
+          background: #ffffff;
+          border-color: #d1d5db;
+          color: #0f0f0f;
+          box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
         }
         .save-menu.open {
           display: flex;
         }
-        .menu-item {
+        .menu-section[hidden] {
+          display: none;
+        }
+        .menu-section {
+          display: flex;
+          flex-direction: column;
+          gap: 3px;
+        }
+        .menu-head {
+          padding: 4px 8px 6px;
+          font-size: 11px;
+          font-weight: 600;
+          color: #9aa3b2;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+        }
+        :host(.light) .menu-head {
+          color: #6b7280;
+        }
+        .mode-opt {
           width: 100%;
-          height: auto;
-          line-height: 1.3;
-          padding: 8px 10px;
+          border: 1px solid transparent;
           border-radius: 8px;
           background: transparent;
           color: #e2e8f0;
+          padding: 8px 9px;
+          text-align: left;
+          cursor: pointer;
+          display: flex;
+          align-items: flex-start;
+          justify-content: space-between;
+          gap: 8px;
+          min-height: 36px;
+          font-family: inherit;
+        }
+        :host(.light) .mode-opt {
+          color: #111827;
+        }
+        .mode-opt:hover {
+          background: #272d3b;
+        }
+        :host(.light) .mode-opt:hover {
+          background: #f3f4f6;
+        }
+        .mode-opt.selected {
+          background: rgba(59, 130, 246, 0.14);
+          border-color: rgba(59, 130, 246, 0.4);
+        }
+        .mode-opt:focus-visible, .menu-item:focus-visible, .btn-inline-override:focus-visible {
+          outline: 2px solid #3ea6ff;
+          outline-offset: 1px;
+        }
+        .mode-opt-title {
+          font-size: 12.5px;
+          font-weight: 600;
+          display: flex;
+          align-items: center;
+          gap: 6px;
+        }
+        .mode-opt-desc {
+          font-size: 11px;
+          color: #9aa3b2;
+          margin-top: 2px;
+          line-height: 1.35;
+        }
+        :host(.light) .mode-opt-desc {
+          color: #6b7280;
+        }
+        .badge-default {
+          font-size: 10px;
+          font-weight: 600;
+          padding: 1px 6px;
+          border-radius: 999px;
+          background: rgba(74, 222, 128, 0.16);
+          color: #4ade80;
+        }
+        .badge-default[hidden] {
+          display: none;
+        }
+        :host(.light) .badge-default {
+          background: rgba(22, 163, 74, 0.12);
+          color: #15803d;
+        }
+        .menu-foot-note {
+          margin-top: 2px;
+          padding: 5px 8px 2px;
+          border-top: 1px solid #2b3140;
+          font-size: 10.5px;
+          color: #9aa3b2;
+        }
+        :host(.light) .menu-foot-note {
+          border-top-color: #e5e7eb;
+          color: #6b7280;
+        }
+        .menu-item {
+          width: 100%;
+          min-height: 32px;
+          line-height: 1.3;
+          padding: 7px 10px;
+          border: none;
+          border-radius: 8px;
+          background: transparent;
+          color: #e2e8f0;
+          font-family: inherit;
           font-size: 12.5px;
           font-weight: 500;
-          justify-content: flex-start;
+          text-align: left;
+          cursor: pointer;
+          display: flex;
+          align-items: center;
+          gap: 6px;
+        }
+        .menu-item[hidden] {
+          display: none;
+        }
+        :host(.light) .menu-item {
+          color: #111827;
         }
         .menu-item:hover {
           background: #272d3b;
         }
+        :host(.light) .menu-item:hover {
+          background: #f3f4f6;
+        }
         .menu-item.danger {
           color: #f87171;
+        }
+        :host(.light) .menu-item.danger {
+          color: #dc2626;
         }
         .menu-item.danger:hover {
           background: rgba(239, 68, 68, 0.15);
@@ -282,36 +615,194 @@
           background: #2b3140;
           margin: 3px 4px;
         }
+        :host(.light) .menu-sep {
+          background: #e5e7eb;
+        }
+        .ext-decision-chip {
+          display: none;
+          flex-wrap: wrap;
+          align-items: center;
+          gap: 8px;
+          padding: 5px 10px;
+          border-radius: 8px;
+          background: rgba(148, 163, 184, 0.12);
+          border: 1px solid rgba(148, 163, 184, 0.25);
+          font-size: 11.5px;
+          color: #cbd5e1;
+          max-width: 100%;
+        }
+        .ext-decision-chip.visible {
+          display: inline-flex;
+        }
+        .ext-decision-chip[data-kind="uncertain"] {
+          background: rgba(245, 158, 11, 0.12);
+          border-color: rgba(245, 158, 11, 0.32);
+          color: #fde68a;
+        }
+        :host(.light) .ext-decision-chip {
+          background: #f3f4f6;
+          border-color: #d1d5db;
+          color: #374151;
+        }
+        :host(.light) .ext-decision-chip[data-kind="uncertain"] {
+          background: rgba(245, 158, 11, 0.12);
+          border-color: rgba(245, 158, 11, 0.4);
+          color: #92400e;
+        }
+        .btn-inline-override {
+          min-height: 28px;
+          padding: 3px 9px;
+          border-radius: 6px;
+          border: 1px solid rgba(59, 130, 246, 0.45);
+          background: rgba(59, 130, 246, 0.16);
+          color: #93c5fd;
+          font-family: inherit;
+          font-size: 11px;
+          font-weight: 600;
+          cursor: pointer;
+          white-space: nowrap;
+        }
+        .btn-inline-override[hidden] {
+          display: none;
+        }
+        :host(.light) .btn-inline-override {
+          background: #eff6ff;
+          color: #1d4ed8;
+          border-color: #93c5fd;
+        }
       </style>
-      <button type="button" class="main-save-btn" data-state="idle" title="Save video to Cloud via local server">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/>
-        </svg>
-        <span class="label">Save to Cloud</span>
-        <span class="progress"></span>
-      </button>
-      <div class="save-menu">
-        <button type="button" class="menu-item" data-act="play">▶ Play from Cloud</button>
-        <button type="button" class="menu-item" data-act="resave">↻ Re-save / Update</button>
-        <div class="menu-sep"></div>
-        <button type="button" class="menu-item danger" data-act="remove">🗑 Remove from Cloud</button>
+      <div class="split-wrap">
+        <div class="split-save" data-state="idle">
+          <button type="button" class="split-main" title="Save video to Cloud via local server">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/>
+            </svg>
+            <span class="label">Save to Cloud</span>
+            <span class="mode-tag">Tự động</span>
+          </button>
+          <button type="button" class="split-caret" aria-label="Chọn chế độ gắn phụ đề" aria-expanded="false" aria-haspopup="menu">▾</button>
+          <span class="progress"></span>
+        </div>
+        <div class="save-menu" role="menu" aria-label="Chế độ gắn phụ đề">
+          <div class="menu-section menu-mode-section">
+            <div class="menu-head">
+              <span>Phụ đề khi lưu MP4</span>
+              <span>Lần bấm này</span>
+            </div>
+            <button type="button" class="mode-opt selected" data-mode="auto" role="menuitemradio" aria-checked="true">
+              <div>
+                <div class="mode-opt-title">${MODE_META.auto.icon} ${MODE_META.auto.label} <span class="badge-default">Mặc định</span></div>
+                <div class="mode-opt-desc">${MODE_META.auto.desc}</div>
+              </div>
+              <span class="mode-check">✓</span>
+            </button>
+            <button type="button" class="mode-opt" data-mode="always" role="menuitemradio" aria-checked="false">
+              <div>
+                <div class="mode-opt-title">${MODE_META.always.icon} ${MODE_META.always.label} <span class="badge-default" hidden>Mặc định</span></div>
+                <div class="mode-opt-desc">${MODE_META.always.desc}</div>
+              </div>
+              <span class="mode-check"></span>
+            </button>
+            <button type="button" class="mode-opt" data-mode="skip" role="menuitemradio" aria-checked="false">
+              <div>
+                <div class="mode-opt-title">${MODE_META.skip.icon} ${MODE_META.skip.label} <span class="badge-default" hidden>Mặc định</span></div>
+                <div class="mode-opt-desc">${MODE_META.skip.desc}</div>
+              </div>
+              <span class="mode-check"></span>
+            </button>
+            <div class="menu-foot-note">Chỉ áp dụng cho lần bấm này · Tự về mặc định ở video sau.</div>
+          </div>
+          <div class="menu-section menu-done-section" hidden>
+            <button type="button" class="menu-item" data-act="play" role="menuitem">▶ Play from Cloud</button>
+            <button type="button" class="menu-item" data-act="attach-anyway" role="menuitem" hidden>↻ Gắn sub anyway</button>
+            <button type="button" class="menu-item" data-act="resave" role="menuitem">↻ Re-save / Update</button>
+            <div class="menu-sep"></div>
+            <button type="button" class="menu-item danger" data-act="remove" role="menuitem">🗑 Remove from Cloud</button>
+          </div>
+        </div>
+      </div>
+      <div class="ext-decision-chip" data-kind="skipped">
+        <span class="chip-text"></span>
+        <button type="button" class="btn-inline-override" hidden>Gắn sub anyway</button>
       </div>
     `;
 
-    buttonEl = shadow.querySelector('.main-save-btn');
+    splitEl = shadow.querySelector('.split-save');
+    buttonEl = shadow.querySelector('.split-main');
+    caretEl = shadow.querySelector('.split-caret');
     labelEl = shadow.querySelector('.label');
+    modeTagEl = shadow.querySelector('.mode-tag');
     progressEl = shadow.querySelector('.progress');
     saveMenuEl = shadow.querySelector('.save-menu');
+    menuModeSectionEl = shadow.querySelector('.menu-mode-section');
+    menuDoneSectionEl = shadow.querySelector('.menu-done-section');
+    menuAttachAnywayEl = shadow.querySelector('[data-act="attach-anyway"]');
+    chipEl = shadow.querySelector('.ext-decision-chip');
+    chipTextEl = shadow.querySelector('.chip-text');
+    chipBtnEl = shadow.querySelector('.btn-inline-override');
+
+    syncTheme();
 
     buttonEl.addEventListener('click', (e) => {
       e.stopPropagation();
       onButtonClick();
     });
+    caretEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (saveMenuEl.classList.contains('open')) {
+        closeSaveMenu(false);
+      } else {
+        openSaveMenu(false);
+      }
+    });
+    chipBtnEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      triggerAttachSubAnyway();
+    });
     saveMenuEl.addEventListener('click', (e) => {
       e.stopPropagation();
+      const modeOpt = e.target.closest('.mode-opt');
+      if (modeOpt) {
+        modeCtrl.selectMode(modeOpt.dataset.mode);
+        renderModeMenuOptions();
+        renderJobState(currentJob);
+        closeSaveMenu(true);
+        return;
+      }
       const item = e.target.closest('.menu-item');
       if (item) onSaveMenuAction(item.dataset.act);
     });
+
+    shadow.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      const target = e.target;
+      const inButton = target === buttonEl || target === caretEl;
+      const menuOpen = saveMenuEl?.classList.contains('open');
+
+      if (e.key === 'Escape' && menuOpen) {
+        e.preventDefault();
+        closeSaveMenu(true);
+        return;
+      }
+      if (inButton && e.key === 'ArrowDown') {
+        e.preventDefault();
+        openSaveMenu(true);
+        return;
+      }
+      if (menuOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End')) {
+        const items = getVisibleMenuItems();
+        if (!items.length) return;
+        e.preventDefault();
+        const curIdx = items.indexOf(shadow.activeElement);
+        let nextIdx = 0;
+        if (e.key === 'ArrowDown') nextIdx = curIdx >= 0 ? (curIdx + 1) % items.length : 0;
+        else if (e.key === 'ArrowUp') nextIdx = curIdx >= 0 ? (curIdx - 1 + items.length) % items.length : items.length - 1;
+        else if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = items.length - 1;
+        items[nextIdx]?.focus();
+      }
+    });
+
     return host;
   }
 
@@ -419,23 +910,49 @@
     updateSubButtons();
   }
 
+  function renderDecisionChip(job) {
+    if (!chipEl || !chipTextEl || !chipBtnEl) return;
+    const info = SUBTITLE_API.getDecisionChipInfo ? SUBTITLE_API.getDecisionChipInfo(job) : null;
+    if (!info) {
+      chipEl.classList.remove('visible');
+      chipBtnEl.hidden = true;
+      return;
+    }
+    chipEl.dataset.kind = info.kind;
+    chipTextEl.textContent = info.message;
+    chipBtnEl.hidden = !info.showAttachAnyway;
+    chipBtnEl.disabled = false;
+    chipBtnEl.textContent = 'Gắn sub anyway';
+    chipEl.classList.add('visible');
+  }
+
   function renderJobState(job) {
-    if (!buttonEl || !labelEl || !progressEl) return;
+    if (!splitEl || !buttonEl || !labelEl || !progressEl) return;
+    const activeMode = modeCtrl.getActiveMode();
+    const activeModeLabel = MODE_META[activeMode]?.label || 'Tự động';
 
     if (!job) {
-      buttonEl.dataset.state = 'idle';
-      buttonEl.title = 'Save video to Cloud via local server';
+      splitEl.dataset.state = 'idle';
+      buttonEl.title = `Save video to Cloud (${activeModeLabel})`;
       labelEl.textContent = 'Save to Cloud';
+      if (modeTagEl) {
+        modeTagEl.textContent = activeModeLabel;
+        modeTagEl.hidden = false;
+      }
       progressEl.style.width = '0%';
+      renderDecisionChip(null);
       return;
     }
 
     if (ACTIVE_STATUSES.has(job.status)) {
-      buttonEl.dataset.state = 'active';
-      buttonEl.title = `${job.stageText} (Click to cancel)`;
+      splitEl.dataset.state = 'active';
+      buttonEl.title = `${job.stageText || 'Đang xử lý...'} (Click to cancel)`;
       if (job.status === 'queued') {
         labelEl.textContent = 'Queued...';
         progressEl.style.width = '8%';
+      } else if (job.stageCode === 'checking_sub_lang') {
+        labelEl.textContent = `Kiểm tra sub… ${job.progress || 0}%`;
+        progressEl.style.width = `${Math.max(5, job.progress || 0)}%`;
       } else if (job.status === 'downloading') {
         labelEl.textContent = `Downloading ${job.progress || 0}%`;
         progressEl.style.width = `${Math.max(5, job.progress || 0)}%`;
@@ -443,28 +960,54 @@
         labelEl.textContent = `Uploading ${job.progress || 0}%`;
         progressEl.style.width = `${Math.max(5, job.progress || 0)}%`;
       }
+      if (modeTagEl) {
+        const jobMode = job.subtitleMode ? MODE_META[job.subtitleMode]?.label : activeModeLabel;
+        modeTagEl.textContent = jobMode || activeModeLabel;
+        modeTagEl.hidden = false;
+      }
+      renderDecisionChip(null);
       return;
     }
 
     if (job.status === 'done') {
-      buttonEl.dataset.state = 'done';
-      buttonEl.title = `Saved to ${job.remote} (Click for options)`;
-      labelEl.textContent = 'Saved ✓ ▾';
+      splitEl.dataset.state = 'done';
+      buttonEl.title = `Saved to ${job.remote || 'Cloud'} (Click for options)`;
+      labelEl.textContent = 'Saved ✓';
+      const chipInfo = SUBTITLE_API.getDecisionChipInfo ? SUBTITLE_API.getDecisionChipInfo(job) : null;
+      if (modeTagEl) {
+        if (chipInfo?.tagText) {
+          modeTagEl.textContent = chipInfo.tagText;
+          modeTagEl.hidden = false;
+        } else {
+          modeTagEl.hidden = true;
+        }
+      }
       progressEl.style.width = '100%';
+      renderDecisionChip(job);
       return;
     }
 
     if (job.status === 'error') {
-      buttonEl.dataset.state = 'error';
+      splitEl.dataset.state = 'error';
       buttonEl.title = job.error || 'Failed to save video';
       labelEl.textContent = 'Failed — Retry';
+      if (modeTagEl) {
+        modeTagEl.textContent = 'Thử lại';
+        modeTagEl.hidden = false;
+      }
       progressEl.style.width = '0%';
+      renderDecisionChip(null);
       return;
     }
 
-    buttonEl.dataset.state = 'idle';
+    splitEl.dataset.state = 'idle';
     labelEl.textContent = 'Save to Cloud';
+    if (modeTagEl) {
+      modeTagEl.textContent = activeModeLabel;
+      modeTagEl.hidden = false;
+    }
     progressEl.style.width = '0%';
+    renderDecisionChip(null);
   }
 
   function stopPolling() {
@@ -490,18 +1033,21 @@
     }, 1200);
   }
 
-  async function triggerSaveVideo(videoId) {
+  async function triggerSaveVideo(videoId, explicitMode = null) {
     try {
+      closeSaveMenu();
       renderJobState({ status: 'queued', progress: 0, stageText: 'Sending...' });
-      const { job } = await sendBg('SAVE_VIDEO', {
-        payload: {
-          url: getCleanVideoUrl(videoId),
-          videoId,
-          title: getVideoTitle(),
-          channelName: getChannelName(),
-          timestamp: getCurrentTimestamp(),
-        },
-      });
+      const basePayload = {
+        url: getCleanVideoUrl(videoId),
+        videoId,
+        title: getVideoTitle(),
+        channelName: getChannelName(),
+        timestamp: getCurrentTimestamp(),
+      };
+      const payload = explicitMode
+        ? { ...basePayload, subtitleMode: explicitMode }
+        : modeCtrl.consumeForSave(basePayload);
+      const { job } = await sendBg('SAVE_VIDEO', { payload });
       currentJob = job;
       renderJobState(job);
       if (ACTIVE_STATUSES.has(job.status)) {
@@ -516,12 +1062,56 @@
     }
   }
 
+  async function triggerAttachSubAnyway() {
+    const videoId = getVideoId();
+    if (!videoId) return;
+    closeSaveMenu();
+    if (chipBtnEl) {
+      chipBtnEl.disabled = true;
+      chipBtnEl.textContent = 'Đang gửi...';
+    }
+    try {
+      let job;
+      if (currentJob?.id) {
+        const res = await sendBg('RETRY_JOB', {
+          id: currentJob.id,
+          payload: { subtitleMode: 'always' },
+        });
+        job = res.job;
+      } else {
+        const res = await sendBg('SAVE_VIDEO', {
+          payload: {
+            url: getCleanVideoUrl(videoId),
+            videoId,
+            title: getVideoTitle(),
+            channelName: getChannelName(),
+            timestamp: getCurrentTimestamp(),
+            subtitleMode: 'always',
+          },
+        });
+        job = res.job;
+      }
+      currentJob = job;
+      renderJobState(job);
+      if (ACTIVE_STATUSES.has(job.status)) {
+        startPolling(job.id);
+      }
+    } catch (err) {
+      renderJobState({
+        status: 'error',
+        error: `Local server offline or error: ${err.message}`,
+      });
+    }
+  }
+
   async function onSaveMenuAction(act) {
     const videoId = getVideoId();
     if (!videoId) return;
     if (act === 'play') {
       closeSaveMenu();
       maybeMountCloudPlayer(true);
+    } else if (act === 'attach-anyway') {
+      await triggerAttachSubAnyway();
     } else if (act === 'resave') {
       closeSaveMenu();
       await triggerSaveVideo(videoId);
@@ -565,7 +1155,7 @@
       if (saveMenuEl) {
         const willOpen = !saveMenuEl.classList.contains('open');
         closeSaveMenu();
-        if (willOpen) saveMenuEl.classList.add('open');
+        if (willOpen) openSaveMenu(false);
       }
       return;
     }
@@ -574,7 +1164,7 @@
   }
 
   document.addEventListener('click', () => {
-    closeSaveMenu();
+    closeSaveMenu(false);
   });
 
   function findActionContainer() {
@@ -1646,6 +2236,8 @@
 
   async function syncCurrentVideoJob() {
     const videoId = getVideoId();
+    modeCtrl.onVideoChange(videoId);
+    closeSaveMenu(false);
     stopPolling();
     removeCloudPlayer();
     removeSubOverlay();
@@ -1712,6 +2304,12 @@
     renderJobState(currentJob);
   }
 
+  const themeObserver = new MutationObserver(() => syncTheme());
+  themeObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['dark', 'class', 'style'],
+  });
+
   const observer = new MutationObserver(() => {
     ensureButton();
   });
@@ -1757,5 +2355,6 @@
   });
 
   ensureButton();
+  refreshDefaultModeFromConfig();
   syncCurrentVideoJob();
 })();

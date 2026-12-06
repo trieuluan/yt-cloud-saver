@@ -28,6 +28,7 @@
         "https://m.youtube.com/*"
       ],
       "js": [
+        "subtitle-mode.js",
         "content.js"
       ],
       "run_at": "document_idle"

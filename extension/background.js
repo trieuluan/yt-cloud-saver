@@ -30,10 +30,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return await apiFetch('/jobs');
       case 'GET_JOB':
         return await apiFetch(`/jobs/${encodeURIComponent(msg.id)}`);
+      case 'GET_CONFIG':
+        return await apiFetch('/config');
       case 'SAVE_VIDEO':
         return await apiFetch('/save', {
           method: 'POST',
           body: JSON.stringify(msg.payload),
+        });
+      case 'RETRY_JOB':
+        return await apiFetch(`/jobs/${encodeURIComponent(msg.id)}/retry`, {
+          method: 'POST',
+          body: JSON.stringify(msg.payload || {}),
         });
       case 'CANCEL_JOB':
         return await apiFetch(`/jobs/${encodeURIComponent(msg.id)}/cancel`, {
