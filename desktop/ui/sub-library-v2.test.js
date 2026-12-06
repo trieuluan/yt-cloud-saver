@@ -26,6 +26,11 @@ const context = {
 vm.createContext(context);
 vm.runInContext(`${helpersSlice}\n${subCardSlice}`, context);
 
+test('hidden subtitle metadata cannot intercept chip clicks on hover or focus', () => {
+  const css = fs.readFileSync(require.resolve('./styles.css'), 'utf8');
+  assert.match(css, /\.sub-v2-card:hover \.lib-meta-text,\s*\.sub-v2-card:focus-within \.lib-meta-text\s*\{[^}]*opacity:\s*0;[^}]*pointer-events:\s*none;/);
+});
+
 test('Subtitle Library V2 card renders 2 rows for pending items, +N overflow, and Bản tạm/Bản cũ', () => {
   const html = context.renderSubLibraryCard({
     fileName: 'long_vi.json',

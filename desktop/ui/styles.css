@@ -4594,6 +4594,7 @@ body {
 .sub-v2-card:hover .lib-meta-text,
 .sub-v2-card:focus-within .lib-meta-text {
   opacity: 0;
+  pointer-events: none;
 }
 
 .sub-v2-card:hover .lib-yt-chip,
