@@ -945,6 +945,9 @@ pub async fn has_foreign_hardsub<F>(
 where
     F: Fn(crate::translate::TranslateEvent),
 {
+    if config.ocr_mode == "off" {
+        return Err("OCR probe disabled by ocr_mode".to_string());
+    }
     let mut probe_config = config.clone();
     probe_config.ocr_mode = "auto".to_string();
     let session = prepare_video_ocr_session_inner(
@@ -1260,6 +1263,17 @@ fn add_roi_suggestions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn foreign_hardsub_probe_respects_ocr_off() {
+        let config = AppConfig { ocr_mode: "off".into(), ..Default::default() };
+        let missing = Path::new("/nonexistent/ocr-probe-test");
+        let result = has_foreign_hardsub(missing, missing, &config, missing, missing, &|_| {
+            panic!("disabled OCR must not emit probe events");
+        }).await;
+        assert_eq!(result, Err("OCR probe disabled by ocr_mode".to_string()));
+        assert_eq!(config.ocr_mode, "off");
+    }
 
     #[test]
     fn foreign_probe_text_classifies_scripts() {

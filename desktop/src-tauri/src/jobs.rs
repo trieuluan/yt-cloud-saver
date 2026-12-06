@@ -490,6 +490,8 @@ pub struct Job {
     pub subtitle_mode: Option<SubtitleEmbedMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_decision: Option<String>,
+    #[serde(default)]
+    pub subtitle_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -540,6 +542,7 @@ fn execution_config(job: &Job, current: &AppConfig) -> AppConfig {
 
 #[derive(Default, Deserialize)]
 struct DownloadInfo {
+    id: Option<String>,
     #[serde(default)]
     subtitles: Option<HashMap<String, serde_json::Value>>,
     duration: Option<f64>,
@@ -553,6 +556,37 @@ impl DownloadInfo {
         self.subtitles.iter().flat_map(|subtitles| subtitles.iter()).any(|(lang, tracks)| {
             tracks.as_array().is_some_and(|tracks| !tracks.is_empty()) && languages_match(lang, target)
         })
+    }
+}
+
+fn valid_video_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+
+fn resolved_video_id(job: &Job, info: Option<&DownloadInfo>) -> Option<String> {
+    let known = job.video_id.as_deref().filter(|id| valid_video_id(id))
+        .or_else(|| info.and_then(|i| i.id.as_deref()).filter(|id| valid_video_id(id)));
+    if let Some(id) = known { return Some(id.to_string()); }
+    let url = url::Url::parse(&job.url).ok()?;
+    let host = url.host_str()?;
+    let id = if host.eq_ignore_ascii_case("youtu.be") {
+        url.path_segments()?.next()?.to_string()
+    } else if host.eq_ignore_ascii_case("youtube.com") || host.to_ascii_lowercase().ends_with(".youtube.com") {
+        let mut segments = url.path_segments()?;
+        match segments.next()? {
+            "watch" => url.query_pairs().find(|(key, _)| key == "v")?.1.into_owned(),
+            "shorts" | "embed" | "live" => segments.next()?.to_string(),
+            _ => return None,
+        }
+    } else { return None };
+    valid_video_id(&id).then_some(id)
+}
+
+fn subtitle_source(source: &str) -> Option<String> {
+    match source {
+        "youtube-cc" | "youtube-cc-target" | "whisper" => Some(source.into()),
+        "ocr" | "hardsub-ocr" | "hardsub-ocr+whisper" => Some("ocr".into()),
+        _ => None,
     }
 }
 
@@ -1020,6 +1054,28 @@ mod retry_tests {
         assert_eq!(done.tracks.as_ref().unwrap()[0].total_ms, None);
         assert!(done.phases.unwrap().iter().all(|p| p.status == "done"));
         fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+    #[test] fn pasted_url_video_id_and_subtitle_source_roundtrip() {
+        let mut legacy = serde_json::to_value(fixture()).unwrap();
+        legacy.as_object_mut().unwrap().remove("subtitleSource");
+        let mut job: Job = serde_json::from_value(legacy).unwrap();
+        assert!(job.subtitle_source.is_none());
+        for url in ["https://www.youtube.com/watch?v=abcdefghijk&t=5", "https://youtu.be/abcdefghijk?t=5", "https://youtube.com/shorts/abcdefghijk", "https://youtube.com/live/abcdefghijk", "https://youtube.com/embed/abcdefghijk"] {
+            job.url = url.into();
+            assert_eq!(resolved_video_id(&job, None).as_deref(), Some("abcdefghijk"));
+        }
+        job.url = "https://youtube.com.evil.invalid/watch?v=abcdefghijk".into();
+        assert!(resolved_video_id(&job, None).is_none());
+        let info: DownloadInfo = serde_json::from_str(r#"{"id":"ABCDEFGHIJK"}"#).unwrap();
+        assert_eq!(resolved_video_id(&job, Some(&info)).as_deref(), Some("ABCDEFGHIJK"));
+        assert!(job.subtitle_source.is_none());
+        assert!(serde_json::to_value(&job).unwrap()["subtitleSource"].is_null());
+        for (source, expected) in [("youtube-cc", "youtube-cc"), ("youtube-cc-target", "youtube-cc-target"), ("hardsub-ocr", "ocr"), ("hardsub-ocr+whisper", "ocr"), ("whisper", "whisper")] {
+            job.subtitle_source = subtitle_source(source);
+            let restored: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+            assert_eq!(restored.subtitle_source.as_deref(), Some(expected));
+        }
+        assert!(subtitle_source("unknown").is_none());
     }
     #[test] fn cloud_uses_snapshot_after_settings_change() {
         let mut old = AppConfig::default(); old.rclone_remote = "old:".into(); old.quality = "720".into();
@@ -2009,7 +2065,7 @@ impl JobManager {
             phase: None,
             step: None,
             subtitle_mode: Some(req.subtitle_mode.unwrap_or(config.subtitle_mode)),
-            subtitle_decision: None, subtitle_reason: None, detected_audio_lang: None, has_foreign_hardsub: None,
+            subtitle_decision: None, subtitle_source: None, subtitle_reason: None, detected_audio_lang: None, has_foreign_hardsub: None,
             config_snapshot: Some(JobConfigSnapshot { subtitle_mode: Some(req.subtitle_mode.unwrap_or(config.subtitle_mode)), ..JobConfigSnapshot::from(&config) }),
             phases: None, tracks: None, steps: None, providers: None,
             phase_progress: 0,
@@ -2068,7 +2124,7 @@ impl JobManager {
             speed_text: None,
             phase: Some(translation.phase),
             step: translation.step,
-            subtitle_mode: None, subtitle_decision: None, subtitle_reason: None, detected_audio_lang: None, has_foreign_hardsub: None,
+            subtitle_mode: None, subtitle_decision: None, subtitle_source: None, subtitle_reason: None, detected_audio_lang: None, has_foreign_hardsub: None,
             config_snapshot: Some(snapshot),
             phases: Some(translation.phases), tracks: Some(translation.tracks),
             steps: Some(translation.steps), providers: Some(translation.providers),
@@ -2124,7 +2180,14 @@ impl JobManager {
             }
 
             match res {
-                Ok(_bundle) => {
+                Ok(bundle) => {
+                    {
+                        let mut state = mgr.inner.lock().await;
+                        if let Some(entry) = state.jobs.iter_mut().find(|j| j.id == job_id && is_active(&j.status)) {
+                            entry.subtitle_source = subtitle_source(&bundle.source);
+                        }
+                        mgr.persist_locked(&state.jobs);
+                    }
                     // ponytail: line/sign counts dropped from the status code; the subtitle
                     // cache (SubtitleSummary) already exposes them to the UI. Add stage params
                     // only if U1 needs counts outside that cache.
@@ -2365,7 +2428,7 @@ impl JobManager {
         if load_config(&self.data_dir).keep_local && old.file_name.as_ref().is_some_and(|f| PathBuf::from(&load_config(&self.data_dir).temp_dir).join(&old.id).join(f).is_file()) {
             let job = &mut state.jobs[index];
             job.status = "queued".into(); job.progress = 0; job.stage_code = Some("queued".into());
-            job.subtitle_mode = mode.or(job.subtitle_mode); job.subtitle_decision = None; job.subtitle_reason = None;
+            job.subtitle_mode = mode.or(job.subtitle_mode); job.subtitle_decision = None; job.subtitle_source = None; job.subtitle_reason = None;
             if let (Some(snapshot), Some(mode)) = (&mut job.config_snapshot, mode) { snapshot.subtitle_mode = Some(mode); }
             job.detected_audio_lang = None; job.has_foreign_hardsub = None; job.error = None;
             let job = job.clone(); self.persist_locked(&state.jobs); drop(state); self.pump().await; return Ok(Some(job));
@@ -2622,10 +2685,19 @@ impl JobManager {
         let retained = if config.keep_local { job.file_name.as_ref().map(|name| job_dir.join(name)).filter(|p| p.is_file()) } else { None };
         let file_path = match retained { Some(path) => path, None => self.download_video(job, job_dir, &config.cookies_browser).await? };
         let info = take_download_info(job_dir);
+        let video_id = resolved_video_id(job, info.as_ref());
+        if job.video_id.is_none() && video_id.is_some() {
+            let mut state = self.inner.lock().await;
+            if let Some(entry) = state.jobs.iter_mut().find(|j| j.id == job.id && j.status != "cancelled") {
+                entry.video_id = video_id.clone();
+            }
+            self.persist_locked(&state.jobs);
+        }
         let mode = config.subtitle_mode;
         let mut probe = SubtitleProbe::default();
         let mut decision = "skipped_by_mode";
         let mut reason = None;
+        let mut source = None;
         if mode != SubtitleEmbedMode::Skip {
             let ffmpeg = find_binary("ffmpeg", &self.bin_dir);
             if mode == SubtitleEmbedMode::Auto {
@@ -2664,8 +2736,9 @@ impl JobManager {
                 decision = "failed_fallback";
                 reason = Some("Subtitle translation or embedding failed; original video retained".to_string());
                 self.update_job(&job.id, None, Some(99), Some(JobStage::Code("embedding_subs")), None, None).await;
-                if let (Some(vid), Some(ffmpeg)) = (&job.video_id, ffmpeg) {
+                if let (Some(vid), Some(ffmpeg)) = (&video_id, ffmpeg) {
                     if let Ok(bundle) = translate_video_subtitles(&self.data_dir, &self.bin_dir, config, &job.url, vid, &job.title, |_| {}).await {
+                        source = subtitle_source(&bundle.source);
                         let srt = job_dir.join("sub.srt");
                         let output = job_dir.join("sub_video.mp4");
                         if write_srt_file(&bundle, &srt).is_ok()
@@ -2680,7 +2753,7 @@ impl JobManager {
         {
             let mut state = self.inner.lock().await;
             if let Some(entry) = state.jobs.iter_mut().find(|j| j.id == job.id && j.status != "cancelled") {
-                entry.subtitle_decision = Some(decision.into()); entry.subtitle_reason = reason;
+                entry.subtitle_decision = Some(decision.into()); entry.subtitle_source = source; entry.subtitle_reason = reason;
                 entry.detected_audio_lang = probe.audio.as_ref().map(|(lang, _)| lang.clone());
                 entry.has_foreign_hardsub = probe.foreign_hardsub;
             }
@@ -3061,7 +3134,7 @@ mod library_tests {
             phase: None,
             step: None,
             config_snapshot: None,
-            subtitle_mode: None, subtitle_decision: None, subtitle_reason: None, detected_audio_lang: None, has_foreign_hardsub: None,
+            subtitle_mode: None, subtitle_decision: None, subtitle_source: None, subtitle_reason: None, detected_audio_lang: None, has_foreign_hardsub: None,
             phases: None, tracks: None, steps: None, providers: None,
             phase_progress: 0,
             phase_total_bytes: None,

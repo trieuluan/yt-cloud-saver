@@ -3621,6 +3621,41 @@ fn monotonic_progress(last: &mut u8, next: u8) -> u8 {
     *last
 }
 
+fn subtitle_languages(info: &Value, target: &str) -> String {
+    let mut langs = vec!["en.*".to_string(), "en".into(), "ja".into(), "ko".into(), "zh.*".into(), "vi".into()];
+    // ponytail: cap manual languages at 32; raise the cap if wider coverage is needed.
+    if let Some(subtitles) = info.get("subtitles").and_then(Value::as_object) {
+        let mut keys: Vec<_> = subtitles.iter().filter(|(lang, tracks)| {
+            lang.len() <= 35 && lang.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                && tracks.as_array().is_some_and(|tracks| !tracks.is_empty())
+        }).map(|(lang, _)| lang.as_str()).collect();
+        let video_language = info.get("language").and_then(Value::as_str).unwrap_or("");
+        keys.sort_by_key(|lang| (!languages_match(lang, target), !languages_match(lang, video_language), *lang));
+        langs.extend(keys.into_iter().take(32).map(str::to_string));
+    }
+    langs.join(",")
+}
+
+fn select_vtt(dir: &Path, target: &str, video_language: &str) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("vtt"))
+        .collect();
+    paths.sort_by_key(|path| {
+        let lang = path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.strip_prefix("sub.")).unwrap_or("");
+        (!languages_match(lang, target), !languages_match(lang, video_language), !languages_match(lang, "en"), path.clone())
+    });
+    paths
+}
+
+fn caption_source(cues: &mut [SubtitleCue], manual: bool, lang: &str, target: &str) -> &'static str {
+    if manual && languages_match(lang, target) {
+        for cue in cues { cue.translated = cue.original.clone(); }
+        "youtube-cc-target"
+    } else {
+        "youtube-cc"
+    }
+}
+
 async fn extract_raw_cues<F>(
     data_dir: &Path,
     bin_dir: &Path,
@@ -3643,8 +3678,8 @@ where
         load_raw_cache(data_dir, video_id)
             .filter(|r| r.partial && (r.source == "whisper" || r.source.starts_with("hardsub-ocr")))
     };
-    if existing_raw.is_none() {
-        let _ = fs::remove_dir_all(&tmp_dir);
+    if existing_raw.is_none() && tmp_dir.exists() {
+        fs::remove_dir_all(&tmp_dir).map_err(|e| format!("Failed to clear subtitle temp directory: {e}"))?;
     }
     fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
 
@@ -3653,57 +3688,37 @@ where
         config.prefer_ocr_over_auto_cc && config.ocr_mode != "off" && ocr_ready;
 
     if existing_raw.is_none() && force_source.is_none() {
-        let out_tmpl = tmp_dir.join("sub").to_string_lossy().to_string();
-        let mut args = vec![
-            "--skip-download".to_string(),
-            "--no-playlist".to_string(),
-            "--write-subs".to_string(),
-        ];
-        if !((config.prefer_whisper_over_auto_cc && config.use_whisper_fallback)
-            || skip_auto_cc_for_ocr)
-        {
-            args.push("--write-auto-subs".to_string());
-        }
-        args.extend([
-            "--sub-format".to_string(),
-            "vtt".to_string(),
-            "--sub-langs".to_string(),
-            "en.*,en,ja,ko,zh.*,vi".to_string(),
-            "-o".to_string(),
-            out_tmpl,
-        ]);
+        let mut info_args = vec!["--dump-single-json", "--skip-download", "--no-playlist"];
         if !config.cookies_browser.is_empty() {
-            args.push("--cookies-from-browser".to_string());
-            args.push(config.cookies_browser.clone());
+            info_args.extend(["--cookies-from-browser", &config.cookies_browser]);
         }
-        args.push(url.to_string());
-
-        let _ = Command::new(&ytdlp)
-            .args(&args)
-            .env("PATH", build_env_path(bin_dir))
-            .output()
-            .await;
-
-        let vtt_file = fs::read_dir(&tmp_dir).ok().and_then(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("vtt"))
-        });
-
-        if let Some(vtt_path) = vtt_file {
-            let raw = fs::read_to_string(&vtt_path).unwrap_or_default();
-            let cues = parse_vtt_or_srt(&raw);
-            let _ = fs::remove_dir_all(&tmp_dir);
-            if !cues.is_empty() {
-                return Ok(ExtractedRawBundle {
-                    source: "youtube-cc".to_string(),
-                    ocr_engine: None,
-                    hardsub_box: None,
-                    cues,
-                    signs: Vec::new(),
-                    memory: TranslationMemory::default(),
-                });
+        info_args.push(url);
+        let info = Command::new(&ytdlp).args(&info_args).env("PATH", build_env_path(bin_dir))
+            .output().await.ok().filter(|out| out.status.success())
+            .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok()).unwrap_or_default();
+        let video_language = info.get("language").and_then(Value::as_str).unwrap_or("");
+        let sub_langs = subtitle_languages(&info, &config.target_lang);
+        let out_tmpl = tmp_dir.join("sub").to_string_lossy().to_string();
+        let allow_auto = !((config.prefer_whisper_over_auto_cc && config.use_whisper_fallback) || skip_auto_cc_for_ocr);
+        for manual in [true, false] {
+            if !manual && !allow_auto { break; }
+            let mut args = vec!["--skip-download", "--no-playlist", if manual { "--write-subs" } else { "--write-auto-subs" }, "--sub-format", "vtt", "--sub-langs", &sub_langs, "-o", &out_tmpl];
+            if !config.cookies_browser.is_empty() { args.extend(["--cookies-from-browser", &config.cookies_browser]); }
+            args.push(url);
+            let _ = Command::new(&ytdlp).args(&args).env("PATH", build_env_path(bin_dir)).output().await;
+            for vtt_path in select_vtt(&tmp_dir, &config.target_lang, video_language) {
+                let raw = fs::read_to_string(&vtt_path).unwrap_or_default();
+                let mut cues = parse_vtt_or_srt(&raw);
+                if !cues.is_empty() {
+                    let lang = vtt_path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("sub.")).unwrap_or("");
+                    let source = caption_source(&mut cues, manual, lang, &config.target_lang);
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return Ok(ExtractedRawBundle {
+                        source: source.to_string(),
+                        ocr_engine: None, hardsub_box: None, cues, signs: Vec::new(), memory: TranslationMemory::default(),
+                    });
+                }
+                let _ = fs::remove_file(vtt_path);
             }
         }
     }
@@ -4844,18 +4859,20 @@ where
                 .await
                 {
                     Ok(ext) => {
-                        save_raw_cache_ext(
-                            data_dir,
-                            video_id,
-                            &ext.source,
-                            ext.ocr_engine.clone(),
-                            ext.hardsub_box.clone(),
-                            &ext.signs,
-                            &ext.cues,
-                            false,
-                            0,
-                            0,
-                        );
+                        if ext.source != "youtube-cc-target" {
+                            save_raw_cache_ext(
+                                data_dir,
+                                video_id,
+                                &ext.source,
+                                ext.ocr_engine.clone(),
+                                ext.hardsub_box.clone(),
+                                &ext.signs,
+                                &ext.cues,
+                                false,
+                                0,
+                                0,
+                            );
+                        }
                         (
                             ext.source,
                             ext.ocr_engine,
@@ -5657,6 +5674,76 @@ pub async fn restore_subtitles_from_cloud(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manual_subtitle_languages_and_track_priority() {
+        use super::{select_vtt, subtitle_languages};
+        let info = serde_json::json!({"language":"fr-FR", "subtitles":{"vi-VN":[{}], "fr":[{}], "de":[{}], "bad,all":[{}], "es":[]}});
+        let langs = subtitle_languages(&info, "Vietnamese");
+        assert!(langs.contains("vi-VN"));
+        assert!(langs.contains("fr"));
+        assert!(langs.contains("de"));
+        assert!(!langs.contains("bad,all"));
+        assert!(!langs.split(',').any(|lang| lang == "es"));
+        let dir = std::env::temp_dir().join(format!("ytcl-track-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for lang in ["en", "fr-FR", "vi-VN"] { std::fs::write(dir.join(format!("sub.{lang}.vtt")), "").unwrap(); }
+        let names = |target, source| select_vtt(&dir, target, source).iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
+        assert_eq!(names("Vietnamese", "French"), ["sub.vi-VN.vtt", "sub.fr-FR.vtt", "sub.en.vtt"]);
+        assert_eq!(names("Japanese", "French"), ["sub.fr-FR.vtt", "sub.en.vtt", "sub.vi-VN.vtt"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_target_pipeline_works_without_ai_key_and_discards_stale_vtt() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ytcl-manual-pipeline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        let temp = root.join("temp");
+        let stale = temp.join("sub_testvideo01");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("sub.vi.vtt"), "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nstale\n").unwrap();
+        let script = bin.join("yt-dlp");
+        std::fs::write(&script, r##"#!/bin/sh
+case " $* " in
+  *" --dump-single-json "*) printf '%s\n' '{"language":"en","subtitles":{"vi-VN":[{}]}}';;
+  *" --write-subs "*)
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-o" ]; then shift; output="$1"; break; fi
+      shift
+    done
+    printf 'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nXin chào\n' > "${output}.vi-VN.vtt";;
+  *) exit 1;;
+esac
+"##).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.temp_dir = temp.to_string_lossy().into_owned();
+        cfg.target_lang = "Vietnamese".into();
+        cfg.ai_profiles.clear();
+        let bundle = super::translate_video_subtitles(&root, &bin, &cfg, "https://example.invalid", "testvideo01", "test title", |_| {}).await.unwrap();
+        assert_eq!(bundle.source, "youtube-cc-target");
+        assert_eq!(bundle.cues[0].translated, "Xin chào");
+        let srt = root.join("output.srt");
+        super::write_srt_file(&bundle, &srt).unwrap();
+        assert!(std::fs::read_to_string(srt).unwrap().contains("Xin chào"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manual_target_captions_bypass_translation() {
+        use super::{caption_source, parse_vtt_or_srt};
+        let mut cues = parse_vtt_or_srt("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nXin chào\n");
+        assert_eq!(cues.len(), 1);
+        let mut auto = cues.clone();
+        assert_eq!(caption_source(&mut auto, false, "vi-VN", "Vietnamese"), "youtube-cc");
+        assert!(auto[0].translated.is_empty());
+        assert_eq!(caption_source(&mut cues, true, "vi-VN", "Vietnamese"), "youtube-cc-target");
+        assert_eq!(cues[0].translated, cues[0].original);
+    }
+
     #[test]
     fn language_probe_parsing() {
         use super::parse_language_detection;
