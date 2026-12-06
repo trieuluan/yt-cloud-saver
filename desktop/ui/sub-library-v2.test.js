@@ -138,7 +138,9 @@ test('subtitle card reserves chip space and aligns actions with the title', () =
   assert.match(css, /\.sub-v2-top\s*\{[^}]*align-items:\s*flex-start/);
   assert.doesNotMatch(css, /\.sub-v2-card\.is-clean\s+\.sub-v2-top\s*\{/);
   assert.match(css, /\.sub-v2-title\s*\{[^}]*-webkit-line-clamp:\s*2/);
-  assert.match(css, /\.sub-v2-card\s+\.lib-meta-slot\s*\{[^}]*display:\s*grid/);
+  assert.match(css, /\.sub-v2-clean-sub,\s*\.sub-v2-bottom\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(css, /\.sub-v2-card\s+\.lib-badges\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(css, /\.sub-v2-card\s+\.lib-meta-slot\s*\{[^}]*display:\s*grid[^}]*flex-shrink:\s*0[^}]*margin-left:\s*auto/);
   assert.match(css, /\.sub-v2-card\s+\.lib-meta-slot\s*>\s*\*\s*\{[^}]*grid-area:\s*1\s*\/\s*1/);
   assert.match(css, /\.sub-v2-card:focus-within\s+\.lib-yt-chip/);
 });

@@ -4372,14 +4372,6 @@ body {
   min-width: 0;
 }
 
-.sub-v2-clean-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
 .sub-v2-clean-sub {
   display: flex;
   align-items: center;
@@ -4500,13 +4492,29 @@ body {
   white-space: nowrap;
 }
 
+.sub-v2-clean-sub,
+.sub-v2-bottom {
+  flex-wrap: wrap;
+}
+
+.sub-v2-card .lib-badges {
+  flex-wrap: wrap;
+  overflow: visible;
+}
+
 .sub-v2-card .lib-meta-slot {
   display: grid;
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .sub-v2-card .lib-meta-slot > * {
   grid-area: 1 / 1;
   min-width: 0;
+}
+
+.sub-v2-card .lib-meta-text {
+  text-align: right;
 }
 
 .sub-v2-card .lib-yt-chip,

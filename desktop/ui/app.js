@@ -1765,19 +1765,17 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
   return `
     <div class="sub-v2-card is-clean${recentCls}" data-sub-card="${escapeHtml(sub.fileName)}">
       <div class="sub-v2-top">
-        <div class="sub-v2-clean-main">
-          <span class="sub-v2-title" tabindex="0" data-tooltip="${escapeHtml(title)}" data-tooltip-truncate data-tooltip-sub="Hiện khi hover hoặc focus bàn phím · Không che nút bên phải">${escapeHtml(title)}</span>
-          <div class="sub-v2-clean-sub">
-            <div class="lib-badges">${freshHtml}${statusLeftHtml}${backupBadge}</div>
-            <div class="lib-meta-slot">
-              <span class="lib-meta-text">${escapeHtml(cleanMetaParts.join(' · '))}</span>
-              ${renderYouTubeOrIdChip(sub.videoId)}
-            </div>
-          </div>
-        </div>
+        <span class="sub-v2-title" tabindex="0" data-tooltip="${escapeHtml(title)}" data-tooltip-truncate data-tooltip-sub="Hiện khi hover hoặc focus bàn phím · Không che nút bên phải">${escapeHtml(title)}</span>
         <div class="sub-v2-actions">
           ${primaryCleanBtn}
           ${renderSubMoreMenu(sub, isMoreOpen)}
+        </div>
+      </div>
+      <div class="sub-v2-clean-sub">
+        <div class="lib-badges">${freshHtml}${statusLeftHtml}${backupBadge}</div>
+        <div class="lib-meta-slot">
+          <span class="lib-meta-text">${escapeHtml(cleanMetaParts.join(' · '))}</span>
+          ${renderYouTubeOrIdChip(sub.videoId)}
         </div>
       </div>
     </div>
