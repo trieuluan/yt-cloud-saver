@@ -1,4 +1,4 @@
-use crate::config::{load_config, AppConfig};
+use crate::config::{load_config, AppConfig, SubtitleEmbedMode};
 use crate::tools::{
     build_env_path, find_binary, scan_remote_videos, scan_subtitle_video_ids, verify_remote_ready,
     CloudFileInfo,
@@ -53,6 +53,8 @@ pub struct JobConfigSnapshot {
     whisper_model: String,
     rclone_remote: String,
     quality: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subtitle_mode: Option<SubtitleEmbedMode>,
 }
 
 fn safe_remote(remote: &str) -> String {
@@ -74,7 +76,7 @@ impl From<&AppConfig> for JobConfigSnapshot {
             use_speaker_diarization: c.use_speaker_diarization, ocr_mode: c.ocr_mode.clone(),
             whisper_mode: c.whisper_mode.clone(), ocr_suggestions: c.ocr_suggestions,
             ai_provider: c.ai_provider.clone(), ai_model: c.ai_profiles.get(&c.ai_provider).map(|p| p.model.clone()).unwrap_or_else(|| c.ai_model.clone()),
-            whisper_model: c.whisper_model.clone(), rclone_remote: safe_remote(&c.rclone_remote), quality: c.quality.clone(),
+            subtitle_mode: Some(c.subtitle_mode), whisper_model: c.whisper_model.clone(), rclone_remote: safe_remote(&c.rclone_remote), quality: c.quality.clone(),
         }
     }
 }
@@ -485,6 +487,16 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_snapshot: Option<JobConfigSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_mode: Option<SubtitleEmbedMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_audio_lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_foreign_hardsub: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phases: Option<Vec<TranslationPhase>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracks: Option<Vec<TranslationTrack>>,
@@ -522,7 +534,123 @@ fn execution_config(job: &Job, current: &AppConfig) -> AppConfig {
         cfg.rclone_remote = s.rclone_remote.clone();
         cfg.quality = s.quality.clone();
     }
+    if let Some(mode) = job.subtitle_mode.or_else(|| job.config_snapshot.as_ref().and_then(|s| s.subtitle_mode)) { cfg.subtitle_mode = mode; }
     cfg
+}
+
+#[derive(Default)]
+struct SubtitleProbe {
+    target_softsub: bool,
+    audio: Option<(String, f32)>,
+    no_speech: bool,
+    foreign_hardsub: Option<bool>,
+}
+
+trait LanguageProbe {
+    fn probe(&self, video: &Path, target: &str) -> SubtitleProbe;
+}
+
+struct UncertainLanguageProbe;
+
+impl LanguageProbe for UncertainLanguageProbe {
+    fn probe(&self, _video: &Path, _target: &str) -> SubtitleProbe {
+        // ponytail: detection unavailable; implement verified audio and OCR probes before skipping.
+        SubtitleProbe::default()
+    }
+}
+
+fn should_skip_subtitles(mode: SubtitleEmbedMode, probe: &impl LanguageProbe, video: &Path, target: &str) -> bool {
+    match mode {
+        SubtitleEmbedMode::Skip => true,
+        SubtitleEmbedMode::Always => false,
+        SubtitleEmbedMode::Auto => {
+            let result = probe.probe(video, target);
+            result.target_softsub || (result.foreign_hardsub == Some(false)
+                && (result.no_speech || result.audio.as_ref().is_some_and(|(lang, confidence)|
+                    lang.eq_ignore_ascii_case(target) && *confidence >= 0.70)))
+        }
+    }
+}
+
+async fn subtitle_streams(ffmpeg: &Path, video: &Path) -> Result<Vec<(String, bool)>, String> {
+    let output = Command::new(ffmpeg).arg("-i").arg(video).output().await.map_err(|e| e.to_string())?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.contains("Input #0") { return Err("Could not inspect video streams".into()); }
+    Ok(stderr.lines().filter(|line| line.contains("Stream #0:") && line.contains("Subtitle:"))
+        .map(|line| {
+            let lang = line.split("Subtitle:").next().unwrap_or("").split('(').nth(1)
+                .and_then(|s| s.split(')').next()).unwrap_or("").to_ascii_lowercase();
+            (lang, line.contains("(default)"))
+        }).collect())
+}
+
+async fn mux_subtitles(ffmpeg: &Path, video: &Path, srt: &Path, output: &Path, target: &str) -> Result<(), String> {
+    let streams = subtitle_streams(ffmpeg, video).await?;
+    let code = iso639_2_lang_code(target);
+    let index = streams.len();
+    let same = streams.iter().any(|(lang, _)| lang == code);
+    let has_default = streams.iter().any(|(lang, default)| lang == code && *default);
+    let mut cmd = Command::new(ffmpeg);
+    cmd.arg("-y").arg("-i").arg(video).arg("-i").arg(srt)
+        .args(["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map", "1:s:0", "-c", "copy", "-c:s", "mov_text"])
+        .arg(format!("-metadata:s:s:{index}")).arg(format!("language={code}"))
+        .arg(format!("-metadata:s:s:{index}")).arg(format!("title={}{}", target.trim(), if same { " (AI)" } else { "" }))
+        .arg(format!("-disposition:s:{index}")).arg(if has_default { "0" } else { "default" })
+        .args(["-movflags", "+faststart"]).arg(output);
+    let status = cmd.output().await.map_err(|e| e.to_string())?;
+    if status.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&status.stderr).into_owned()) }
+}
+
+#[cfg(test)]
+mod subtitle_mode_tests {
+    use super::*;
+
+    #[test]
+    fn decisions_fail_safe() {
+        struct MockProbe(SubtitleProbe);
+        impl LanguageProbe for MockProbe {
+            fn probe(&self, _: &Path, _: &str) -> SubtitleProbe {
+                SubtitleProbe { target_softsub: self.0.target_softsub, audio: self.0.audio.clone(), no_speech: self.0.no_speech, foreign_hardsub: self.0.foreign_hardsub }
+            }
+        }
+        let video = Path::new("unused.mp4");
+        let decide = |mode, p| should_skip_subtitles(mode, &MockProbe(p), video, "vi");
+        let audio = |lang: &str, confidence, hard| SubtitleProbe { audio: Some((lang.into(), confidence)), foreign_hardsub: hard, ..Default::default() };
+        assert!(decide(SubtitleEmbedMode::Auto, audio("vi", 0.95, Some(false))));
+        assert!(!decide(SubtitleEmbedMode::Auto, audio("zh", 0.92, Some(true))));
+        assert!(!decide(SubtitleEmbedMode::Auto, audio("vi", 0.90, Some(true))));
+        assert!(!decide(SubtitleEmbedMode::Auto, audio("en", 0.94, Some(false))));
+        assert!(decide(SubtitleEmbedMode::Auto, SubtitleProbe { no_speech: true, foreign_hardsub: Some(false), ..Default::default() }));
+        assert!(!decide(SubtitleEmbedMode::Auto, audio("en", 0.94, Some(false)))); // English softsub is not target.
+        assert!(!decide(SubtitleEmbedMode::Always, audio("vi", 0.95, Some(false))));
+        assert!(decide(SubtitleEmbedMode::Skip, SubtitleProbe::default()));
+        assert!(decide(SubtitleEmbedMode::Auto, SubtitleProbe { target_softsub: true, ..Default::default() }));
+        assert!(!decide(SubtitleEmbedMode::Auto, SubtitleProbe::default()));
+        assert!(!decide(SubtitleEmbedMode::Auto, audio("vi", 0.69, Some(false))));
+        assert!(!decide(SubtitleEmbedMode::Auto, audio("vi", 0.95, None)));
+        assert!(!decide(SubtitleEmbedMode::Auto, SubtitleProbe { no_speech: true, foreign_hardsub: Some(true), ..Default::default() }));
+        assert!(!should_skip_subtitles(SubtitleEmbedMode::Auto, &UncertainLanguageProbe, video, "vi"));
+    }
+
+    #[tokio::test]
+    async fn mux_preserves_existing_tracks() {
+        let Some(ffmpeg) = find_binary("ffmpeg", Path::new("")) else { return };
+        let dir = std::env::temp_dir().join(format!("subtitle-mux-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("video.mp4"); let srt = dir.join("sub.srt");
+        fs::write(&srt, "1\n00:00:00,000 --> 00:00:00,900\nHello\n").unwrap();
+        let generated = Command::new(&ffmpeg).args(["-v", "error", "-f", "lavfi", "-i", "color=size=32x32:duration=1", "-c:v", "mpeg4", "-y"]).arg(&video).status().await.unwrap();
+        assert!(generated.success());
+        let first = dir.join("first.mp4");
+        mux_subtitles(ffmpeg.as_ref(), &video, &srt, &first, "vi").await.unwrap();
+        let streams = subtitle_streams(ffmpeg.as_ref(), &first).await.unwrap();
+        assert_eq!(streams, vec![("vie".into(), true)]);
+        let second = dir.join("second.mp4");
+        mux_subtitles(ffmpeg.as_ref(), &first, &srt, &second, "vi").await.unwrap();
+        let streams = subtitle_streams(ffmpeg.as_ref(), &second).await.unwrap();
+        assert_eq!(streams, vec![("vie".into(), true), ("vie".into(), false)]);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 fn default_job_kind() -> String {
@@ -1257,6 +1385,8 @@ pub struct EnqueueRequest {
     pub channel_name: Option<String>,
     pub timestamp: Option<u64>,
     pub quality: Option<String>,
+    #[serde(default)]
+    pub subtitle_mode: Option<SubtitleEmbedMode>,
 }
 
 fn is_active(status: &str) -> bool {
@@ -1819,7 +1949,9 @@ impl JobManager {
             speed_text: None,
             phase: None,
             step: None,
-            config_snapshot: Some(JobConfigSnapshot::from(&config)),
+            subtitle_mode: Some(req.subtitle_mode.unwrap_or(config.subtitle_mode)),
+            subtitle_decision: None, subtitle_reason: None, detected_audio_lang: None, has_foreign_hardsub: None,
+            config_snapshot: Some(JobConfigSnapshot { subtitle_mode: Some(req.subtitle_mode.unwrap_or(config.subtitle_mode)), ..JobConfigSnapshot::from(&config) }),
             phases: None, tracks: None, steps: None, providers: None,
             phase_progress: 0,
             phase_total_bytes: None,
@@ -1877,6 +2009,7 @@ impl JobManager {
             speed_text: None,
             phase: Some(translation.phase),
             step: translation.step,
+            subtitle_mode: None, subtitle_decision: None, subtitle_reason: None, detected_audio_lang: None, has_foreign_hardsub: None,
             config_snapshot: Some(snapshot),
             phases: Some(translation.phases), tracks: Some(translation.tracks),
             steps: Some(translation.steps), providers: Some(translation.providers),
@@ -2082,6 +2215,10 @@ impl JobManager {
     }
 
     pub async fn retry(self: &Arc<Self>, id: &str, track: Option<&str>) -> Result<Option<Job>, String> {
+        self.retry_with_mode(id, track, None).await
+    }
+
+    pub async fn retry_with_mode(self: &Arc<Self>, id: &str, track: Option<&str>, mode: Option<SubtitleEmbedMode>) -> Result<Option<Job>, String> {
         if let Some(t) = track {
             if !matches!(t, "ocr" | "translate") {
                 return Err(format!("Invalid retry track '{t}': expected 'ocr' or 'translate'"));
@@ -2165,6 +2302,15 @@ impl JobManager {
             self.start_translation(job.clone(), config, job.title.clone());
             return Ok(Some(job));
         }
+        if is_active(&old.status) { return Err("Job is not available for retry".into()); }
+        if load_config(&self.data_dir).keep_local && old.file_name.as_ref().is_some_and(|f| PathBuf::from(&load_config(&self.data_dir).temp_dir).join(&old.id).join(f).is_file()) {
+            let job = &mut state.jobs[index];
+            job.status = "queued".into(); job.progress = 0; job.stage_code = Some("queued".into());
+            job.subtitle_mode = mode.or(job.subtitle_mode); job.subtitle_decision = None; job.subtitle_reason = None;
+            if let (Some(snapshot), Some(mode)) = (&mut job.config_snapshot, mode) { snapshot.subtitle_mode = Some(mode); }
+            job.detected_audio_lang = None; job.has_foreign_hardsub = None; job.error = None;
+            let job = job.clone(); self.persist_locked(&state.jobs); drop(state); self.pump().await; return Ok(Some(job));
+        }
         drop(state);
         self.remove(id).await;
         Ok(Some(
@@ -2179,6 +2325,7 @@ impl JobManager {
                 },
                 timestamp: Some(old.timestamp),
                 quality: Some(old.quality),
+                subtitle_mode: mode.or(old.subtitle_mode),
             })
             .await,
         ))
@@ -2399,7 +2546,9 @@ impl JobManager {
                     )
                     .await;
                 }
-                let _ = fs::remove_dir_all(&job_dir);
+                if !config.keep_local {
+                    let _ = fs::remove_dir_all(&job_dir);
+                }
             }
         }
 
@@ -2411,79 +2560,44 @@ impl JobManager {
 
     async fn execute_pipeline(&self, job: &Job, job_dir: &Path, config: &AppConfig) -> Result<(), String> {
         verify_remote_ready(&self.bin_dir, &job.remote).await?;
-        let file_path = self.download_video(job, job_dir, &config.cookies_browser).await?;
-
-        if config.embed_subtitles {
-            if let Some(ref vid) = job.video_id {
-                self.update_job(
-                    &job.id,
-                    None,
-                    Some(99),
-                    Some(JobStage::Code("embedding_subs")),
-                    None,
-                    None,
-                )
-                .await;
-                if let Ok(bundle) = translate_video_subtitles(
-                    &self.data_dir,
-                    &self.bin_dir,
-                    config,
-                    &job.url,
-                    vid,
-                    &job.title,
-                    |_| {},
-                )
-                .await
-                {
-                    let srt_path = job_dir.join("sub.srt");
-                    let subbed_path = job_dir.join(
-                        file_path
-                            .file_name()
-                            .map(|n| format!("sub_{}", n.to_string_lossy()))
-                            .unwrap_or_else(|| "sub_video.mp4".to_string()),
-                    );
-                    if write_srt_file(&bundle, &srt_path).is_ok() {
-                        if let Some(ffmpeg) = find_binary("ffmpeg", &self.bin_dir) {
-                            let lang_code = iso639_2_lang_code(&bundle.target_lang);
-                            let lang_meta = format!("language={lang_code}");
-                            let title_meta = format!("title={}", bundle.target_lang.trim());
-                            let status = Command::new(ffmpeg)
-                                .args([
-                                    "-y",
-                                    "-i",
-                                    &file_path.to_string_lossy(),
-                                    "-i",
-                                    &srt_path.to_string_lossy(),
-                                    "-map",
-                                    "0:v:0",
-                                    "-map",
-                                    "0:a?",
-                                    "-map",
-                                    "1:s:0",
-                                    "-c",
-                                    "copy",
-                                    "-c:s",
-                                    "mov_text",
-                                    "-metadata:s:s:0",
-                                    &lang_meta,
-                                    "-metadata:s:s:0",
-                                    &title_meta,
-                                    "-disposition:s:0",
-                                    "default",
-                                    "-movflags",
-                                    "+faststart",
-                                    &subbed_path.to_string_lossy(),
-                                ])
-                                .status()
-                                .await;
-                            if matches!(status, Ok(s) if s.success()) && subbed_path.is_file() {
-                                let _ = fs::remove_file(&file_path);
-                                let _ = fs::rename(&subbed_path, &file_path);
-                            }
+        let retained = if config.keep_local { job.file_name.as_ref().map(|name| job_dir.join(name)).filter(|p| p.is_file()) } else { None };
+        let file_path = match retained { Some(path) => path, None => self.download_video(job, job_dir, &config.cookies_browser).await? };
+        let mode = config.subtitle_mode;
+        let mut decision = "skipped_by_mode";
+        let mut reason = None;
+        if mode != SubtitleEmbedMode::Skip {
+            let ffmpeg = find_binary("ffmpeg", &self.bin_dir);
+            if mode == SubtitleEmbedMode::Auto {
+                self.update_job(&job.id, None, None, Some(JobStage::Code("checking_sub_lang")), None, None).await;
+            }
+            let skip = should_skip_subtitles(mode, &UncertainLanguageProbe, &file_path, &config.target_lang);
+            if skip {
+                decision = "skipped_same_lang";
+                reason = Some("Target-language subtitle already present".to_string());
+                self.update_job(&job.id, None, None, Some(JobStage::Code("sub_skipped_same_lang")), None, None).await;
+            } else {
+                decision = "failed_fallback";
+                reason = Some("Subtitle translation or embedding failed; original video retained".to_string());
+                self.update_job(&job.id, None, Some(99), Some(JobStage::Code("embedding_subs")), None, None).await;
+                if let (Some(vid), Some(ffmpeg)) = (&job.video_id, ffmpeg) {
+                    if let Ok(bundle) = translate_video_subtitles(&self.data_dir, &self.bin_dir, config, &job.url, vid, &job.title, |_| {}).await {
+                        let srt = job_dir.join("sub.srt");
+                        let output = job_dir.join("sub_video.mp4");
+                        if write_srt_file(&bundle, &srt).is_ok()
+                            && mux_subtitles(ffmpeg.as_ref(), &file_path, &srt, &output, &bundle.target_lang).await.is_ok()
+                            && fs::rename(&output, &file_path).is_ok() {
+                            decision = "embedded"; reason = None;
                         }
                     }
                 }
             }
+        }
+        {
+            let mut state = self.inner.lock().await;
+            if let Some(entry) = state.jobs.iter_mut().find(|j| j.id == job.id && j.status != "cancelled") {
+                entry.subtitle_decision = Some(decision.into()); entry.subtitle_reason = reason;
+            }
+            self.persist_locked(&state.jobs);
         }
 
         let file_name = file_path
@@ -2859,6 +2973,7 @@ mod library_tests {
             phase: None,
             step: None,
             config_snapshot: None,
+            subtitle_mode: None, subtitle_decision: None, subtitle_reason: None, detected_audio_lang: None, has_foreign_hardsub: None,
             phases: None, tracks: None, steps: None, providers: None,
             phase_progress: 0,
             phase_total_bytes: None,

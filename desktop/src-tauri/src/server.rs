@@ -193,9 +193,12 @@ async fn cancel_job(State(st): State<ServerState>, Path(id): Path<String>) -> im
 }
 
 #[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct RetryBody {
     #[serde(default)]
     track: Option<String>,
+    #[serde(default)]
+    subtitle_mode: Option<crate::config::SubtitleEmbedMode>,
 }
 
 async fn retry_job(
@@ -203,8 +206,8 @@ async fn retry_job(
     Path(id): Path<String>,
     body: Option<Json<RetryBody>>,
 ) -> impl IntoResponse {
-    let track = body.and_then(|Json(b)| b.track);
-    match st.jobs.retry(&id, track.as_deref()).await {
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    match st.jobs.retry_with_mode(&id, body.track.as_deref(), body.subtitle_mode).await {
         Ok(Some(job)) => (StatusCode::OK, Json(json!({ "job": job }))),
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Job not found" }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),

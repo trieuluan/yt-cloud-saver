@@ -770,6 +770,7 @@ async fn save_url(state: State<'_, AppState>, url: String) -> Result<Job, String
             channel_name: None,
             timestamp: None,
             quality: None,
+            subtitle_mode: None,
         })
         .await)
 }
