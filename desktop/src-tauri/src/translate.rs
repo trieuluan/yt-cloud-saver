@@ -26,6 +26,7 @@ pub struct SubtitleCue {
 #[serde(rename_all = "snake_case")]
 pub enum OcrDecision {
     Accepted,
+    Manual,
     Kept,
     KeepFirst,
     KeepSecond,
@@ -352,6 +353,8 @@ pub fn commit_ocr_review_changes(
     }
 
     let mut remove_indices: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut history = Vec::new();
+    let edited_at = chrono::Utc::now().to_rfc3339();
     {
         let cues = document
             .get_mut("cues")
@@ -370,6 +373,25 @@ pub fn commit_ocr_review_changes(
                 ));
             }
 
+            let before = cue.clone();
+            let suggestion = before.pointer("/ocrReview/suggestion");
+            let kind = suggestion.and_then(|s| s.get("kind")).and_then(Value::as_str);
+            let source = if change.action == "manual" { "manual" } else { kind.unwrap_or("manual") };
+            let action = if change.action == "replace" && kind == Some("trim") { "trim" } else { change.action.as_str() };
+            let target = match change.action.as_str() {
+                "merge" => change.keep_index.unwrap_or(change.cue_index),
+                "keep_first" => change.cue_index.checked_sub(1).ok_or("Missing previous cue")?,
+                _ => change.cue_index,
+            };
+            let merged_from = if matches!(change.action.as_str(), "merge" | "keep_first" | "keep_second") {
+                let previous = change.cue_index.checked_sub(1).ok_or("Missing previous cue")?;
+                if target != previous && target != change.cue_index { return Err("Invalid merge target".into()); }
+                [previous, change.cue_index].iter().map(|&i| {
+                    let c = &cues[i];
+                    json!({"cueIndex": i, "startMs": c["startMs"], "endMs": c["endMs"], "original": c["original"], "translated": c["translated"]})
+                }).collect::<Vec<_>>()
+            } else { Vec::new() };
+            let target_before = cues.get(target).ok_or("Target cue not found")?.clone();
             match change.action.as_str() {
                 "replace" | "manual" => {
                     let obj = cues
@@ -390,7 +412,7 @@ pub fn commit_ocr_review_changes(
                         }
                     }
                     if let Some(review) = obj.get_mut("ocrReview").and_then(Value::as_object_mut) {
-                        review.insert("decision".into(), Value::String("accepted".into()));
+                        review.insert("decision".into(), Value::String(if change.action == "manual" { "manual" } else { "accepted" }.into()));
                     }
                 }
                 "keep" => {
@@ -465,8 +487,22 @@ pub fn commit_ocr_review_changes(
                 }
                 other => return Err(format!("Unknown staged action: {other}")),
             }
+            let after = if change.action == "delete" { None } else { cues.get(target) };
+            history.push(json!({
+                "editedAt": edited_at, "action": if matches!(action, "keep_first" | "keep_second") { "keep" } else { action },
+                "source": source, "cueIndexBefore": target, "cueIndexAfter": if after.is_some() { Some(target) } else { None },
+                "startMsBefore": target_before["startMs"], "endMsBefore": target_before["endMs"],
+                "startMsAfter": after.map(|c| &c["startMs"]), "endMsAfter": after.map(|c| &c["endMs"]),
+                "originalBefore": target_before["original"], "originalAfter": after.map(|c| &c["original"]),
+                "translatedBefore": target_before["translated"], "translatedAfter": after.map(|c| &c["translated"]),
+                "mergedFrom": merged_from, "reason": suggestion.and_then(|s| s.get("reason"))
+            }));
         }
-
+        for entry in &mut history {
+            if let Some(index) = entry["cueIndexAfter"].as_u64().map(|i| i as usize) {
+                entry["cueIndexAfter"] = if remove_indices.contains(&index) { Value::Null } else { json!(index - remove_indices.range(..index).count()) };
+            }
+        }
         for idx in remove_indices.into_iter().rev() {
             if idx < cues.len() {
                 cues.remove(idx);
@@ -474,6 +510,11 @@ pub fn commit_ocr_review_changes(
         }
     }
 
+    let root = document.as_object_mut().ok_or("Invalid cache document")?;
+    let entries = root.entry("ocrReviewHistory").or_insert_with(|| json!([])).as_array_mut().ok_or("Invalid OCR review history")?;
+    entries.extend(history);
+    // ponytail: retain the newest 2000 records; use external storage if longer history is needed.
+    if entries.len() > 2000 { entries.drain(..entries.len() - 2000); }
     let data = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
     let cue_count = document
         .get("cues")
@@ -918,6 +959,8 @@ pub struct SubtitleBundle {
     pub scene_note: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signs: Vec<crate::ocr::SignCue>,
+    #[serde(default)]
+    pub ocr_review_history: Vec<Value>,
     pub cues: Vec<SubtitleCue>,
 }
 
@@ -1857,6 +1900,7 @@ async fn translate_cue_batches<F: Fn(TranslateEvent)>(
             translated_all.push(cue.clone());
         }
         let mut partial_bundle = SubtitleBundle {
+            ocr_review_history: Vec::new(),
             video_id: video_id.to_string(),
             title: if title.trim().is_empty() {
                 video_id.to_string()
@@ -2933,6 +2977,7 @@ where
                     }
                     dedupe_checkpoint_cues(&mut translated_all);
                     let mut partial_bundle = SubtitleBundle {
+                        ocr_review_history: Vec::new(),
                         video_id: video_id.to_string(),
                         title: safe_title.clone(),
                         target_lang: config.target_lang.clone(),
@@ -3178,6 +3223,7 @@ where
             let is_final_seg_and_batch =
                 seg_idx + 1 >= total_segs && (b_idx + 1) * TRANSLATE_BATCH_SIZE >= seg_cues_len;
             let mut partial_bundle = SubtitleBundle {
+                ocr_review_history: Vec::new(),
                 video_id: video_id.to_string(),
                 title: safe_title.clone(),
                 target_lang: latest_cfg.target_lang.clone(),
@@ -3210,6 +3256,7 @@ where
         // Even if a segment had only signs and 0 dialogue cues, persist partial bundle
         if seg_cues.is_empty() && !signs_all.is_empty() {
             let mut partial_bundle = SubtitleBundle {
+                ocr_review_history: Vec::new(),
                 video_id: video_id.to_string(),
                 title: safe_title.clone(),
                 target_lang: latest_cfg.target_lang.clone(),
@@ -4574,6 +4621,7 @@ where
         && signs.iter().all(|s| !s.translated.is_empty());
     if already_done && (!cues.is_empty() || !signs.is_empty()) {
         let mut bundle = SubtitleBundle {
+            ocr_review_history: Vec::new(),
             video_id: video_id.to_string(),
             title: title.to_string(),
             target_lang: latest_cfg.target_lang.clone(),
@@ -4668,6 +4716,7 @@ where
         // Persist progressive partial subtitles after every batch so playback & resume work seamlessly
         let is_last = translated_all.len() >= total_cues;
         let mut partial_bundle = SubtitleBundle {
+            ocr_review_history: Vec::new(),
             video_id: video_id.to_string(),
             title: title.to_string(),
             target_lang: latest_cfg.target_lang.clone(),
@@ -4694,6 +4743,7 @@ where
     }
 
     let mut bundle = SubtitleBundle {
+        ocr_review_history: Vec::new(),
         video_id: video_id.to_string(),
         title: title.to_string(),
         target_lang: latest_cfg.target_lang.clone(),
@@ -5128,6 +5178,7 @@ fn duplicate_resolutions(cues: &[SubtitleCue]) -> (Vec<bool>, BTreeMap<usize, (u
 
 pub fn write_srt_file(bundle: &SubtitleBundle, dest: &Path) -> Result<(), String> {
     let normalized = SubtitleBundle {
+        ocr_review_history: Vec::new(),
         video_id: bundle.video_id.clone(),
         title: bundle.title.clone(),
         target_lang: bundle.target_lang.clone(),
@@ -5922,6 +5973,7 @@ mod tests {
             }),
         };
         let bundle_with = |decision| SubtitleBundle {
+            ocr_review_history: Vec::new(),
             video_id: "test".into(),
             title: String::new(),
             target_lang: "vi".into(),
@@ -6109,6 +6161,7 @@ mod tests {
         mem.merge(g, Some("Bàn việc ở viện dưỡng lão".to_string()));
 
         let bundle = SubtitleBundle {
+            ocr_review_history: Vec::new(),
             video_id: "vid1".to_string(),
             title: "Title".to_string(),
             target_lang: "Vietnamese".to_string(),
@@ -6278,6 +6331,39 @@ mod subtitle_backup_integration_tests {
             start_ms: None,
             end_ms: None,
             keep_index: None,
+        }
+    }
+
+    #[test]
+    fn translate_ocr_history_actions_and_append() {
+        for action in ["replace", "manual", "delete", "merge", "keep"] {
+            let root = sandbox();
+            let (name, _) = write_sub(&root, "noise!");
+            let path = root.join("subtitles").join(&name);
+            let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            doc["cues"][0]["ocrReview"] = json!({"suggestion":{"kind":"trim","reason":"punctuation","stableFrames":2,"locked":false}});
+            fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            let token = cache_token(&fs::read(&path).unwrap());
+            let mut change = delete_change("noise!");
+            change.action = action.into();
+            if action == "merge" { change.cue_index = 1; change.expected_start_ms = 600; change.expected_original = "keep".into(); change.keep_index = Some(0); change.end_ms = Some(900); }
+            change.original = Some("noise".into());
+            change.translated = Some("new".into());
+            let result = commit_ocr_review_changes(&root, &name, &token, vec![change], 3).unwrap();
+            let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let entry = &saved["ocrReviewHistory"][0];
+            assert_eq!(entry["action"], if action == "replace" { "trim" } else { action });
+            assert_eq!(entry["originalBefore"], "noise!");
+            if action == "delete" { assert!(entry["originalAfter"].is_null()); }
+            if action == "merge" { assert_eq!(entry["mergedFrom"].as_array().unwrap().len(), 2); }
+            if action == "manual" { assert_eq!(saved["cues"][0]["ocrReview"]["decision"], "manual"); }
+            let next_text = saved["cues"][0]["original"].as_str().unwrap();
+            let next_start = saved["cues"][0]["startMs"].as_u64().unwrap();
+            let mut next = delete_change(next_text); next.action = "keep".into(); next.expected_start_ms = next_start;
+            commit_ocr_review_changes(&root, &name, &result.token, vec![next], 3).unwrap();
+            let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["ocrReviewHistory"].as_array().unwrap().len(), 2);
+            let _ = fs::remove_dir_all(root);
         }
     }
 
