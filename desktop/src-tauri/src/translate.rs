@@ -320,7 +320,11 @@ pub struct StagedOcrChange {
 pub struct CommitOcrReviewResult {
     pub token: String,
     pub backup_path: String,
-    pub srt_path: String,
+    pub backup_file_name: String,
+    pub backup_count: usize,
+    pub backup_size_bytes: u64,
+    pub backup_deduped: bool,
+    pub changed_count: usize,
     pub cue_count: usize,
 }
 
@@ -329,7 +333,7 @@ pub fn commit_ocr_review_changes(
     file_name: &str,
     expected_token: &str,
     changes: Vec<StagedOcrChange>,
-    export_mode: Option<&str>,
+    max_backups: u8,
 ) -> Result<CommitOcrReviewResult, String> {
     let _guard = QUEUE_DECISIONS_LOCK
         .lock()
@@ -346,9 +350,6 @@ pub fn commit_ocr_review_changes(
     if document.get("partial").and_then(Value::as_bool) == Some(true) {
         return Err("Cannot save while subtitle is still generating".to_string());
     }
-
-    let backup_path = path.with_extension("json.bak");
-    fs::copy(&path, &backup_path).map_err(|error| format!("Backup failed: {error}"))?;
 
     let mut remove_indices: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     {
@@ -474,43 +475,24 @@ pub fn commit_ocr_review_changes(
     }
 
     let data = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
+    let cue_count = document
+        .get("cues")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    // Backup failure aborts here: the live .json is never overwritten without a snapshot.
+    // No .srt is written; export stays an explicit user action (`export_cached_srt`).
+    let backup = crate::subtitle_backup::create_backup_snapshot(data_dir, file_name, max_backups)?;
     atomic_cache_write(&path, &data)?;
-
-    let bundle: SubtitleBundle =
-        serde_json::from_slice(&data).map_err(|error| error.to_string())?;
-    let downloads = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("Downloads"))
-        .unwrap_or_else(std::env::temp_dir);
-    let _ = fs::create_dir_all(&downloads);
-    let safe_title: String = bundle
-        .title
-        .chars()
-        .map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c })
-        .take(80)
-        .collect();
-    let base = if safe_title.trim().is_empty() {
-        bundle.video_id.clone()
-    } else {
-        format!("{} [{}]", safe_title.trim(), bundle.video_id)
-    };
-    let mode = export_mode.unwrap_or("translated");
-    let suffix = match mode {
-        "original" => "original".to_string(),
-        "bilingual" => format!("{}+orig", bundle.target_lang),
-        _ => bundle.target_lang.clone(),
-    };
-    let srt_dest = downloads.join(format!("{base}.{suffix}.srt"));
-    if srt_dest.exists() {
-        let srt_bak = downloads.join(format!("{base}.{suffix}.srt.bak"));
-        let _ = fs::copy(&srt_dest, &srt_bak);
-    }
-    write_srt_file_with_mode(&bundle, &srt_dest, mode)?;
 
     Ok(CommitOcrReviewResult {
         token: cache_token(&data),
-        backup_path: backup_path.to_string_lossy().to_string(),
-        srt_path: srt_dest.to_string_lossy().to_string(),
-        cue_count: bundle.cues.len(),
+        backup_path: backup.path,
+        backup_file_name: backup.file_name,
+        backup_count: backup.count,
+        backup_size_bytes: backup.total_bytes,
+        backup_deduped: backup.deduped,
+        changed_count: changes.len(),
+        cue_count,
     })
 }
 
@@ -534,14 +516,14 @@ pub struct QueueDecision {
     pub decision: String,
 }
 
-static QUEUE_DECISIONS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static QUEUE_DECISIONS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn cache_token(raw: &[u8]) -> String {
+pub(crate) fn cache_token(raw: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(raw))
 }
 
-fn atomic_cache_write(path: &Path, raw: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_cache_write(path: &Path, raw: &[u8]) -> Result<(), String> {
     let temp = path.with_extension(format!("queue-{}.tmp", uuid::Uuid::new_v4()));
     fs::write(&temp, raw).map_err(|error| error.to_string())?;
     if let Err(error) = fs::rename(&temp, path) {
@@ -960,6 +942,9 @@ pub struct SubtitleSummary {
     pub is_draft: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    pub backup_count: usize,
+    pub backup_total_bytes: u64,
+    pub backup_duplicate_count: usize,
 }
 
 fn cache_path(data_dir: &Path, video_id: &str, target_lang: &str) -> PathBuf {
@@ -4490,9 +4475,6 @@ where
     let title = resolved_title.as_str();
 
     let target_cache = cache_path(data_dir, video_id, &config.target_lang);
-    let mut bak_os = target_cache.as_os_str().to_os_string();
-    bak_os.push(".bak");
-    let bak_path = PathBuf::from(bak_os);
 
     let (source, ocr_engine, hardsub_box, cues, mut signs, mut extracted_memory) =
         match load_raw_cache(data_dir, video_id) {
@@ -4541,7 +4523,6 @@ where
                 .await
                 {
                     Ok(ext) => {
-                        let _ = fs::remove_file(&bak_path);
                         save_raw_cache_ext(
                             data_dir,
                             video_id,
@@ -4567,15 +4548,16 @@ where
                         let _guard = QUEUE_DECISIONS_LOCK
                             .lock()
                             .map_err(|error| error.to_string())?;
-                        if !target_cache.is_file() && bak_path.is_file() {
-                            let _ = fs::rename(&bak_path, &target_cache);
+                        // Re-OCR / re-whisper removed the live file after snapshotting it:
+                        // put the newest snapshot back (backups are kept either way).
+                        if let Some(name) = target_cache.file_name().and_then(|n| n.to_str()) {
+                            crate::subtitle_backup::restore_latest_if_missing(data_dir, name);
                         }
                         return Err(err);
                     }
                 }
             }
         };
-    let _ = fs::remove_file(&bak_path);
     if source == "youtube-cc" {
         emit(TranslateEvent::stage(
             50,
@@ -4744,6 +4726,7 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
     let Ok(entries) = fs::read_dir(dir) else {
         return vec![];
     };
+    let backups = crate::subtitle_backup::scan_backups(data_dir);
     let mut out: Vec<(SubtitleSummary, Option<SystemTime>, bool)> = vec![];
     for entry in entries.flatten() {
         let p = entry.path();
@@ -4806,6 +4789,8 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
         let modified = fs::metadata(&p).and_then(|m| m.modified()).ok();
         let updated_at = modified.map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
         let is_draft = mismatch_count + duplicate_count + noise_count > 0;
+        let (backup_count, backup_total_bytes, backup_duplicate_count) =
+            crate::subtitle_backup::summarize(&backups, &file_name);
         out.push((
             SubtitleSummary {
                 file_name,
@@ -4828,6 +4813,9 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
                 is_old_version: false,
                 is_draft,
                 updated_at,
+                backup_count,
+                backup_total_bytes,
+                backup_duplicate_count,
             },
             modified,
             is_draft,
@@ -4859,13 +4847,14 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
     out
 }
 
-pub fn delete_cached_subtitle(data_dir: &Path, file_name: &str) -> Result<(), String> {
+pub fn delete_cached_subtitle(data_dir: &Path, file_name: &str, delete_backups: bool) -> Result<(), String> {
     let _guard = QUEUE_DECISIONS_LOCK
         .lock()
         .map_err(|error| error.to_string())?;
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err("Invalid file name".to_string());
     }
+    crate::subtitle_backup::validate_sub_name(file_name)?;
     let path = data_dir.join("subtitles").join(file_name);
     let bundle = fs::read_to_string(&path)
         .ok()
@@ -4873,10 +4862,15 @@ pub fn delete_cached_subtitle(data_dir: &Path, file_name: &str) -> Result<(), St
     if path.is_file() {
         fs::remove_file(path).map_err(|e| e.to_string())?;
     }
+    let backups = if delete_backups {
+        crate::subtitle_backup::delete_all_backups(data_dir, file_name).map(|_| ())
+    } else {
+        Ok(())
+    };
     if let Some(bundle) = bundle {
         let _ = crate::ocr::evidence::delete_ocr_evidence(data_dir, &bundle.video_id);
     }
-    Ok(())
+    backups.map(|_| ())
 }
 
 pub fn prepare_retranslate_from_cache(
@@ -4936,6 +4930,7 @@ pub fn prepare_retranslate_from_cache(
 pub fn prepare_rewhisper_from_cache(
     data_dir: &Path,
     file_name: &str,
+    max_backups: u8,
 ) -> Result<(String, String), String> {
     let _guard = QUEUE_DECISIONS_LOCK
         .lock()
@@ -4946,11 +4941,9 @@ pub fn prepare_rewhisper_from_cache(
     let path = data_dir.join("subtitles").join(file_name);
     let raw = fs::read_to_string(&path).map_err(|e| format!("Subtitle cache not found: {e}"))?;
     let bundle: SubtitleBundle = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    let mut bak_os = path.as_os_str().to_os_string();
-    bak_os.push(".bak");
-    let bak_path = PathBuf::from(bak_os);
-    let _ = fs::remove_file(&bak_path);
-    fs::rename(&path, &bak_path).map_err(|e| e.to_string())?;
+    // Snapshot first; if it fails the live file stays untouched.
+    crate::subtitle_backup::create_backup_snapshot(data_dir, file_name, max_backups)?;
+    fs::remove_file(&path).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(raw_cache_path(data_dir, &bundle.video_id));
     write_source_override(data_dir, &bundle.video_id, "whisper");
     Ok((bundle.video_id, bundle.title))
@@ -4959,6 +4952,7 @@ pub fn prepare_rewhisper_from_cache(
 pub fn prepare_reocr_from_cache(
     data_dir: &Path,
     file_name: &str,
+    max_backups: u8,
 ) -> Result<(String, String), String> {
     let _guard = QUEUE_DECISIONS_LOCK
         .lock()
@@ -4969,11 +4963,9 @@ pub fn prepare_reocr_from_cache(
     let path = data_dir.join("subtitles").join(file_name);
     let raw = fs::read_to_string(&path).map_err(|e| format!("Subtitle cache not found: {e}"))?;
     let bundle: SubtitleBundle = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    let mut bak_os = path.as_os_str().to_os_string();
-    bak_os.push(".bak");
-    let bak_path = PathBuf::from(bak_os);
-    let _ = fs::remove_file(&bak_path);
-    fs::rename(&path, &bak_path).map_err(|e| e.to_string())?;
+    // Snapshot first; if it fails the live file stays untouched.
+    crate::subtitle_backup::create_backup_snapshot(data_dir, file_name, max_backups)?;
+    fs::remove_file(&path).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(raw_cache_path(data_dir, &bundle.video_id));
     write_source_override(data_dir, &bundle.video_id, "ocr");
     Ok((bundle.video_id, bundle.title))
@@ -6253,6 +6245,145 @@ mod tests {
         assert_eq!(iso639_2_lang_code("English"), "eng");
         assert_eq!(iso639_2_lang_code("Japanese"), "jpn");
         assert_eq!(iso639_2_lang_code("UnknownLang"), "und");
+    }
+}
+
+#[cfg(test)]
+mod subtitle_backup_integration_tests {
+    use super::*;
+
+    fn sandbox() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("ytcs-bak-int-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("subtitles")).unwrap();
+        root
+    }
+
+    fn write_sub(root: &Path, text: &str) -> (String, String) {
+        let raw = json!({"videoId":"vid12345678","targetLang":"vi","source":"hardsub-ocr","cues":[
+            {"startMs":0,"endMs":500,"original":text,"translated":"t"},
+            {"startMs":600,"endMs":900,"original":"keep","translated":"k"}]})
+        .to_string();
+        fs::write(root.join("subtitles/vid12345678_vi.json"), &raw).unwrap();
+        ("vid12345678_vi.json".to_string(), cache_token(raw.as_bytes()))
+    }
+
+    fn delete_change(text: &str) -> StagedOcrChange {
+        StagedOcrChange {
+            action: "delete".into(),
+            cue_index: 0,
+            expected_start_ms: 0,
+            expected_original: text.into(),
+            original: None,
+            translated: None,
+            start_ms: None,
+            end_ms: None,
+            keep_index: None,
+        }
+    }
+
+    #[test]
+    fn commit_ocr_review_snapshots_without_exporting_srt() {
+        let root = sandbox();
+        let (name, token) = write_sub(&root, "noise");
+        let res = commit_ocr_review_changes(&root, &name, &token, vec![delete_change("noise")], 3).unwrap();
+        assert_eq!((res.cue_count, res.changed_count, res.backup_count), (1, 1, 1));
+        assert!(!res.backup_deduped);
+        assert!(res.backup_file_name.starts_with("vid12345678_vi.json.bak."));
+        let files: Vec<String> = fs::read_dir(root.join("subtitles")).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(files.iter().all(|f| !f.contains(".srt")));
+        let bak = fs::read_to_string(&res.backup_path).unwrap();
+        assert!(bak.contains("noise"));
+        let saved = fs::read(root.join("subtitles").join(&name)).unwrap();
+        assert_eq!(cache_token(&saved), res.token);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn commit_aborts_and_keeps_live_file_when_backup_fails() {
+        let root = sandbox();
+        let (name, token) = write_sub(&root, "noise");
+        // Force the snapshot to fail: the target subtitle name is invalid for backups.
+        let before = fs::read(root.join("subtitles").join(&name)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = root.join("subtitles");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let probe = fs::write(dir.join("probe"), b"x").is_ok();
+            if !probe {
+                let err = commit_ocr_review_changes(&root, &name, &token, vec![delete_change("noise")], 3).unwrap_err();
+                assert!(err.starts_with("Backup failed"), "{err}");
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+                assert_eq!(fs::read(dir.join(&name)).unwrap(), before);
+            } else {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn delete_cached_subtitle_removes_only_its_own_backups() {
+        let root = sandbox();
+        let (name, _) = write_sub(&root, "x");
+        let subs = root.join("subtitles");
+        for f in ["vid12345678_vi.json.bak", "vid12345678_vi.json.bak.20261206-035200", "vid12345678_vi.json.bak.20261206-035200-2"] {
+            fs::write(subs.join(f), b"{}").unwrap();
+        }
+        fs::write(subs.join("other_vi.json.bak.20261206-035200"), b"{}").unwrap();
+        fs::write(subs.join("vid12345678_vi.json.bak.notes"), b"keep").unwrap();
+        delete_cached_subtitle(&root, &name, false).unwrap();
+        assert!(!subs.join(&name).exists());
+        for f in ["vid12345678_vi.json.bak", "vid12345678_vi.json.bak.20261206-035200", "vid12345678_vi.json.bak.20261206-035200-2", "other_vi.json.bak.20261206-035200"] {
+            assert_eq!(fs::read(subs.join(f)).unwrap(), b"{}");
+        }
+        write_sub(&root, "x");
+        delete_cached_subtitle(&root, &name, true).unwrap();
+        let mut left: Vec<String> = fs::read_dir(&subs).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        assert_eq!(left, vec!["other_vi.json.bak.20261206-035200", "vid12345678_vi.json.bak.notes"]);
+        assert!(delete_cached_subtitle(&root, "../x.json", false).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reocr_and_rewhisper_use_rotating_snapshots_and_cap() {
+        let root = sandbox();
+        let subs = root.join("subtitles");
+        let mut last_name = String::new();
+        for round in 0..4 {
+            let (name, _) = write_sub(&root, &format!("round{round}"));
+            if round % 2 == 0 {
+                prepare_reocr_from_cache(&root, &name, 2).unwrap();
+            } else {
+                prepare_rewhisper_from_cache(&root, &name, 2).unwrap();
+            }
+            assert!(!subs.join(&name).exists());
+            last_name = name;
+        }
+        let baks: Vec<String> = fs::read_dir(&subs).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(&format!("{last_name}.bak"))).collect();
+        assert_eq!(baks.len(), 2, "{baks:?}");
+        let list = list_cached_subtitles(&root);
+        assert!(list.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn list_cached_subtitles_reports_backup_counts() {
+        let root = sandbox();
+        let (name, token) = write_sub(&root, "noise");
+        commit_ocr_review_changes(&root, &name, &token, vec![delete_change("noise")], 3).unwrap();
+        let list = list_cached_subtitles(&root);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].backup_count, 1);
+        assert!(list[0].backup_total_bytes > 0);
+        assert_eq!(list[0].backup_duplicate_count, 0);
+        let _ = fs::remove_dir_all(root);
     }
 }
 

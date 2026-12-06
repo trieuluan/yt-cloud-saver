@@ -6,6 +6,7 @@ mod ocr;
 mod rclone_stream;
 mod secrets;
 mod server;
+mod subtitle_backup;
 mod tools;
 mod translate;
 mod tts;
@@ -567,15 +568,52 @@ async fn commit_ocr_review_changes(
     file_name: String,
     expected_token: String,
     changes: Vec<translate::StagedOcrChange>,
-    export_mode: Option<String>,
 ) -> Result<translate::CommitOcrReviewResult, String> {
-    translate::commit_ocr_review_changes(
-        &state.data_dir,
-        &file_name,
-        &expected_token,
-        changes,
-        export_mode.as_deref(),
-    )
+    let max = load_config(&state.data_dir).max_subtitle_backups;
+    translate::commit_ocr_review_changes(&state.data_dir, &file_name, &expected_token, changes, max)
+}
+
+#[tauri::command]
+async fn list_subtitle_backups(
+    state: State<'_, AppState>, file_name: String,
+) -> Result<Vec<subtitle_backup::SubtitleBackupEntry>, String> {
+    subtitle_backup::list_subtitle_backups(&state.data_dir, &file_name)
+}
+
+#[tauri::command]
+async fn restore_subtitle_backup(
+    state: State<'_, AppState>, file_name: String, backup_name: String,
+) -> Result<subtitle_backup::RestoreBackupResult, String> {
+    let max = load_config(&state.data_dir).max_subtitle_backups;
+    subtitle_backup::restore_subtitle_backup(&state.data_dir, &file_name, &backup_name, max)
+}
+
+#[tauri::command]
+async fn delete_subtitle_backup(
+    state: State<'_, AppState>, file_name: String, backup_name: String,
+) -> Result<subtitle_backup::BackupCleanupResult, String> {
+    subtitle_backup::delete_subtitle_backup(&state.data_dir, &file_name, &backup_name)
+}
+
+#[tauri::command]
+async fn clear_subtitle_backups(
+    state: State<'_, AppState>, file_name: String,
+) -> Result<subtitle_backup::BackupCleanupResult, String> {
+    subtitle_backup::clear_subtitle_backups(&state.data_dir, &file_name)
+}
+
+#[tauri::command]
+async fn get_backup_storage_stats(
+    state: State<'_, AppState>,
+) -> Result<subtitle_backup::BackupStorageStats, String> {
+    subtitle_backup::get_backup_storage_stats(&state.data_dir)
+}
+
+#[tauri::command]
+async fn cleanup_old_backups(
+    state: State<'_, AppState>, older_than_days: u32,
+) -> Result<subtitle_backup::BackupCleanupResult, String> {
+    subtitle_backup::cleanup_old_backups(&state.data_dir, older_than_days)
 }
 
 #[tauri::command]
@@ -597,8 +635,30 @@ async fn open_subtitles_folder(state: State<'_, AppState>) -> Result<(), String>
 }
 
 #[tauri::command]
-async fn delete_subtitle_cache(state: State<'_, AppState>, file_name: String) -> Result<(), String> {
-    translate::delete_cached_subtitle(&state.data_dir, &file_name)
+async fn delete_subtitle_cache(state: State<'_, AppState>, file_name: String, delete_backups: Option<bool>) -> Result<(), String> {
+    delete_subtitle_cache_with_options(&state.data_dir, &file_name, delete_backups)
+}
+
+fn delete_subtitle_cache_with_options(data_dir: &std::path::Path, file_name: &str, delete_backups: Option<bool>) -> Result<(), String> {
+    translate::delete_cached_subtitle(data_dir, file_name, delete_backups.unwrap_or(false))
+}
+
+#[test]
+fn translate_delete_subtitle_cache_without_option_preserves_backups() {
+    let root = std::env::temp_dir().join(format!("ytcs-delete-{}", uuid::Uuid::new_v4()));
+    let subs = root.join("subtitles");
+    std::fs::create_dir_all(&subs).unwrap();
+    let name = "example_vi.json";
+    std::fs::write(subs.join(name), b"{}").unwrap();
+    for suffix in [".bak", ".bak.20261206-035200"] {
+        std::fs::write(subs.join(format!("{name}{suffix}")), b"backup").unwrap();
+    }
+    delete_subtitle_cache_with_options(&root, name, None).unwrap();
+    assert!(!subs.join(name).exists());
+    for suffix in [".bak", ".bak.20261206-035200"] {
+        assert_eq!(std::fs::read(subs.join(format!("{name}{suffix}"))).unwrap(), b"backup");
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tauri::command]
@@ -617,7 +677,8 @@ async fn rewhisper_subtitle_cache(
     state: State<'_, AppState>,
     file_name: String,
 ) -> Result<Job, String> {
-    let (video_id, title) = translate::prepare_rewhisper_from_cache(&state.data_dir, &file_name)?;
+    let max = load_config(&state.data_dir).max_subtitle_backups;
+    let (video_id, title) = translate::prepare_rewhisper_from_cache(&state.data_dir, &file_name, max)?;
     let title = translate::resolve_youtube_title_if_missing(&video_id, title).await;
     let url = format!("https://www.youtube.com/watch?v={video_id}");
     Ok(state.jobs.enqueue_translate(url, video_id, title).await)
@@ -628,7 +689,8 @@ async fn reocr_subtitle_cache(
     state: State<'_, AppState>,
     file_name: String,
 ) -> Result<Job, String> {
-    let (video_id, title) = translate::prepare_reocr_from_cache(&state.data_dir, &file_name)?;
+    let max = load_config(&state.data_dir).max_subtitle_backups;
+    let (video_id, title) = translate::prepare_reocr_from_cache(&state.data_dir, &file_name, max)?;
     let title = translate::resolve_youtube_title_if_missing(&video_id, title).await;
     let url = format!("https://www.youtube.com/watch?v={video_id}");
     Ok(state.jobs.enqueue_translate(url, video_id, title).await)
@@ -851,6 +913,12 @@ pub fn run() {
             reocr_subtitle_cache,
             restore_applied_cue,
             commit_ocr_review_changes,
+            list_subtitle_backups,
+            restore_subtitle_backup,
+            delete_subtitle_backup,
+            clear_subtitle_backups,
+            get_backup_storage_stats,
+            cleanup_old_backups,
             open_subtitles_folder,
             backup_subtitles_cloud,
             restore_subtitles_cloud,

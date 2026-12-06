@@ -135,7 +135,7 @@ async function interactionCheck() {
           deferredCommit = { resolve, reject };
         });
       }
-      return { token: 'new-token', backupPath: '/tmp/fixture.json.bak', srtPath: '/tmp/fixture.srt', cueCount: 1 };
+      return { token: 'new-token', backupPath: '/tmp/fixture.json.bak', backupFileName: 'fixture.json.bak.20261206-035200', backupCount: 1, backupSizeBytes: 10, backupDeduped: false, changedCount: 1, cueCount: 1 };
     }
   };
   const window = {};

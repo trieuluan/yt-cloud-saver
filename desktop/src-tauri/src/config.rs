@@ -147,6 +147,24 @@ pub struct AppConfig {
     /// Default folder for `download_cloud_video`; empty = OS Downloads folder.
     #[serde(default)]
     pub download_dir: String,
+    /// Rolling `.bak` snapshots kept per subtitle file (1, 3 or 5). See `normalize_max_subtitle_backups`.
+    #[serde(default = "default_max_subtitle_backups")]
+    pub max_subtitle_backups: u8,
+}
+
+pub const DEFAULT_MAX_SUBTITLE_BACKUPS: u8 = 3;
+
+fn default_max_subtitle_backups() -> u8 {
+    DEFAULT_MAX_SUBTITLE_BACKUPS
+}
+
+/// Snap any stored value to the supported set {1, 3, 5} (hand-edited configs included).
+pub fn normalize_max_subtitle_backups(v: u8) -> u8 {
+    match v {
+        0 | 1 => 1,
+        2 | 3 => 3,
+        _ => 5,
+    }
 }
 
 fn default_ai_provider() -> String {
@@ -249,6 +267,7 @@ impl Default for AppConfig {
             keep_local: false,
             temp_dir,
             download_dir: String::new(),
+            max_subtitle_backups: DEFAULT_MAX_SUBTITLE_BACKUPS,
         }
     }
 }
@@ -294,6 +313,7 @@ pub struct ConfigPatch {
     pub custom_voices: Option<Vec<CustomVoice>>,
     pub max_concurrent: Option<usize>,
     pub keep_local: Option<bool>,
+    pub max_subtitle_backups: Option<u8>,
 }
 
 fn config_path(data_dir: &Path) -> PathBuf {
@@ -673,9 +693,44 @@ pub fn save_config(data_dir: &Path, patch: ConfigPatch) -> Result<AppConfig, Str
     if let Some(keep) = patch.keep_local {
         cfg.keep_local = keep;
     }
+    if let Some(max) = patch.max_subtitle_backups {
+        cfg.max_subtitle_backups = normalize_max_subtitle_backups(max);
+    }
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     write_config_atomic(&config_path(data_dir), &json)?;
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod subtitle_backup_config_tests {
+    use super::*;
+
+    #[test]
+    fn max_subtitle_backups_defaults_to_three_for_old_config() {
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        old.as_object_mut().unwrap().remove("maxSubtitleBackups");
+        let restored: AppConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(restored.max_subtitle_backups, 3);
+    }
+
+    #[test]
+    fn max_subtitle_backups_normalizes_to_1_3_5() {
+        let got: Vec<u8> = [0u8, 1, 2, 3, 4, 5, 200]
+            .into_iter()
+            .map(normalize_max_subtitle_backups)
+            .collect();
+        assert_eq!(got, vec![1, 1, 3, 3, 5, 5, 5]);
+    }
+
+    #[test]
+    fn save_config_patch_persists_normalized_max_subtitle_backups() {
+        let d = std::env::temp_dir().join(format!("ytcs-cfg-bak-{}", uuid::Uuid::new_v4()));
+        let patch: ConfigPatch = serde_json::from_str(r#"{"maxSubtitleBackups":4}"#).unwrap();
+        let saved = save_config(&d, patch).unwrap();
+        assert_eq!(saved.max_subtitle_backups, 5);
+        assert_eq!(load_config(&d).max_subtitle_backups, 5);
+        let _ = fs::remove_dir_all(&d);
+    }
 }
 
 #[cfg(test)]

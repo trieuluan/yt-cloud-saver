@@ -2888,6 +2888,9 @@ mod library_tests {
             is_old_version: false,
             is_draft: false,
             updated_at: None,
+            backup_count: 0,
+            backup_total_bytes: 0,
+            backup_duplicate_count: 0,
         }
     }
 

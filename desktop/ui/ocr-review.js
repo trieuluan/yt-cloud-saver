@@ -1161,7 +1161,6 @@ if (typeof document !== 'undefined') {
         fileName,
         expectedToken: token,
         changes,
-        exportMode: 'bilingual',
       });
       token = result.token;
       staged = {};
@@ -1175,7 +1174,7 @@ if (typeof document !== 'undefined') {
       const hint = document.getElementById('activityHint');
       if (hint) {
         hint.classList.remove('hidden');
-        hint.textContent = `Đã lưu ${result.cueCount} cue (${result.srtPath}) · Backup: ${result.backupPath}`;
+        hint.textContent = `Đã lưu ${result.cueCount} cue · ${result.changedCount ?? changes.length} thay đổi · Backup: ${result.backupFileName || result.backupPath}`;
       }
     } catch (error) {
       busy = false;
