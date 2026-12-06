@@ -2,6 +2,20 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.0] - 2026-12-07
+
+### Added
+- **MP4 subtitle modes:** Choose Auto, Always embed, or MP4 only from the extension and desktop app, including a temporary choice for a pasted link. Existing subtitle settings migrate automatically.
+- **Subtitle detection:** Detect target-language and bilingual hardsubs, existing subtitle tracks, and audio language to avoid unnecessary translation or embedding in Auto mode.
+
+### Changed
+- **Subtitle sources:** Reuse manual captions in the target language without translation; improve fallback priority between YouTube captions, hardsub OCR, and Whisper.
+- **AI CC:** Dim or stop AI CC when the video already has target-language subtitles or audio. Forced OCR can still extract target-language hardsubs.
+
+### Fixed
+- **Subtitle library:** Fixed clicking YouTube chips in subtitle cards.
+- **MP4 embedding:** Preserve existing subtitle streams and avoid duplicate target-language tracks when embedding subtitles.
+
 ## [1.3.0] - 2026-12-06
 
 ### Added
