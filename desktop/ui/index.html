@@ -63,6 +63,16 @@
             placeholder="Dán link YouTube để lưu Cloud..."
             autocomplete="off"
           />
+          <select
+            id="quickSubtitleModeSelect"
+            class="app-select quick-sub-select"
+            aria-label="Chế độ phụ đề tạm thời cho link đang dán"
+            title="Chỉ áp dụng tạm cho link đang dán · Lưu xong tự về mặc định"
+          >
+            <option value="auto">✨ Sub: Tự động</option>
+            <option value="always">📝 Sub: Luôn gắn</option>
+            <option value="skip">⏭ Chỉ MP4</option>
+          </select>
           <button id="quickSaveBtn" class="btn-primary" type="submit">Lưu Cloud</button>
         </form>
         <p id="quickSaveError" class="error-text hidden"></p>
@@ -634,26 +644,6 @@
           </div>
 
           <p id="vieneuMsg" class="error-text hidden"></p>
-        </div>
-
-        <div class="card settings-card">
-          <div class="setting-row">
-            <div class="setting-label">
-              <strong>Gắn phụ đề dịch (.srt) vào file MP4</strong>
-              <span>Áp dụng mặc định khi bấm Save từ Extension hoặc Desktop.</span>
-            </div>
-            <select class="app-select" id="subtitleModeSelect" aria-label="Chế độ gắn phụ đề mặc định">
-              <option value="auto">Tự động (khuyến nghị)</option>
-              <option value="always">Luôn gắn</option>
-              <option value="skip">Bỏ qua</option>
-            </select>
-          </div>
-          <div class="callout-info" id="subtitleModeHelper">
-            <strong>Tiết kiệm Gemini:</strong> Ở chế độ <em>Tự động</em>, video có audio tiếng Việt (trùng Target Language) và không có chữ ngoại ngữ in cứng sẽ bỏ qua bước dịch &amp; gắn sub.
-          </div>
-          <div class="callout-warn">
-            <strong>Lưu ý ca lồng tiếng:</strong> Video lồng tiếng Việt nhưng có hardsub ngoại ngữ (VD: phim Trung) sẽ <strong>không</strong> bị bỏ qua — hệ thống tự OCR hardsub và gắn sub tiếng Việt.
-          </div>
         </div>
 
         <div id="aiSettingsMsg" class="save-indicator"></div>

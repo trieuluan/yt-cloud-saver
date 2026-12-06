@@ -334,7 +334,30 @@ h1 {
 
 .quick-save {
   display: flex;
+  align-items: stretch;
   gap: 8px;
+}
+
+.quick-save input {
+  flex: 1;
+  min-width: 0;
+}
+
+.quick-sub-select {
+  width: auto;
+  flex-shrink: 0;
+  max-width: 155px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #2f3646;
+  background: #171a21;
+  color: #e6e8ec;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.quick-sub-select:focus {
+  border-color: #3b82f6;
 }
 
 .sync-bar {
@@ -3791,6 +3814,12 @@ body {
   background: rgba(245, 158, 11, 0.16);
   color: #fbbf24;
   border: 1px solid rgba(245, 158, 11, 0.38);
+}
+
+.cloud-pill-err-sub {
+  background: rgba(239, 68, 68, 0.15);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.34);
 }
 
 .cloud-meta {

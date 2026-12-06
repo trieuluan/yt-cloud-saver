@@ -254,10 +254,18 @@
             </select>
           </label>
           <label class="field grow">
-            <span>Local Server</span>
-            <input id="serverUrlInput" type="text" placeholder="http://127.0.0.1:4873" />
+            <span>MP4 Subtitles</span>
+            <select id="popupSubtitleModeSelect">
+              <option value="auto">✨ Auto (Smart)</option>
+              <option value="always">📝 Always embed</option>
+              <option value="skip">⏭ Off (MP4 only)</option>
+            </select>
           </label>
         </div>
+        <label class="field">
+          <span>Local Server</span>
+          <input id="serverUrlInput" type="text" placeholder="http://127.0.0.1:4873" />
+        </label>
         <div id="settingsMsg" class="hint"></div>
       </div>
 

@@ -3621,17 +3621,52 @@ fn monotonic_progress(last: &mut u8, next: u8) -> u8 {
     *last
 }
 
+fn ytdlp_lang_patterns(language: &str) -> &'static [&'static str] {
+    match lang_key(language) {
+        Some("vie") => &["vi", "vi.*"],
+        Some("eng") => &["en", "en.*"],
+        Some("zho") => &["zh.*", "zh"],
+        Some("jpn") => &["ja", "ja.*"],
+        Some("kor") => &["ko", "ko.*"],
+        Some("fra") => &["fr", "fr.*"],
+        Some("spa") => &["es", "es.*"],
+        Some("deu") => &["de", "de.*"],
+        Some("tha") => &["th", "th.*"],
+        Some("ind") => &["id", "id.*"],
+        Some("rus") => &["ru", "ru.*"],
+        Some("por") => &["pt", "pt.*"],
+        _ => &[],
+    }
+}
+
+fn push_unique_lang(langs: &mut Vec<String>, pattern: &str) {
+    if !pattern.is_empty() && !langs.iter().any(|existing| existing == pattern) {
+        langs.push(pattern.to_string());
+    }
+}
+
 fn subtitle_languages(info: &Value, target: &str) -> String {
-    let mut langs = vec!["en.*".to_string(), "en".into(), "ja".into(), "ko".into(), "zh.*".into(), "vi".into()];
+    let mut langs = Vec::new();
+    let video_language = info.get("language").and_then(Value::as_str).unwrap_or("");
+    for pattern in ytdlp_lang_patterns(target) {
+        push_unique_lang(&mut langs, pattern);
+    }
+    for pattern in ytdlp_lang_patterns(video_language) {
+        push_unique_lang(&mut langs, pattern);
+    }
+    for fallback in ["en.*", "en", "ja", "ko", "zh.*", "vi"] {
+        push_unique_lang(&mut langs, fallback);
+    }
     // ponytail: cap manual languages at 32; raise the cap if wider coverage is needed.
     if let Some(subtitles) = info.get("subtitles").and_then(Value::as_object) {
         let mut keys: Vec<_> = subtitles.iter().filter(|(lang, tracks)| {
             lang.len() <= 35 && lang.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
                 && tracks.as_array().is_some_and(|tracks| !tracks.is_empty())
         }).map(|(lang, _)| lang.as_str()).collect();
-        let video_language = info.get("language").and_then(Value::as_str).unwrap_or("");
         keys.sort_by_key(|lang| (!languages_match(lang, target), !languages_match(lang, video_language), *lang));
-        langs.extend(keys.into_iter().take(32).map(str::to_string));
+        for key in keys.into_iter().take(32) {
+            push_unique_lang(&mut langs, key);
+        }
     }
     langs.join(",")
 }
@@ -3654,6 +3689,86 @@ fn caption_source(cues: &mut [SubtitleCue], manual: bool, lang: &str, target: &s
     } else {
         "youtube-cc"
     }
+}
+
+fn should_try_auto_cc_before_ocr(
+    prefer_ocr_over_auto_cc: bool,
+    ocr_mode: &str,
+    ocr_ready: bool,
+    prefer_whisper_over_auto_cc: bool,
+    use_whisper_fallback: bool,
+) -> bool {
+    let skip_auto_cc_for_ocr = prefer_ocr_over_auto_cc && ocr_mode != "off" && ocr_ready;
+    let prefer_whisper = prefer_whisper_over_auto_cc && use_whisper_fallback;
+    !skip_auto_cc_for_ocr && !prefer_whisper
+}
+
+fn should_try_auto_cc_after_ocr_miss(
+    skip_auto_cc_for_ocr: bool,
+    prefer_whisper_over_auto_cc: bool,
+    use_whisper_fallback: bool,
+) -> bool {
+    let prefer_whisper = prefer_whisper_over_auto_cc && use_whisper_fallback;
+    skip_auto_cc_for_ocr && !prefer_whisper
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_yt_vtt_bundle(
+    ytdlp: &Path,
+    bin_dir: &Path,
+    cookies_browser: &str,
+    url: &str,
+    tmp_dir: &Path,
+    sub_langs: &str,
+    target_lang: &str,
+    video_language: &str,
+    manual: bool,
+) -> Option<ExtractedRawBundle> {
+    let _ = fs::create_dir_all(tmp_dir);
+    let out_tmpl = tmp_dir.join("sub").to_string_lossy().to_string();
+    let mut args = vec![
+        "--skip-download",
+        "--no-playlist",
+        if manual { "--write-subs" } else { "--write-auto-subs" },
+        "--sub-format",
+        "vtt",
+        "--sub-langs",
+        sub_langs,
+        "-o",
+        &out_tmpl,
+    ];
+    if !cookies_browser.is_empty() {
+        args.extend(["--cookies-from-browser", cookies_browser]);
+    }
+    args.push(url);
+    let _ = Command::new(ytdlp)
+        .args(&args)
+        .env("PATH", build_env_path(bin_dir))
+        .output()
+        .await;
+    for vtt_path in select_vtt(tmp_dir, target_lang, video_language) {
+        let raw = fs::read_to_string(&vtt_path).unwrap_or_default();
+        let mut cues = parse_vtt_or_srt(&raw);
+        if !cues.is_empty() {
+            let lang = vtt_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("sub."))
+                .unwrap_or("");
+            let source = caption_source(&mut cues, manual, lang, target_lang);
+            let _ = fs::remove_dir_all(tmp_dir);
+            return Some(ExtractedRawBundle {
+                source: source.to_string(),
+                ocr_engine: None,
+                hardsub_box: None,
+                cues,
+                signs: Vec::new(),
+                memory: TranslationMemory::default(),
+            });
+        }
+        let _ = fs::remove_file(vtt_path);
+    }
+    None
 }
 
 async fn extract_raw_cues<F>(
@@ -3686,8 +3801,11 @@ where
     let ocr_ready = crate::ocr::is_ocr_ready(data_dir);
     let skip_auto_cc_for_ocr =
         config.prefer_ocr_over_auto_cc && config.ocr_mode != "off" && ocr_ready;
+    let prefer_whisper = config.prefer_whisper_over_auto_cc && config.use_whisper_fallback;
+    let can_fetch_yt_captions = existing_raw.is_none() && force_source.is_none();
+    let mut yt_meta: Option<(String, String)> = None;
 
-    if existing_raw.is_none() && force_source.is_none() {
+    if can_fetch_yt_captions {
         let mut info_args = vec!["--dump-single-json", "--skip-download", "--no-playlist"];
         if !config.cookies_browser.is_empty() {
             info_args.extend(["--cookies-from-browser", &config.cookies_browser]);
@@ -3696,34 +3814,54 @@ where
         let info = Command::new(&ytdlp).args(&info_args).env("PATH", build_env_path(bin_dir))
             .output().await.ok().filter(|out| out.status.success())
             .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok()).unwrap_or_default();
-        let video_language = info.get("language").and_then(Value::as_str).unwrap_or("");
+        let video_language = info.get("language").and_then(Value::as_str).unwrap_or("").to_string();
         let sub_langs = subtitle_languages(&info, &config.target_lang);
-        let out_tmpl = tmp_dir.join("sub").to_string_lossy().to_string();
-        let allow_auto = !((config.prefer_whisper_over_auto_cc && config.use_whisper_fallback) || skip_auto_cc_for_ocr);
-        for manual in [true, false] {
-            if !manual && !allow_auto { break; }
-            let mut args = vec!["--skip-download", "--no-playlist", if manual { "--write-subs" } else { "--write-auto-subs" }, "--sub-format", "vtt", "--sub-langs", &sub_langs, "-o", &out_tmpl];
-            if !config.cookies_browser.is_empty() { args.extend(["--cookies-from-browser", &config.cookies_browser]); }
-            args.push(url);
-            let _ = Command::new(&ytdlp).args(&args).env("PATH", build_env_path(bin_dir)).output().await;
-            for vtt_path in select_vtt(&tmp_dir, &config.target_lang, video_language) {
-                let raw = fs::read_to_string(&vtt_path).unwrap_or_default();
-                let mut cues = parse_vtt_or_srt(&raw);
-                if !cues.is_empty() {
-                    let lang = vtt_path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("sub.")).unwrap_or("");
-                    let source = caption_source(&mut cues, manual, lang, &config.target_lang);
-                    let _ = fs::remove_dir_all(&tmp_dir);
-                    return Ok(ExtractedRawBundle {
-                        source: source.to_string(),
-                        ocr_engine: None, hardsub_box: None, cues, signs: Vec::new(), memory: TranslationMemory::default(),
-                    });
-                }
-                let _ = fs::remove_file(vtt_path);
+
+        // 1. Always try YT Manual CC first
+        if let Some(bundle) = fetch_yt_vtt_bundle(
+            &ytdlp,
+            bin_dir,
+            &config.cookies_browser,
+            url,
+            &tmp_dir,
+            &sub_langs,
+            &config.target_lang,
+            &video_language,
+            true,
+        )
+        .await
+        {
+            return Ok(bundle);
+        }
+
+        // 2. Try YT Auto CC before OCR when neither OCR nor Whisper takes precedence
+        if should_try_auto_cc_before_ocr(
+            config.prefer_ocr_over_auto_cc,
+            &config.ocr_mode,
+            ocr_ready,
+            config.prefer_whisper_over_auto_cc,
+            config.use_whisper_fallback,
+        ) {
+            if let Some(bundle) = fetch_yt_vtt_bundle(
+                &ytdlp,
+                bin_dir,
+                &config.cookies_browser,
+                url,
+                &tmp_dir,
+                &sub_langs,
+                &config.target_lang,
+                &video_language,
+                false,
+            )
+            .await
+            {
+                return Ok(bundle);
             }
         }
+        yt_meta = Some((video_language, sub_langs));
     }
 
-    // Hardsub & On-Screen Sign Video OCR branch (Apple Vision on macOS / PP-OCRv4 ONNX on Win & Linux)
+    // 3. Hardsub & On-Screen Sign Video OCR branch (Apple Vision on macOS / PP-OCRv4 ONNX on Win & Linux)
     let force_ocr = force_source.as_deref() == Some("ocr");
     let force_whisper = force_source.as_deref() == Some("whisper");
     let has_partial_ocr = existing_raw
@@ -3757,7 +3895,7 @@ where
                 return Ok(bundle_out);
             }
             Ok(None) => {
-                // Auto mode found no hardsub -> proceed cleanly to Whisper fallback below
+                // Auto mode found no hardsub -> proceed to Auto CC (if !prefer_whisper) or Whisper
             }
             Err(err) => {
                 if force_ocr || config.ocr_mode == "ocr_only" || !config.use_whisper_fallback {
@@ -3769,14 +3907,100 @@ where
                     "prepare",
                     "preparing",
                     "prepare",
-                    format!("OCR skipped ({err}), falling back to Whisper STT..."),
+                    format!("OCR skipped ({err}), falling back..."),
                 ));
             }
         }
     }
 
+    // 4a. If OCR took precedence over Auto CC and found no hardsub (and Whisper does NOT override Auto CC),
+    // try YT Auto CC now before falling back to Whisper STT.
+    if can_fetch_yt_captions
+        && should_try_auto_cc_after_ocr_miss(
+            skip_auto_cc_for_ocr,
+            config.prefer_whisper_over_auto_cc,
+            config.use_whisper_fallback,
+        )
+    {
+        if let Some((ref video_language, ref sub_langs)) = yt_meta {
+            if let Some(bundle) = fetch_yt_vtt_bundle(
+                &ytdlp,
+                bin_dir,
+                &config.cookies_browser,
+                url,
+                &tmp_dir,
+                sub_langs,
+                &config.target_lang,
+                video_language,
+                false,
+            )
+            .await
+            {
+                return Ok(bundle);
+            }
+        }
+    }
+
+    // 4b. Whisper STT (and if prefer_whisper was enabled and Whisper fails, rescue with YT Auto CC)
+    match extract_whisper_cues(
+        data_dir,
+        bin_dir,
+        config,
+        &ytdlp,
+        url,
+        video_id,
+        title,
+        &tmp_dir,
+        existing_raw,
+        on_event,
+    )
+    .await
+    {
+        Ok(bundle) => Ok(bundle),
+        Err(whisper_err) => {
+            if can_fetch_yt_captions && prefer_whisper {
+                if let Some((ref video_language, ref sub_langs)) = yt_meta {
+                    if let Some(bundle) = fetch_yt_vtt_bundle(
+                        &ytdlp,
+                        bin_dir,
+                        &config.cookies_browser,
+                        url,
+                        &tmp_dir,
+                        sub_langs,
+                        &config.target_lang,
+                        video_language,
+                        false,
+                    )
+                    .await
+                    {
+                        return Ok(bundle);
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&tmp_dir);
+            Err(whisper_err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn extract_whisper_cues<F>(
+    data_dir: &Path,
+    bin_dir: &Path,
+    config: &AppConfig,
+    ytdlp: &Path,
+    url: &str,
+    video_id: &str,
+    title: &str,
+    tmp_dir: &Path,
+    existing_raw: Option<RawCuesCache>,
+    on_event: &F,
+) -> Result<ExtractedRawBundle, String>
+where
+    F: Fn(TranslateEvent),
+{
     if !config.use_whisper_fallback {
-        let _ = fs::remove_dir_all(&tmp_dir);
+        let _ = fs::remove_dir_all(tmp_dir);
         return Err(
             "No YouTube captions found (and whisper.cpp fallback is disabled).".to_string(),
         );
@@ -3784,7 +4008,7 @@ where
 
     let is_cloud = config.whisper_mode == "cloud";
     if is_cloud && config.whisper_cloud_api_key.trim().is_empty() {
-        let _ = fs::remove_dir_all(&tmp_dir);
+        let _ = fs::remove_dir_all(tmp_dir);
         return Err("Whisper Cloud API Key is required (configure in AI & Translate)".to_string());
     }
 
@@ -3795,7 +4019,7 @@ where
             find_binary("whisper-cli", bin_dir)
                 .or_else(|| find_binary("whisper", bin_dir))
                 .ok_or_else(|| {
-                    let _ = fs::remove_dir_all(&tmp_dir);
+                    let _ = fs::remove_dir_all(tmp_dir);
                     "No YouTube captions found. Install whisper.cpp (brew install whisper-cpp) for audio transcription.".to_string()
                 })?,
         )
@@ -3805,7 +4029,7 @@ where
         .ok_or_else(|| "ffmpeg is required for whisper transcription".to_string())?;
     let mut total_duration_ms = None;
     let mut chunk_files = if existing_raw.is_some() {
-        list_chunk_audio(&tmp_dir, is_cloud)
+        list_chunk_audio(tmp_dir, is_cloud)
     } else {
         Vec::new()
     };
@@ -3840,7 +4064,7 @@ where
             "download_audio",
             "Downloading audio...",
         ));
-        let mut dl_child = Command::new(&ytdlp)
+        let mut dl_child = Command::new(ytdlp)
             .args(&dl_args)
             .env("PATH", build_env_path(bin_dir))
             .stdout(std::process::Stdio::piped())
@@ -3928,7 +4152,7 @@ where
 
             let _ = fs::remove_file(&audio_raw);
             if !ff_out.status.success() {
-                let _ = fs::remove_dir_all(&tmp_dir);
+                let _ = fs::remove_dir_all(tmp_dir);
                 return Err("Failed to convert audio chunks".to_string());
             }
         } else {
@@ -3972,18 +4196,18 @@ where
                 seg_pattern.to_string_lossy().to_string(),
             ]);
             if let Ok(ff_out) = Command::new(&ffmpeg).args(&ff_args).output().await {
-                if ff_out.status.success() && !list_chunk_audio(&tmp_dir, is_cloud).is_empty() {
+                if ff_out.status.success() && !list_chunk_audio(tmp_dir, is_cloud).is_empty() {
                     drive_fallback_ok = true;
                 }
             }
 
             if !drive_fallback_ok {
-                let _ = fs::remove_dir_all(&tmp_dir);
+                let _ = fs::remove_dir_all(tmp_dir);
                 return Err(ytdlp_detail);
             }
         }
 
-        chunk_files = list_chunk_audio(&tmp_dir, is_cloud);
+        chunk_files = list_chunk_audio(tmp_dir, is_cloud);
         if let Some(ref raw) = existing_raw {
             chunk_files.retain(|p| {
                 let keep = parse_chunk_index(p).unwrap_or(0) >= raw.completed_chunks;
@@ -4010,14 +4234,14 @@ where
     };
     let model_path = whisper_model_path(data_dir, model_name);
     if !is_cloud && !model_path.is_file() {
-        let _ = fs::remove_dir_all(&tmp_dir);
+        let _ = fs::remove_dir_all(tmp_dir);
         return Err(format!(
             "Whisper model 'ggml-{model_name}.bin' is not downloaded. Go to AI & Translate to download it."
         ));
     }
 
     if chunk_files.is_empty() && existing_raw.is_none() {
-        let _ = fs::remove_dir_all(&tmp_dir);
+        let _ = fs::remove_dir_all(tmp_dir);
         return Err("No audio chunks produced by ffmpeg".to_string());
     }
 
@@ -4342,7 +4566,7 @@ where
         .await?;
     }
 
-    let _ = fs::remove_dir_all(&tmp_dir);
+    let _ = fs::remove_dir_all(tmp_dir);
     if raw_all.is_empty() {
         return Err("Whisper produced empty subtitles".to_string());
     }
@@ -5742,6 +5966,37 @@ esac
         assert!(auto[0].translated.is_empty());
         assert_eq!(caption_source(&mut cues, true, "vi-VN", "Vietnamese"), "youtube-cc-target");
         assert_eq!(cues[0].translated, cues[0].original);
+
+        let mut fr_cues = parse_vtt_or_srt("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nBonjour\n");
+        assert_eq!(caption_source(&mut fr_cues, true, "fr-FR", "French"), "youtube-cc-target");
+        assert_eq!(fr_cues[0].translated, "Bonjour");
+    }
+
+    #[test]
+    fn subtitle_languages_covers_non_vietnamese_targets() {
+        use super::subtitle_languages;
+        let info = serde_json::json!({"language": "ja", "subtitles": {"fr-FR": [{}]}});
+        let fr = subtitle_languages(&info, "French");
+        assert!(fr.contains("fr,fr.*"), "missing French pattern: {fr}");
+        let es = subtitle_languages(&serde_json::json!({}), "Spanish");
+        assert!(es.contains("es,es.*"), "missing Spanish pattern: {es}");
+    }
+
+    #[test]
+    fn auto_cc_priority_matches_ocr_and_whisper_toggles() {
+        use super::{should_try_auto_cc_after_ocr_miss, should_try_auto_cc_before_ocr};
+        // 1. prefer_ocr=true, ocr_ready=true, prefer_whisper=false -> try Auto CC AFTER OCR miss
+        assert!(!should_try_auto_cc_before_ocr(true, "auto", true, false, true));
+        assert!(should_try_auto_cc_after_ocr_miss(true, false, true));
+        // 2. prefer_ocr=true, ocr_ready=true, prefer_whisper=true -> Whisper before Auto CC
+        assert!(!should_try_auto_cc_before_ocr(true, "auto", true, true, true));
+        assert!(!should_try_auto_cc_after_ocr_miss(true, true, true));
+        // 3. prefer_ocr=false, prefer_whisper=false -> Auto CC BEFORE OCR
+        assert!(should_try_auto_cc_before_ocr(false, "auto", true, false, true));
+        assert!(!should_try_auto_cc_after_ocr_miss(false, false, true));
+        // 4. prefer_ocr=false, prefer_whisper=true -> Whisper before Auto CC
+        assert!(!should_try_auto_cc_before_ocr(false, "auto", true, true, true));
+        assert!(!should_try_auto_cc_after_ocr_miss(false, true, true));
     }
 
     #[test]

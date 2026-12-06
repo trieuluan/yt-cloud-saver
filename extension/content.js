@@ -22,20 +22,23 @@
     auto: {
       value: 'auto',
       label: 'Tự động',
+      actionLabel: 'Lưu + Tự động dịch sub',
       icon: '✨',
-      desc: 'Bỏ qua nếu video đã là tiếng Việt (không có hardsub ngoại ngữ).',
+      desc: 'Bỏ qua nếu video đã trùng ngôn ngữ đích (không có hardsub ngoại ngữ).',
     },
     always: {
       value: 'always',
       label: 'Luôn gắn',
+      actionLabel: 'Lưu + Luôn dịch & gắn sub',
       icon: '📝',
-      desc: 'Luôn dịch/OCR và gắn track phụ đề vào MP4.',
+      desc: 'Luôn dịch/OCR và gắn track phụ đề .srt vào MP4.',
     },
     skip: {
       value: 'skip',
-      label: 'Bỏ qua',
+      label: 'Chỉ MP4',
+      actionLabel: 'Chỉ lưu MP4 gốc (Nhanh)',
       icon: '⏭',
-      desc: 'Chỉ tải & lưu MP4 gốc, không dịch phụ đề.',
+      desc: 'Tải & lưu thẳng MP4 gốc, không kiểm tra hay dịch phụ đề.',
     },
   };
 
@@ -202,6 +205,7 @@
   let saveMenuEl = null;
   let menuModeSectionEl = null;
   let menuDoneSectionEl = null;
+  let menuCacheBannerEl = null;
   let menuAttachAnywayEl = null;
   let removeConfirmArmed = false;
 
@@ -258,17 +262,22 @@
     if (!menuModeSectionEl) return;
     const defaultMode = modeCtrl.getDefaultMode();
     const activeMode = modeCtrl.getActiveMode();
-    menuModeSectionEl.querySelectorAll('.mode-opt').forEach((opt) => {
-      const m = opt.dataset.mode;
+    menuModeSectionEl.querySelectorAll('.mode-opt-row').forEach((row) => {
+      const m = row.dataset.modeRow;
+      const opt = row.querySelector('.mode-opt');
       const isSelected = m === activeMode;
       const isDefault = m === defaultMode;
-      opt.classList.toggle('selected', isSelected);
-      opt.setAttribute('aria-checked', String(isSelected));
-      const badge = opt.querySelector('.badge-default');
+      row.classList.toggle('selected', isSelected);
+      if (opt) opt.setAttribute('aria-checked', String(isSelected));
+      const badge = row.querySelector('.badge-default');
       if (badge) badge.hidden = !isDefault;
-      const check = opt.querySelector('.mode-check');
-      if (check) check.textContent = isSelected ? '✓' : '';
+      const pinBtn = row.querySelector('.btn-pin-default');
+      if (pinBtn) pinBtn.hidden = isDefault;
     });
+  }
+
+  function hasCachedCompleteSubtitles() {
+    return Boolean(subBundle && !subBundle.partial && Array.isArray(subBundle.cues) && subBundle.cues.length > 0);
   }
 
   function openSaveMenu(focusFirst = false) {
@@ -276,8 +285,15 @@
     const isDone = currentJob?.status === 'done' || isSavedInCloud;
     if (menuModeSectionEl) menuModeSectionEl.hidden = isDone;
     if (menuDoneSectionEl) menuDoneSectionEl.hidden = !isDone;
+    if (menuCacheBannerEl) {
+      menuCacheBannerEl.hidden = isDone || !hasCachedCompleteSubtitles();
+    }
     if (menuAttachAnywayEl) {
-      menuAttachAnywayEl.hidden = currentJob?.subtitleDecision !== 'skipped_same_lang';
+      const d = currentJob?.subtitleDecision;
+      const canRetryAttach = d === 'skipped_same_lang' || d === 'embed_failed' || d === 'failed_fallback';
+      menuAttachAnywayEl.hidden = !canRetryAttach;
+      menuAttachAnywayEl.textContent =
+        d === 'embed_failed' || d === 'failed_fallback' ? '↻ Thử gắn lại sub' : '↻ Gắn sub anyway';
     }
     renderModeMenuOptions();
     saveMenuEl.classList.add('open');
@@ -285,7 +301,7 @@
     positionSaveMenu();
     if (focusFirst) {
       const items = getVisibleMenuItems();
-      const selected = items.find((el) => el.classList.contains('selected')) || items[0];
+      const selected = items.find((el) => el.closest('.mode-opt-row')?.classList.contains('selected')) || items[0];
       selected?.focus();
     }
   }
@@ -445,7 +461,7 @@
           top: calc(100% + 8px);
           bottom: auto;
           left: 0;
-          width: 276px;
+          width: 318px;
           max-width: calc(100vw - 32px);
           background: #1b1f29;
           border: 1px solid #2e3444;
@@ -496,36 +512,99 @@
         :host(.light) .menu-head {
           color: #6b7280;
         }
-        .mode-opt {
+        .menu-cache-banner {
+          margin: 0 4px 4px;
+          padding: 6px 9px;
+          border-radius: 8px;
+          background: rgba(6, 182, 212, 0.14);
+          border: 1px solid rgba(34, 211, 238, 0.3);
+          color: #a5f3fc;
+          font-size: 11px;
+          line-height: 1.35;
+        }
+        .menu-cache-banner[hidden] {
+          display: none;
+        }
+        :host(.light) .menu-cache-banner {
+          background: #ecfeff;
+          border-color: #67e8f9;
+          color: #0e7490;
+        }
+        .mode-opt-row {
           width: 100%;
           border: 1px solid transparent;
           border-radius: 8px;
-          background: transparent;
-          color: #e2e8f0;
-          padding: 8px 9px;
-          text-align: left;
-          cursor: pointer;
           display: flex;
           align-items: flex-start;
           justify-content: space-between;
-          gap: 8px;
+          gap: 6px;
+          padding: 2px 6px 2px 2px;
+        }
+        .mode-opt-row:hover {
+          background: #272d3b;
+        }
+        :host(.light) .mode-opt-row:hover {
+          background: #f3f4f6;
+        }
+        .mode-opt-row.selected {
+          background: rgba(59, 130, 246, 0.14);
+          border-color: rgba(59, 130, 246, 0.4);
+        }
+        .mode-opt {
+          flex: 1;
+          min-width: 0;
+          border: none;
+          border-radius: 6px;
+          background: transparent;
+          color: #e2e8f0;
+          padding: 6px 7px;
+          text-align: left;
+          cursor: pointer;
+          display: flex;
+          flex-direction: column;
           min-height: 36px;
           font-family: inherit;
         }
         :host(.light) .mode-opt {
           color: #111827;
         }
-        .mode-opt:hover {
-          background: #272d3b;
+        .mode-opt-side {
+          flex-shrink: 0;
+          padding-top: 7px;
+          display: flex;
+          align-items: center;
         }
-        :host(.light) .mode-opt:hover {
+        .btn-pin-default {
+          border: 1px solid rgba(255, 255, 255, 0.16);
+          background: rgba(255, 255, 255, 0.08);
+          color: #cbd5e1;
+          font-family: inherit;
+          font-size: 10px;
+          font-weight: 600;
+          padding: 2px 7px;
+          border-radius: 999px;
+          cursor: pointer;
+          white-space: nowrap;
+        }
+        .btn-pin-default:hover {
+          background: rgba(59, 130, 246, 0.28);
+          border-color: rgba(59, 130, 246, 0.55);
+          color: #fff;
+        }
+        .btn-pin-default[hidden] {
+          display: none;
+        }
+        :host(.light) .btn-pin-default {
           background: #f3f4f6;
+          border-color: #d1d5db;
+          color: #374151;
         }
-        .mode-opt.selected {
-          background: rgba(59, 130, 246, 0.14);
-          border-color: rgba(59, 130, 246, 0.4);
+        :host(.light) .btn-pin-default:hover {
+          background: #dbeafe;
+          border-color: #93c5fd;
+          color: #1d4ed8;
         }
-        .mode-opt:focus-visible, .menu-item:focus-visible, .btn-inline-override:focus-visible {
+        .mode-opt:focus-visible, .btn-pin-default:focus-visible, .menu-item:focus-visible, .btn-inline-override:focus-visible {
           outline: 2px solid #3ea6ff;
           outline-offset: 1px;
         }
@@ -639,6 +718,11 @@
           border-color: rgba(245, 158, 11, 0.32);
           color: #fde68a;
         }
+        .ext-decision-chip[data-kind="error-warn"] {
+          background: rgba(239, 68, 68, 0.14);
+          border-color: rgba(239, 68, 68, 0.38);
+          color: #fecaca;
+        }
         :host(.light) .ext-decision-chip {
           background: #f3f4f6;
           border-color: #d1d5db;
@@ -648,6 +732,11 @@
           background: rgba(245, 158, 11, 0.12);
           border-color: rgba(245, 158, 11, 0.4);
           color: #92400e;
+        }
+        :host(.light) .ext-decision-chip[data-kind="error-warn"] {
+          background: rgba(220, 38, 38, 0.1);
+          border-color: rgba(220, 38, 38, 0.35);
+          color: #991b1b;
         }
         .btn-inline-override {
           min-height: 28px;
@@ -687,30 +776,40 @@
           <div class="menu-section menu-mode-section">
             <div class="menu-head">
               <span>Phụ đề khi lưu MP4</span>
-              <span>Lần bấm này</span>
+              <span>Bấm là lưu ngay ⚡</span>
             </div>
-            <button type="button" class="mode-opt selected" data-mode="auto" role="menuitemradio" aria-checked="true">
-              <div>
-                <div class="mode-opt-title">${MODE_META.auto.icon} ${MODE_META.auto.label} <span class="badge-default">Mặc định</span></div>
+            <div class="menu-cache-banner" hidden>⚡ Đã có sẵn bản dịch AI CC — gắn thẳng vào MP4 (0s)</div>
+            <div class="mode-opt-row selected" data-mode-row="auto">
+              <button type="button" class="mode-opt" data-mode="auto" role="menuitemradio" aria-checked="true">
+                <div class="mode-opt-title">${MODE_META.auto.icon} ${MODE_META.auto.actionLabel || MODE_META.auto.label}</div>
                 <div class="mode-opt-desc">${MODE_META.auto.desc}</div>
+              </button>
+              <div class="mode-opt-side">
+                <span class="badge-default">Mặc định ✓</span>
+                <button type="button" class="btn-pin-default" data-set-default="auto" hidden>Đặt mặc định</button>
               </div>
-              <span class="mode-check">✓</span>
-            </button>
-            <button type="button" class="mode-opt" data-mode="always" role="menuitemradio" aria-checked="false">
-              <div>
-                <div class="mode-opt-title">${MODE_META.always.icon} ${MODE_META.always.label} <span class="badge-default" hidden>Mặc định</span></div>
+            </div>
+            <div class="mode-opt-row" data-mode-row="always">
+              <button type="button" class="mode-opt" data-mode="always" role="menuitemradio" aria-checked="false">
+                <div class="mode-opt-title">${MODE_META.always.icon} ${MODE_META.always.actionLabel || MODE_META.always.label}</div>
                 <div class="mode-opt-desc">${MODE_META.always.desc}</div>
+              </button>
+              <div class="mode-opt-side">
+                <span class="badge-default" hidden>Mặc định ✓</span>
+                <button type="button" class="btn-pin-default" data-set-default="always">Đặt mặc định</button>
               </div>
-              <span class="mode-check"></span>
-            </button>
-            <button type="button" class="mode-opt" data-mode="skip" role="menuitemradio" aria-checked="false">
-              <div>
-                <div class="mode-opt-title">${MODE_META.skip.icon} ${MODE_META.skip.label} <span class="badge-default" hidden>Mặc định</span></div>
+            </div>
+            <div class="mode-opt-row" data-mode-row="skip">
+              <button type="button" class="mode-opt" data-mode="skip" role="menuitemradio" aria-checked="false">
+                <div class="mode-opt-title">${MODE_META.skip.icon} ${MODE_META.skip.actionLabel || MODE_META.skip.label}</div>
                 <div class="mode-opt-desc">${MODE_META.skip.desc}</div>
+              </button>
+              <div class="mode-opt-side">
+                <span class="badge-default" hidden>Mặc định ✓</span>
+                <button type="button" class="btn-pin-default" data-set-default="skip">Đặt mặc định</button>
               </div>
-              <span class="mode-check"></span>
-            </button>
-            <div class="menu-foot-note">Chỉ áp dụng cho lần bấm này · Tự về mặc định ở video sau.</div>
+            </div>
+            <div class="menu-foot-note">Chọn dòng = lưu ngay video này · Bấm "Đặt mặc định" để nhớ cho các video sau.</div>
           </div>
           <div class="menu-section menu-done-section" hidden>
             <button type="button" class="menu-item" data-act="play" role="menuitem">▶ Play from Cloud</button>
@@ -736,6 +835,7 @@
     saveMenuEl = shadow.querySelector('.save-menu');
     menuModeSectionEl = shadow.querySelector('.menu-mode-section');
     menuDoneSectionEl = shadow.querySelector('.menu-done-section');
+    menuCacheBannerEl = shadow.querySelector('.menu-cache-banner');
     menuAttachAnywayEl = shadow.querySelector('[data-act="attach-anyway"]');
     chipEl = shadow.querySelector('.ext-decision-chip');
     chipTextEl = shadow.querySelector('.chip-text');
@@ -759,14 +859,33 @@
       e.stopPropagation();
       triggerAttachSubAnyway();
     });
-    saveMenuEl.addEventListener('click', (e) => {
+    saveMenuEl.addEventListener('click', async (e) => {
       e.stopPropagation();
+      const pinBtn = e.target.closest('[data-set-default]');
+      if (pinBtn) {
+        const nextDefault = pinBtn.dataset.setDefault;
+        if (!nextDefault) return;
+        pinBtn.disabled = true;
+        try {
+          await sendBg('SAVE_CONFIG', { payload: { subtitleMode: nextDefault } });
+          modeCtrl.setDefaultMode(nextDefault);
+          modeCtrl.resetOverride();
+          renderModeMenuOptions();
+          renderJobState(currentJob);
+        } catch {
+          // Server offline — keep current default
+        } finally {
+          pinBtn.disabled = false;
+        }
+        return;
+      }
       const modeOpt = e.target.closest('.mode-opt');
       if (modeOpt) {
-        modeCtrl.selectMode(modeOpt.dataset.mode);
-        renderModeMenuOptions();
-        renderJobState(currentJob);
-        closeSaveMenu(true);
+        const chosenMode = modeOpt.dataset.mode;
+        const videoId = getVideoId();
+        if (videoId && chosenMode) {
+          await triggerSaveVideo(videoId, chosenMode);
+        }
         return;
       }
       const item = e.target.closest('.menu-item');
@@ -922,7 +1041,7 @@
     chipTextEl.textContent = info.message;
     chipBtnEl.hidden = !info.showAttachAnyway;
     chipBtnEl.disabled = false;
-    chipBtnEl.textContent = 'Gắn sub anyway';
+    chipBtnEl.textContent = info.buttonText || 'Gắn sub anyway';
     chipEl.classList.add('visible');
   }
 
@@ -2342,11 +2461,13 @@
 
   window.addEventListener('yt-navigate-finish', () => {
     ensureButton();
+    refreshDefaultModeFromConfig();
     syncCurrentVideoJob();
   });
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
+      refreshDefaultModeFromConfig();
       const vid = getVideoId();
       if (vid) {
         sendBg('SET_ACTIVE_VIDEO', { videoId: vid, title: getVideoTitle() }).catch(() => {});

@@ -3,7 +3,7 @@ use crate::tools::{
     build_env_path, find_binary, scan_remote_videos, scan_subtitle_video_ids, verify_remote_ready,
     CloudFileInfo,
 };
-use crate::translate::{classify_track_error, iso639_2_lang_code, languages_match, translate_video_subtitles, write_srt_file, TrackError, TranslateEvent};
+use crate::translate::{classify_track_error, iso639_2_lang_code, languages_match, load_cached_subtitles, translate_video_subtitles, write_srt_file, SubtitleBundle, TrackError, TranslateEvent};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -663,6 +663,71 @@ async fn mux_subtitles(ffmpeg: &Path, video: &Path, srt: &Path, output: &Path, t
     if status.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&status.stderr).into_owned()) }
 }
 
+fn summarize_embed_error(err: &str) -> String {
+    let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or(err).trim();
+    let mut out = String::new();
+    for ch in line.chars().take(120) {
+        out.push(ch);
+    }
+    if line.chars().count() > 120 {
+        out.push('…');
+    }
+    if out.is_empty() {
+        "Lỗi không xác định".to_string()
+    } else {
+        out
+    }
+}
+
+fn classify_mux_outcome(
+    mux_res: Result<Option<String>, String>,
+    mode: SubtitleEmbedMode,
+    uncertain_lang: bool,
+    uncertain_reason: Option<String>,
+) -> (&'static str, Option<String>, Option<String>) {
+    match mux_res {
+        Ok(source) => {
+            if uncertain_lang
+                && mode == SubtitleEmbedMode::Auto
+                && source.as_deref() != Some("youtube-cc-target")
+            {
+                (
+                    "uncertain_embedded",
+                    source,
+                    uncertain_reason.or_else(|| {
+                        Some("Không chắc ngôn ngữ · Đã dịch & gắn sub an toàn".to_string())
+                    }),
+                )
+            } else {
+                ("embedded", source, None)
+            }
+        }
+        Err(err) => (
+            "embed_failed",
+            None,
+            Some(format!(
+                "Chưa gắn được sub ({}) · Đã lưu MP4 gốc",
+                summarize_embed_error(&err)
+            )),
+        ),
+    }
+}
+
+async fn write_and_mux_bundle(
+    ffmpeg: Option<&Path>,
+    job_dir: &Path,
+    file_path: &Path,
+    bundle: &SubtitleBundle,
+) -> Result<Option<String>, String> {
+    let ffmpeg = ffmpeg.ok_or_else(|| "ffmpeg chưa được cài đặt".to_string())?;
+    let srt = job_dir.join("sub.srt");
+    let output = job_dir.join("sub_video.mp4");
+    write_srt_file(bundle, &srt)?;
+    mux_subtitles(ffmpeg, file_path, &srt, &output, &bundle.target_lang).await?;
+    fs::rename(&output, file_path).map_err(|e| e.to_string())?;
+    Ok(subtitle_source(&bundle.source))
+}
+
 #[cfg(test)]
 mod subtitle_mode_tests {
     use super::*;
@@ -743,6 +808,57 @@ mod subtitle_mode_tests {
         let streams = subtitle_streams(ffmpeg.as_ref(), &second).await.unwrap();
         assert_eq!(streams, vec![("vie".into(), true), ("vie".into(), false)]);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn classify_mux_outcome_distinguishes_embedded_uncertain_and_failed() {
+        assert_eq!(
+            classify_mux_outcome(Ok(Some("youtube-cc".into())), SubtitleEmbedMode::Auto, false, None),
+            ("embedded", Some("youtube-cc".into()), None)
+        );
+        assert_eq!(
+            classify_mux_outcome(
+                Ok(Some("whisper".into())),
+                SubtitleEmbedMode::Auto,
+                true,
+                Some("Độ tin cậy nhận diện thấp (58%)".into())
+            ),
+            (
+                "uncertain_embedded",
+                Some("whisper".into()),
+                Some("Độ tin cậy nhận diện thấp (58%)".into())
+            )
+        );
+        // Ready-made target Manual CC is never marked uncertain even if probe didn't run
+        assert_eq!(
+            classify_mux_outcome(
+                Ok(Some("youtube-cc-target".into())),
+                SubtitleEmbedMode::Auto,
+                true,
+                None
+            ),
+            ("embedded", Some("youtube-cc-target".into()), None)
+        );
+        let (dec, src, reason) = classify_mux_outcome(
+            Err("Gemini 429 quota exceeded".into()),
+            SubtitleEmbedMode::Auto,
+            false,
+            None,
+        );
+        assert_eq!(dec, "embed_failed");
+        assert_eq!(src, None);
+        assert!(reason.unwrap().contains("Gemini 429 quota exceeded"));
+    }
+
+    #[test]
+    fn target_manual_subtitles_support_all_languages() {
+        let info: DownloadInfo = serde_json::from_str(
+            r#"{"subtitles":{"fr-FR":[{}],"ja":[{}]},"language":"en","duration":120}"#,
+        )
+        .unwrap();
+        assert!(info.has_target_subtitles("French"));
+        assert!(info.has_target_subtitles("Japanese"));
+        assert!(!info.has_target_subtitles("Vietnamese"));
     }
 }
 
@@ -2700,53 +2816,92 @@ impl JobManager {
         let mut source = None;
         if mode != SubtitleEmbedMode::Skip {
             let ffmpeg = find_binary("ffmpeg", &self.bin_dir);
-            if mode == SubtitleEmbedMode::Auto {
-                self.update_job(&job.id, None, None, Some(JobStage::Code("checking_sub_lang")), None, None).await;
-            }
-            if mode == SubtitleEmbedMode::Auto {
-                probe.target_softsub = info.as_ref().is_some_and(|i| i.has_target_subtitles(&config.target_lang));
-                if !probe.target_softsub {
+            let cached_bundle = video_id
+                .as_deref()
+                .and_then(|vid| load_cached_subtitles(&self.data_dir, vid, &config.target_lang))
+                .filter(|b| !b.partial && !b.cues.is_empty());
+            if let Some(bundle) = cached_bundle {
+                self.update_job(&job.id, None, Some(99), Some(JobStage::Code("embedding_subs")), None, None).await;
+                let mux_res = write_and_mux_bundle(ffmpeg.as_deref(), job_dir, &file_path, &bundle).await;
+                let (dec, src, rsn) = classify_mux_outcome(mux_res, mode, false, None);
+                decision = dec;
+                source = src;
+                reason = rsn;
+            } else {
+                let yt_has_target_manual_sub = info
+                    .as_ref()
+                    .is_some_and(|i| i.has_target_subtitles(&config.target_lang));
+                let mut uncertain_lang = false;
+                let mut uncertain_reason: Option<String> = None;
+                if mode == SubtitleEmbedMode::Auto {
+                    self.update_job(&job.id, None, None, Some(JobStage::Code("checking_sub_lang")), None, None).await;
                     if let Some(ffmpeg) = ffmpeg.as_ref() {
                         if let Ok(streams) = subtitle_streams(ffmpeg, &file_path).await {
                             probe.target_softsub = streams.iter().any(|(lang, _)| languages_match(lang, &config.target_lang));
                         }
                     }
-                }
-            }
-            if mode == SubtitleEmbedMode::Auto && !probe.target_softsub {
-                if let Some(duration) = info.as_ref().and_then(|i| i.duration) {
-                    let live = info.as_ref().is_some_and(|i| i.is_live.unwrap_or(false) || i.live_status.as_deref() == Some("was_live"));
-                    if let Ok(Some(audio)) = crate::translate::detect_audio_language_30s(&file_path, duration, live, &self.data_dir, &self.bin_dir, config).await {
-                        probe.no_speech = !audio.has_speech && audio.both_samples_without_speech;
-                        if audio.has_speech {
-                            probe.audio = Some((audio.language, audio.confidence.unwrap_or(0.0) as f32));
-                        }
-                        if probe.no_speech || probe.audio.as_ref().is_some_and(|(lang, confidence)| languages_match(lang, &config.target_lang) && *confidence >= 0.70) {
-                            probe.foreign_hardsub = crate::ocr::pipeline::has_foreign_hardsub(&self.data_dir, &self.bin_dir, config, &file_path, job_dir, &|_| {}).await.ok();
+                    if !probe.target_softsub && !yt_has_target_manual_sub {
+                        if let Some(duration) = info.as_ref().and_then(|i| i.duration) {
+                            let live = info.as_ref().is_some_and(|i| i.is_live.unwrap_or(false) || i.live_status.as_deref() == Some("was_live"));
+                            if let Ok(Some(audio)) = crate::translate::detect_audio_language_30s(&file_path, duration, live, &self.data_dir, &self.bin_dir, config).await {
+                                probe.no_speech = !audio.has_speech && audio.both_samples_without_speech;
+                                if audio.has_speech {
+                                    probe.audio = Some((audio.language, audio.confidence.unwrap_or(0.0) as f32));
+                                }
+                                if probe.no_speech || probe.audio.as_ref().is_some_and(|(lang, confidence)| languages_match(lang, &config.target_lang) && *confidence >= 0.70) {
+                                    probe.foreign_hardsub = crate::ocr::pipeline::has_foreign_hardsub(&self.data_dir, &self.bin_dir, config, &file_path, job_dir, &|_| {}).await.ok();
+                                }
+                                if let Some((ref lang, confidence)) = probe.audio {
+                                    if languages_match(lang, &config.target_lang) && confidence < 0.70 {
+                                        uncertain_lang = true;
+                                        uncertain_reason = Some(format!(
+                                            "Độ tin cậy nhận diện thấp ({:.0}%) · Đã dịch & gắn sub an toàn",
+                                            confidence * 100.0
+                                        ));
+                                    } else if languages_match(lang, &config.target_lang) && probe.foreign_hardsub.is_none() {
+                                        uncertain_lang = true;
+                                        uncertain_reason = Some("Không chắc hardsub ngoại ngữ · Đã dịch & gắn sub an toàn".to_string());
+                                    }
+                                } else if probe.no_speech && probe.foreign_hardsub.is_none() {
+                                    uncertain_lang = true;
+                                    uncertain_reason = Some("Không chắc chữ trên hình · Đã dịch & gắn sub an toàn".to_string());
+                                } else if !probe.no_speech && probe.audio.is_none() {
+                                    uncertain_lang = true;
+                                    uncertain_reason = Some("Không chắc ngôn ngữ audio · Đã dịch & gắn sub an toàn".to_string());
+                                }
+                            } else {
+                                uncertain_lang = true;
+                                uncertain_reason = Some("Không nhận diện được ngôn ngữ · Đã dịch & gắn sub an toàn".to_string());
+                            }
                         }
                     }
                 }
-            }
-            let skip = should_skip_subtitles(mode, &probe, &file_path, &config.target_lang);
-            if skip {
-                decision = "skipped_same_lang";
-                reason = Some(if probe.target_softsub { "Đã có phụ đề ngôn ngữ đích" } else if probe.no_speech { "Không phát hiện lời nói hoặc hardsub ngoại ngữ" } else { "Audio cùng ngôn ngữ đích, không phát hiện hardsub ngoại ngữ" }.to_string());
-                self.update_job(&job.id, None, None, Some(JobStage::Code("sub_skipped_same_lang")), None, None).await;
-            } else {
-                decision = "failed_fallback";
-                reason = Some("Subtitle translation or embedding failed; original video retained".to_string());
-                self.update_job(&job.id, None, Some(99), Some(JobStage::Code("embedding_subs")), None, None).await;
-                if let (Some(vid), Some(ffmpeg)) = (&video_id, ffmpeg) {
-                    if let Ok(bundle) = translate_video_subtitles(&self.data_dir, &self.bin_dir, config, &job.url, vid, &job.title, |_| {}).await {
-                        source = subtitle_source(&bundle.source);
-                        let srt = job_dir.join("sub.srt");
-                        let output = job_dir.join("sub_video.mp4");
-                        if write_srt_file(&bundle, &srt).is_ok()
-                            && mux_subtitles(ffmpeg.as_ref(), &file_path, &srt, &output, &bundle.target_lang).await.is_ok()
-                            && fs::rename(&output, &file_path).is_ok() {
-                            decision = "embedded"; reason = None;
+                let skip = !yt_has_target_manual_sub && should_skip_subtitles(mode, &probe, &file_path, &config.target_lang);
+                if skip {
+                    decision = "skipped_same_lang";
+                    reason = Some(if probe.target_softsub {
+                        "File MP4 đã có sẵn phụ đề ngôn ngữ đích"
+                    } else if probe.no_speech {
+                        "Không phát hiện lời nói hoặc hardsub ngoại ngữ"
+                    } else {
+                        "Audio trùng ngôn ngữ đích, không phát hiện hardsub ngoại ngữ"
+                    }.to_string());
+                    self.update_job(&job.id, None, None, Some(JobStage::Code("sub_skipped_same_lang")), None, None).await;
+                } else {
+                    self.update_job(&job.id, None, Some(99), Some(JobStage::Code("embedding_subs")), None, None).await;
+                    let mux_res = match &video_id {
+                        Some(vid) => {
+                            match translate_video_subtitles(&self.data_dir, &self.bin_dir, config, &job.url, vid, &job.title, |_| {}).await {
+                                Ok(bundle) => write_and_mux_bundle(ffmpeg.as_deref(), job_dir, &file_path, &bundle).await,
+                                Err(err) => Err(err),
+                            }
                         }
-                    }
+                        None => Err("Không xác định được videoId để dịch phụ đề".to_string()),
+                    };
+                    let (dec, src, rsn) = classify_mux_outcome(mux_res, mode, uncertain_lang, uncertain_reason);
+                    decision = dec;
+                    source = src;
+                    reason = rsn;
                 }
             }
         }

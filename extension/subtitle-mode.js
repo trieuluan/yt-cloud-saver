@@ -5,20 +5,23 @@
     auto: {
       value: 'auto',
       label: 'Tự động',
+      actionLabel: 'Lưu + Tự động dịch sub',
       icon: '✨',
-      desc: 'Bỏ qua nếu video đã là tiếng Việt (không có hardsub ngoại ngữ).',
+      desc: 'Bỏ qua nếu video đã trùng ngôn ngữ đích (không có hardsub ngoại ngữ).',
     },
     always: {
       value: 'always',
       label: 'Luôn gắn',
+      actionLabel: 'Lưu + Luôn dịch & gắn sub',
       icon: '📝',
-      desc: 'Luôn dịch/OCR và gắn track phụ đề vào MP4.',
+      desc: 'Luôn dịch/OCR và gắn track phụ đề .srt vào MP4.',
     },
     skip: {
       value: 'skip',
-      label: 'Bỏ qua',
+      label: 'Chỉ MP4',
+      actionLabel: 'Chỉ lưu MP4 gốc (Nhanh)',
       icon: '⏭',
-      desc: 'Chỉ tải & lưu MP4 gốc, không dịch phụ đề.',
+      desc: 'Tải & lưu thẳng MP4 gốc, không kiểm tra hay dịch phụ đề.',
     },
   };
 
@@ -94,16 +97,27 @@
       return {
         kind: 'skipped',
         tagText: 'Đã bỏ qua sub',
-        message: 'Video đã là tiếng Việt, bỏ qua dịch & gắn sub',
+        message: job.subtitleReason || 'Video đã trùng ngôn ngữ đích, bỏ qua dịch & gắn sub',
         showAttachAnyway: true,
+        buttonText: 'Gắn sub anyway',
       };
     }
-    if (job.subtitleDecision === 'failed_fallback') {
+    if (job.subtitleDecision === 'uncertain_embedded') {
       return {
         kind: 'uncertain',
-        tagText: 'Vẫn gắn sub',
-        message: 'Vẫn gắn sub (không chắc ngôn ngữ)',
+        tagText: 'Đã gắn sub',
+        message: job.subtitleReason || 'Không chắc ngôn ngữ → Đã dịch & gắn sub',
         showAttachAnyway: false,
+        buttonText: '',
+      };
+    }
+    if (job.subtitleDecision === 'embed_failed' || job.subtitleDecision === 'failed_fallback') {
+      return {
+        kind: 'error-warn',
+        tagText: 'Lỗi gắn sub',
+        message: job.subtitleReason || 'Chưa gắn được sub — đã lưu MP4 gốc',
+        showAttachAnyway: true,
+        buttonText: '↻ Thử gắn lại sub',
       };
     }
     return null;

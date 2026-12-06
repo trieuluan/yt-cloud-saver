@@ -13,7 +13,7 @@ mod tts;
 mod vieneu;
 mod yamnet;
 
-use config::{load_config, save_config, AppConfig, ConfigPatch};
+use config::{load_config, save_config, AppConfig, ConfigPatch, SubtitleEmbedMode};
 use jobs::{build_cloud_library, CloudLibraryItem, EnqueueRequest, Job, JobManager, SavedIdsCache};
 use rclone_stream::RcloneServeManager;
 use serde::Serialize;
@@ -756,7 +756,11 @@ async fn install_app_update(app: tauri::AppHandle, state: State<'_, AppState>) -
 }
 
 #[tauri::command]
-async fn save_url(state: State<'_, AppState>, url: String) -> Result<Job, String> {
+async fn save_url(
+    state: State<'_, AppState>,
+    url: String,
+    subtitle_mode: Option<SubtitleEmbedMode>,
+) -> Result<Job, String> {
     let trimmed = url.trim().to_string();
     if !is_valid_youtube_url(&trimmed) {
         return Err("Please enter a valid YouTube URL (https://youtube.com/... or https://youtu.be/...)".to_string());
@@ -770,7 +774,7 @@ async fn save_url(state: State<'_, AppState>, url: String) -> Result<Job, String
             channel_name: None,
             timestamp: None,
             quality: None,
-            subtitle_mode: None,
+            subtitle_mode,
         })
         .await)
 }

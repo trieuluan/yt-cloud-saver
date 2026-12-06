@@ -71,6 +71,7 @@ const createDirBtn = document.getElementById('createDirBtn');
 const groupByChannelInput = document.getElementById('groupByChannelInput');
 const pathPreview = document.getElementById('pathPreview');
 const qualitySelect = document.getElementById('qualitySelect');
+const popupSubtitleModeSelect = document.getElementById('popupSubtitleModeSelect');
 const serverUrlInput = document.getElementById('serverUrlInput');
 const settingsMsg = document.getElementById('settingsMsg');
 const jobsList = document.getElementById('jobsList');
@@ -526,6 +527,7 @@ async function persistCloudSettings() {
         rcloneRemote: remoteInput.value.trim(),
         groupByChannel: groupByChannelInput.checked,
         quality: qualitySelect.value,
+        ...(popupSubtitleModeSelect ? { subtitleMode: popupSubtitleModeSelect.value } : {}),
       },
     });
     settingsMsg.textContent = '✓ Auto-saved';
@@ -550,12 +552,19 @@ async function loadState() {
     renderTools(health.tools);
     detectedRemotes = health.remotes || [];
 
-    if (health.config && !configHydrated) {
-      configHydrated = true;
-      remoteInput.value = health.config.rcloneRemote || '';
-      groupByChannelInput.checked = Boolean(health.config.groupByChannel);
-      qualitySelect.value = health.config.quality || 'best';
-      updatePathPreview();
+    if (health.config) {
+      const srvSubMode =
+        health.config.subtitleMode || (health.config.embedSubtitles === false ? 'skip' : 'auto');
+      if (popupSubtitleModeSelect && document.activeElement !== popupSubtitleModeSelect) {
+        popupSubtitleModeSelect.value = srvSubMode;
+      }
+      if (!configHydrated) {
+        configHydrated = true;
+        remoteInput.value = health.config.rcloneRemote || '';
+        groupByChannelInput.checked = Boolean(health.config.groupByChannel);
+        qualitySelect.value = health.config.quality || 'best';
+        updatePathPreview();
+      }
     }
 
     remoteSuggestions.innerHTML = detectedRemotes
@@ -805,6 +814,7 @@ groupByChannelInput.addEventListener('change', () => {
   persistCloudSettings();
 });
 qualitySelect.addEventListener('change', persistCloudSettings);
+popupSubtitleModeSelect?.addEventListener('change', persistCloudSettings);
 serverUrlInput.addEventListener('change', persistCloudSettings);
 
 jobsList.addEventListener('click', async (e) => {

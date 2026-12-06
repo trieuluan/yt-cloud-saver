@@ -148,9 +148,11 @@ const vieneuBrowseAudioBtn = document.getElementById('vieneuBrowseAudioBtn');
 const vieneuSaveCustomBtn = document.getElementById('vieneuSaveCustomBtn');
 const vieneuCancelCustomBtn = document.getElementById('vieneuCancelCustomBtn');
 const vieneuMsg = document.getElementById('vieneuMsg');
-const subtitleModeSelect = document.getElementById('subtitleModeSelect');
-const subtitleModeHelper = document.getElementById('subtitleModeHelper');
+const quickSubtitleModeSelect = document.getElementById('quickSubtitleModeSelect');
 const aiSettingsMsg = document.getElementById('aiSettingsMsg');
+
+let defaultSubtitleMode = 'auto';
+let quickSubOverridden = false;
 
 let latestServerHost = '127.0.0.1';
 let latestServerPort = 47392;
@@ -1109,32 +1111,43 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
     const decision = job.subtitleDecision || '';
     const reasonText = String(job.subtitleReason || '').trim();
     const isSkippedSameLang = decision === 'skipped_same_lang';
+    const isEmbedFailed = decision === 'embed_failed' || decision === 'failed_fallback';
     const isUncertainFallback =
-      decision === 'failed_fallback' ||
+      decision === 'uncertain_embedded' ||
       (decision === 'embedded' && /không chắc|tin cậy.*thấp|low confidence/i.test(reasonText));
 
     let decisionPillHtml = '';
     let decisionRowHtml = '';
 
     if (isSkippedSameLang) {
-      const langLabel = formatAudioLangLabel(job.detectedAudioLang);
+      const langSuffix = job.detectedAudioLang ? ` · ${formatAudioLangLabel(job.detectedAudioLang)}` : '';
       const displayReason =
-        reasonText || 'Audio tiếng Việt, không phát hiện hardsub ngoại ngữ · Tiết kiệm Gemini';
-      decisionPillHtml = `<span class="cloud-pill cloud-pill-skip">⏭ Bỏ qua sub · ${escapeHtml(langLabel)}</span>`;
+        reasonText || 'Audio trùng ngôn ngữ đích, không phát hiện hardsub ngoại ngữ · Tiết kiệm AI';
+      decisionPillHtml = `<span class="cloud-pill cloud-pill-skip">⏭ Bỏ qua sub${escapeHtml(langSuffix)}</span>`;
       decisionRowHtml = `
         <div class="cloud-sub-decision">
           <span class="cloud-sub-reason">${escapeHtml(displayReason)}</span>
           <button type="button" class="btn-ghost-xs" data-override-sub="${escapeHtml(job.id)}">↻ Gắn sub anyway</button>
         </div>
       `;
+    } else if (isEmbedFailed) {
+      const displayReason =
+        reasonText || 'Chưa gắn được phụ đề — đã lưu bản MP4 gốc lên Cloud';
+      decisionPillHtml = '<span class="cloud-pill cloud-pill-err-sub">⚠ Lỗi gắn sub · MP4 gốc</span>';
+      decisionRowHtml = `
+        <div class="cloud-sub-decision">
+          <span class="cloud-sub-reason">${escapeHtml(displayReason)}</span>
+          <button type="button" class="btn-ghost-xs" data-override-sub="${escapeHtml(job.id)}">↻ Thử gắn lại sub</button>
+        </div>
+      `;
     } else if (isUncertainFallback) {
       const displayReason =
-        reasonText || 'Độ tin cậy nhận diện thấp · Đã dịch & gắn sub để an toàn';
+        reasonText || 'Độ tin cậy nhận diện thấp · Đã dịch & gắn sub an toàn';
       decisionPillHtml = '<span class="cloud-pill cloud-pill-warn">⚠ Không chắc → vẫn gắn</span>';
       decisionRowHtml = `
         <div class="cloud-sub-decision">
           <span class="cloud-sub-reason">${escapeHtml(displayReason)}</span>
-          <span class="cloud-sub-track-ok">Track: vie (AI)</span>
+          <span class="cloud-sub-track-ok">Track: AI Sub</span>
         </div>
       `;
     }
@@ -1286,26 +1299,16 @@ const AUDIO_LANG_LABELS = {
   fr: 'Tiếng Pháp',
   de: 'Tiếng Đức',
   es: 'Tiếng Tây Ban Nha',
+  th: 'Tiếng Thái',
+  id: 'Tiếng Indonesia',
+  ru: 'Tiếng Nga',
+  pt: 'Tiếng Bồ Đào Nha',
 };
 
 function formatAudioLangLabel(langCode) {
   const code = String(langCode || '').trim().toLowerCase();
-  if (!code) return 'Tiếng Việt';
+  if (!code) return 'Ngôn ngữ đích';
   return AUDIO_LANG_LABELS[code] || code.toUpperCase();
-}
-
-function renderSubtitleModeHelper(mode) {
-  if (!subtitleModeHelper) return;
-  if (mode === 'always') {
-    subtitleModeHelper.innerHTML =
-      '<strong>Luôn gắn:</strong> Mọi video khi Save đều chạy dịch/OCR và gắn track phụ đề mới (giữ nguyên sub mềm gốc nếu có).';
-  } else if (mode === 'skip') {
-    subtitleModeHelper.innerHTML =
-      '<strong>Bỏ qua:</strong> Chỉ tải và lưu file MP4 gốc lên Cloud, không gọi Gemini hay gắn phụ đề.';
-  } else {
-    subtitleModeHelper.innerHTML =
-      '<strong>Tiết kiệm Gemini:</strong> Ở chế độ <em>Tự động</em>, video có audio tiếng Việt (trùng Target Language) và không có chữ ngoại ngữ in cứng sẽ bỏ qua bước dịch &amp; gắn sub.';
-  }
 }
 
 async function confirmOverrideSubtitles(job) {
@@ -2390,7 +2393,6 @@ async function persistSettings() {
         skipMusicWhisper: skipMusicWhisperInput.checked,
         yamnetSensitivity: currentYamnetSens,
         useSpeakerDiarization: speakerDiarizeInput.checked,
-        subtitleMode: subtitleModeSelect ? subtitleModeSelect.value : 'auto',
         ttsMode: currentTtsMode,
         vieneuModel: activeVieneuModel,
         vieneuVoice:
@@ -2463,6 +2465,10 @@ async function loadState() {
       latestServerPort = Number(data.config.port) || 47392;
       latestMaxSubtitleBackups = Number(data.config.maxSubtitleBackups ?? 3) || 3;
       syncBackupLimitSegment(latestMaxSubtitleBackups);
+      defaultSubtitleMode = data.config.subtitleMode || 'auto';
+      if (quickSubtitleModeSelect && !quickSubOverridden && document.activeElement !== quickSubtitleModeSelect) {
+        quickSubtitleModeSelect.value = defaultSubtitleMode;
+      }
     }
     if (data.config && !configHydrated) {
       configHydrated = true;
@@ -2498,9 +2504,6 @@ async function loadState() {
       skipMusicWhisperInput.checked = data.config.skipMusicWhisper !== false;
       renderYamnetSens(data.config.yamnetSensitivity || 'med');
       speakerDiarizeInput.checked = Boolean(data.config.useSpeakerDiarization);
-      const subMode = data.config.subtitleMode || 'auto';
-      if (subtitleModeSelect) subtitleModeSelect.value = subMode;
-      renderSubtitleModeHelper(subMode);
       renderTtsMode(data.config.ttsMode || 'edge');
       activeVieneuModel = data.config.vieneuModel || 'v3turbo';
       customVoices = Array.isArray(data.config.customVoices) ? data.config.customVoices : [];
@@ -2580,12 +2583,14 @@ changeWhisperKeyBtn?.addEventListener('click', () => {
   whisperCloudKeyInput.placeholder = 'gsk_...';
   whisperCloudKeyInput.focus();
 });
-[targetLangSelect, geminiThinkingSelect, whisperLangSelect, whisperFallbackInput, preferWhisperInput, ocrRegionSelect, ocrSuggestionsInput, ocrSignsInput, ocrGapFillInput, preferOcrInput, skipMusicWhisperInput, speakerDiarizeInput, subtitleModeSelect].filter(Boolean).forEach((el) => el.addEventListener('change', () => {
+[targetLangSelect, geminiThinkingSelect, whisperLangSelect, whisperFallbackInput, preferWhisperInput, ocrRegionSelect, ocrSuggestionsInput, ocrSignsInput, ocrGapFillInput, preferOcrInput, skipMusicWhisperInput, speakerDiarizeInput].filter(Boolean).forEach((el) => el.addEventListener('change', () => {
   renderYamnetSens(currentYamnetSens);
   renderOcrUI();
-  if (subtitleModeSelect) renderSubtitleModeHelper(subtitleModeSelect.value);
   persistSettings();
 }));
+quickSubtitleModeSelect?.addEventListener('change', () => {
+  quickSubOverridden = quickSubtitleModeSelect.value !== defaultSubtitleMode;
+});
 ocrSuggestionsInput?.addEventListener('change', () => {
   renderJobs(latestJobs, latestTranslations);
 });
@@ -3196,9 +3201,12 @@ quickSaveForm.addEventListener('submit', async (e) => {
   if (!url) return;
 
   quickSaveBtn.disabled = true;
+  const chosenMode = quickSubtitleModeSelect ? quickSubtitleModeSelect.value : defaultSubtitleMode;
   try {
-    await invoke('save_url', { url });
+    await invoke('save_url', { url, subtitleMode: chosenMode });
     quickUrlInput.value = '';
+    quickSubOverridden = false;
+    if (quickSubtitleModeSelect) quickSubtitleModeSelect.value = defaultSubtitleMode;
     await loadState();
   } catch (err) {
     quickSaveError.textContent = String(err);
