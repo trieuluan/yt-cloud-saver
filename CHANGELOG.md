@@ -2,6 +2,26 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.3.0] - 2026-12-06
+
+### Added
+- **Rotating subtitle backups:** Keep 1, 3 (default), or 5 timestamped `.bak.<date-time>` copies, deduplicated with SHA-256. Manage backups in the `.bak` panel; choose whether to keep or delete them when deleting a subtitle. Added storage and backup settings.
+- **OCR review:** Added a new save banner, edit history with Original → Current diff and search/filter, a redesigned OCR result preview, and a more compact OCR top bar.
+- **Activity and Cloud Library:** Redesigned activity cards and progress tracks, Cloud Library browsing and downloads, and subtitle library cards. The Activity tab puts items needing review first.
+- **OCR suggestions and evidence:** Added a review queue with evidence and navigation, plus OCR/sign processing improvements.
+
+### Changed
+- **OCR saving:** Saving no longer automatically exports an `.srt` file to Downloads. Use the **Export .srt** button in the save banner instead.
+- **Secrets:** Added a secrets layer for stored credentials.
+
+### Fixed
+- **OCR trim:** Prevented trimming from being mistaken for cue deletion, which could lose data.
+- **Subtitle cards:** Prevented hover layout from wrapping and corrected alignment of the `cue · KB` metadata.
+- **OCR and activity:** Fixed duplicate and fragmented cues, OCR dropouts, activity/cloud library filters, and progress reporting.
+
+### Note
+- JSON caches now include `ocrReviewHistory`. Older files still open; their existing history does not contain the original text.
+
 ## [1.2.52] - 2026-11-29
 
 ### Improved
