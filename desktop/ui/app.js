@@ -148,8 +148,12 @@ const vieneuBrowseAudioBtn = document.getElementById('vieneuBrowseAudioBtn');
 const vieneuSaveCustomBtn = document.getElementById('vieneuSaveCustomBtn');
 const vieneuCancelCustomBtn = document.getElementById('vieneuCancelCustomBtn');
 const vieneuMsg = document.getElementById('vieneuMsg');
-const embedSubtitlesInput = document.getElementById('embedSubtitlesInput');
+const subtitleModeSelect = document.getElementById('subtitleModeSelect');
+const subtitleModeHelper = document.getElementById('subtitleModeHelper');
 const aiSettingsMsg = document.getElementById('aiSettingsMsg');
+
+let latestServerHost = '127.0.0.1';
+let latestServerPort = 47392;
 
 const guideBtn = document.getElementById('guideBtn');
 const guideModal = document.getElementById('guideModal');
@@ -1102,13 +1106,50 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
 
   if (isDone) {
     const doneMeta = job.sizeText ? ` · ${escapeHtml(job.sizeText)}` : '';
+    const decision = job.subtitleDecision || '';
+    const reasonText = String(job.subtitleReason || '').trim();
+    const isSkippedSameLang = decision === 'skipped_same_lang';
+    const isUncertainFallback =
+      decision === 'failed_fallback' ||
+      (decision === 'embedded' && /không chắc|tin cậy.*thấp|low confidence/i.test(reasonText));
+
+    let decisionPillHtml = '';
+    let decisionRowHtml = '';
+
+    if (isSkippedSameLang) {
+      const langLabel = formatAudioLangLabel(job.detectedAudioLang);
+      const displayReason =
+        reasonText || 'Audio tiếng Việt, không phát hiện hardsub ngoại ngữ · Tiết kiệm Gemini';
+      decisionPillHtml = `<span class="cloud-pill cloud-pill-skip">⏭ Bỏ qua sub · ${escapeHtml(langLabel)}</span>`;
+      decisionRowHtml = `
+        <div class="cloud-sub-decision">
+          <span class="cloud-sub-reason">${escapeHtml(displayReason)}</span>
+          <button type="button" class="btn-ghost-xs" data-override-sub="${escapeHtml(job.id)}">↻ Gắn sub anyway</button>
+        </div>
+      `;
+    } else if (isUncertainFallback) {
+      const displayReason =
+        reasonText || 'Độ tin cậy nhận diện thấp · Đã dịch & gắn sub để an toàn';
+      decisionPillHtml = '<span class="cloud-pill cloud-pill-warn">⚠ Không chắc → vẫn gắn</span>';
+      decisionRowHtml = `
+        <div class="cloud-sub-decision">
+          <span class="cloud-sub-reason">${escapeHtml(displayReason)}</span>
+          <span class="cloud-sub-track-ok">Track: vie (AI)</span>
+        </div>
+      `;
+    }
+
     return `
       <div class="job-item cloud-card cloud-done">
         <div class="cloud-done-row">
-          <span class="cloud-pill cloud-pill-done">✓ Hoàn tất</span>
-          <span class="cloud-done-title" title="${escapeHtml(title)}">${escapeHtml(title)}${doneMeta}</span>
+          <div class="cloud-head-main">
+            <span class="cloud-pill cloud-pill-done">✓ Hoàn tất</span>
+            <span class="job-title-text" title="${escapeHtml(title)}">${escapeHtml(title)}${doneMeta}</span>
+          </div>
+          ${decisionPillHtml}
           ${renderCloudMoreMenu(job, isMoreOpen)}
         </div>
+        ${decisionRowHtml}
       </div>
     `;
   }
@@ -1234,6 +1275,78 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
       </div>
     </div>
   `;
+}
+
+const AUDIO_LANG_LABELS = {
+  vi: 'Tiếng Việt',
+  en: 'Tiếng Anh',
+  zh: 'Tiếng Trung',
+  ja: 'Tiếng Nhật',
+  ko: 'Tiếng Hàn',
+  fr: 'Tiếng Pháp',
+  de: 'Tiếng Đức',
+  es: 'Tiếng Tây Ban Nha',
+};
+
+function formatAudioLangLabel(langCode) {
+  const code = String(langCode || '').trim().toLowerCase();
+  if (!code) return 'Tiếng Việt';
+  return AUDIO_LANG_LABELS[code] || code.toUpperCase();
+}
+
+function renderSubtitleModeHelper(mode) {
+  if (!subtitleModeHelper) return;
+  if (mode === 'always') {
+    subtitleModeHelper.innerHTML =
+      '<strong>Luôn gắn:</strong> Mọi video khi Save đều chạy dịch/OCR và gắn track phụ đề mới (giữ nguyên sub mềm gốc nếu có).';
+  } else if (mode === 'skip') {
+    subtitleModeHelper.innerHTML =
+      '<strong>Bỏ qua:</strong> Chỉ tải và lưu file MP4 gốc lên Cloud, không gọi Gemini hay gắn phụ đề.';
+  } else {
+    subtitleModeHelper.innerHTML =
+      '<strong>Tiết kiệm Gemini:</strong> Ở chế độ <em>Tự động</em>, video có audio tiếng Việt (trùng Target Language) và không có chữ ngoại ngữ in cứng sẽ bỏ qua bước dịch &amp; gắn sub.';
+  }
+}
+
+async function confirmOverrideSubtitles(job) {
+  const videoTitle = job?.title || job?.url || job?.id || 'Video Cloud';
+  const dialog = document.createElement('dialog');
+  dialog.className = 'subtitle-delete-dialog';
+  dialog.innerHTML = `
+    <div class="subtitle-delete-head">
+      <div class="subtitle-delete-title-wrap">
+        <h2 class="subtitle-delete-title">Gắn phụ đề cho video này?</h2>
+      </div>
+      <button type="button" class="subtitle-delete-close" data-cancel aria-label="Đóng">✕</button>
+    </div>
+    <div class="subtitle-delete-body">
+      <p class="subtitle-delete-video" title="${escapeHtml(videoTitle)}">${escapeHtml(videoTitle)}</p>
+      <div class="subtitle-delete-info">
+        Hệ thống sẽ chạy lại job ở chế độ <strong>Luôn gắn</strong> (dùng lại file video local nếu còn, không thì tải lại) và <strong>sẽ tốn Gemini</strong> để dịch/OCR phụ đề.
+      </div>
+    </div>
+    <div class="subtitle-delete-actions">
+      <button type="button" class="btn-primary" data-confirm>↻ Gắn sub anyway</button>
+      <button type="button" class="btn-ghost" data-cancel>Huỷ</button>
+    </div>
+  `;
+  document.body.appendChild(dialog);
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) {
+      dialog.close('cancel');
+      return;
+    }
+    const button = event.target.closest('button');
+    if (!button) return;
+    dialog.close(button.hasAttribute('data-confirm') ? 'confirm' : 'cancel');
+  });
+  const choice = await new Promise((resolve) => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue), { once: true });
+    dialog.showModal();
+    dialog.querySelector('[data-cancel]')?.focus();
+  });
+  dialog.remove();
+  return choice === 'confirm';
 }
 
 function isYouTubeVideoId(videoId) {
@@ -2277,7 +2390,7 @@ async function persistSettings() {
         skipMusicWhisper: skipMusicWhisperInput.checked,
         yamnetSensitivity: currentYamnetSens,
         useSpeakerDiarization: speakerDiarizeInput.checked,
-        embedSubtitles: embedSubtitlesInput.checked,
+        subtitleMode: subtitleModeSelect ? subtitleModeSelect.value : 'auto',
         ttsMode: currentTtsMode,
         vieneuModel: activeVieneuModel,
         vieneuVoice:
@@ -2346,6 +2459,8 @@ async function loadState() {
     connectDriveBtn.textContent = hasRemote ? 'Kết nối lại' : 'Kết nối';
 
     if (data.config) {
+      latestServerHost = data.config.host || '127.0.0.1';
+      latestServerPort = Number(data.config.port) || 47392;
       latestMaxSubtitleBackups = Number(data.config.maxSubtitleBackups ?? 3) || 3;
       syncBackupLimitSegment(latestMaxSubtitleBackups);
     }
@@ -2383,7 +2498,9 @@ async function loadState() {
       skipMusicWhisperInput.checked = data.config.skipMusicWhisper !== false;
       renderYamnetSens(data.config.yamnetSensitivity || 'med');
       speakerDiarizeInput.checked = Boolean(data.config.useSpeakerDiarization);
-      embedSubtitlesInput.checked = Boolean(data.config.embedSubtitles);
+      const subMode = data.config.subtitleMode || 'auto';
+      if (subtitleModeSelect) subtitleModeSelect.value = subMode;
+      renderSubtitleModeHelper(subMode);
       renderTtsMode(data.config.ttsMode || 'edge');
       activeVieneuModel = data.config.vieneuModel || 'v3turbo';
       customVoices = Array.isArray(data.config.customVoices) ? data.config.customVoices : [];
@@ -2463,9 +2580,10 @@ changeWhisperKeyBtn?.addEventListener('click', () => {
   whisperCloudKeyInput.placeholder = 'gsk_...';
   whisperCloudKeyInput.focus();
 });
-[targetLangSelect, geminiThinkingSelect, whisperLangSelect, whisperFallbackInput, preferWhisperInput, ocrRegionSelect, ocrSuggestionsInput, ocrSignsInput, ocrGapFillInput, preferOcrInput, skipMusicWhisperInput, speakerDiarizeInput, embedSubtitlesInput].filter(Boolean).forEach((el) => el.addEventListener('change', () => {
+[targetLangSelect, geminiThinkingSelect, whisperLangSelect, whisperFallbackInput, preferWhisperInput, ocrRegionSelect, ocrSuggestionsInput, ocrSignsInput, ocrGapFillInput, preferOcrInput, skipMusicWhisperInput, speakerDiarizeInput, subtitleModeSelect].filter(Boolean).forEach((el) => el.addEventListener('change', () => {
   renderYamnetSens(currentYamnetSens);
   renderOcrUI();
+  if (subtitleModeSelect) renderSubtitleModeHelper(subtitleModeSelect.value);
   persistSettings();
 }));
 ocrSuggestionsInput?.addEventListener('change', () => {
@@ -3367,9 +3485,10 @@ jobsList.addEventListener('click', async (e) => {
     return;
   }
 
-  const actionButton = target.closest('[data-cancel], [data-retry], [data-delete], [data-export-sub]');
+  const actionButton = target.closest('[data-cancel], [data-retry], [data-override-sub], [data-delete], [data-export-sub]');
   const cancelId = actionButton?.getAttribute('data-cancel');
   const retryId = actionButton?.getAttribute('data-retry');
+  const overrideSubId = actionButton?.getAttribute('data-override-sub');
   const deleteId = actionButton?.getAttribute('data-delete');
   const exportSub = actionButton?.getAttribute('data-export-sub');
   const exportMode = actionButton?.getAttribute('data-export-mode') || 'translated';
@@ -3403,6 +3522,35 @@ jobsList.addEventListener('click', async (e) => {
     const fileName = subDeleteBtn.getAttribute('data-sub-delete');
     jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
     await confirmDeleteSubtitle(fileName);
+    return;
+  }
+  if (overrideSubId) {
+    if (retryPending.has(overrideSubId) || actionButton.disabled) return;
+    const jobObj = latestJobs.find((item) => item.id === overrideSubId) || { id: overrideSubId };
+    const confirmed = await confirmOverrideSubtitles(jobObj);
+    if (!confirmed) return;
+    retryPending.add(overrideSubId);
+    actionButton.disabled = true;
+    try {
+      const resp = await fetch(
+        `http://${latestServerHost}:${latestServerPort}/jobs/${encodeURIComponent(overrideSubId)}/retry`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ subtitleMode: 'always' }),
+        }
+      );
+      if (!resp.ok) {
+        const errBody = await resp.json().catch(() => ({}));
+        throw new Error(errBody.error || `HTTP ${resp.status}`);
+      }
+      await loadState();
+    } catch (err) {
+      showToast(`Gắn sub anyway thất bại: ${err.message || err}`);
+    } finally {
+      retryPending.delete(overrideSubId);
+      renderJobs(latestJobs, latestTranslations);
+    }
     return;
   }
   if (cancelId) {

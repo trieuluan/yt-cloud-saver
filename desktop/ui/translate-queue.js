@@ -178,6 +178,8 @@ const TranslateQueue = (() => {
     starting: 'Đang khởi tạo…',
     downloading: 'Đang tải video…',
     merging: 'Đang ghép video & âm thanh…',
+    checking_sub_lang: 'Đang kiểm tra ngôn ngữ phụ đề…',
+    sub_skipped_same_lang: 'Đã bỏ qua phụ đề (cùng ngôn ngữ)',
     embedding_subs: 'Đang gắn phụ đề vào video…',
     uploading: 'Đang tải lên Drive…',
     saved: 'Đã lưu lên Drive',
