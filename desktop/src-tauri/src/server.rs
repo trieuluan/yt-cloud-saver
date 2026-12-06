@@ -86,12 +86,18 @@ struct MkdirBody {
     path: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TranslateBody {
     url: String,
     video_id: String,
     title: Option<String>,
+    #[serde(default = "default_true")]
+    allow_auto_skip: bool,
 }
 
 pub fn is_valid_youtube_url(value: &str) -> bool {
@@ -240,11 +246,23 @@ async fn post_translate(
     let cfg = load_config(&st.data_dir);
     if let Some(bundle) = load_cached_subtitles(&st.data_dir, &body.video_id, &cfg.target_lang) {
         if !bundle.partial {
+            if body.allow_auto_skip && bundle.source == "hardsub-ocr-target" {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "skippedSameLang": true,
+                        "reason": "Video đã có sẵn phụ đề ngôn ngữ đích trên hình — không cần dịch AI"
+                    })),
+                );
+            }
             return (StatusCode::OK, Json(json!({ "cached": true, "bundle": bundle })));
         }
     }
     let title = body.title.unwrap_or_else(|| body.video_id.clone());
-    let job = st.jobs.enqueue_translate(body.url, body.video_id, title).await;
+    let job = st
+        .jobs
+        .enqueue_translate_with_options(body.url, body.video_id, title, body.allow_auto_skip)
+        .await;
     (StatusCode::ACCEPTED, Json(json!({ "cached": false, "job": job })))
 }
 

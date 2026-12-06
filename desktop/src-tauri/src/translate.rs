@@ -9,6 +9,8 @@ use std::time::SystemTime;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+pub const ALREADY_TARGET_LANG_PREFIX: &str = "ALREADY_TARGET_LANG:";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubtitleCue {
@@ -3124,6 +3126,7 @@ async fn run_progressive_ocr_and_translate<F>(
     title: &str,
     tmp_dir: &Path,
     force_ocr: bool,
+    allow_auto_skip_same_lang: bool,
     on_event: &F,
 ) -> Result<Option<ExtractedRawBundle>, String>
 where
@@ -3150,8 +3153,17 @@ where
         }
     };
 
-    let need_audio = config.use_speaker_diarization
-        || (config.ocr_gap_fill_whisper && config.use_whisper_fallback);
+    if session.probe_has_target_hardsub && allow_auto_skip_same_lang && !force_ocr {
+        let _ = fs::remove_dir_all(tmp_dir);
+        return Err(format!(
+            "{ALREADY_TARGET_LANG_PREFIX}Video đã có sẵn phụ đề ngôn ngữ đích trên hình — không cần dịch AI"
+        ));
+    }
+    let passthrough_target_hardsub = session.probe_has_target_hardsub;
+
+    let need_audio = !passthrough_target_hardsub
+        && (config.use_speaker_diarization
+            || (config.ocr_gap_fill_whisper && config.use_whisper_fallback));
     let audio_source = if need_audio {
         on_event(TranslateEvent::stage(
             16,
@@ -3423,6 +3435,43 @@ where
             &mut last_progress,
             (scan_pct + (38 / (total_segs as u8).max(1)).max(2)).min(97),
         );
+
+        if passthrough_target_hardsub {
+            for cue in seg_cues.iter_mut() {
+                cue.translated = cue.original.clone();
+                translated_all.push(cue.clone());
+            }
+            dedupe_checkpoint_cues(&mut translated_all);
+            signs_all.clear();
+            let is_final_seg = seg_idx + 1 >= total_segs;
+            let mut partial_bundle = SubtitleBundle {
+                ocr_review_history: Vec::new(),
+                video_id: video_id.to_string(),
+                title: safe_title.clone(),
+                target_lang: latest_cfg.target_lang.clone(),
+                source: "hardsub-ocr-target".to_string(),
+                ocr_engine: Some(engine_name.clone()),
+                hardsub_box,
+                partial: !is_final_seg,
+                glossary: memory.to_glossary_map(),
+                cast: memory.cast.clone(),
+                speaker_overrides: BTreeMap::new(),
+                scene_note: memory.scene_note.clone(),
+                signs: Vec::new(),
+                cues: translated_all.clone(),
+            };
+            save_cached_subtitles(data_dir, &mut partial_bundle);
+            on_event(TranslateEvent::milestone(
+                tr_pct,
+                "process",
+                Some("translate"),
+                "translation_complete",
+                &translated_all,
+                total_duration_ms,
+            ));
+            continue;
+        }
+
         on_event(TranslateEvent::stage(
             tr_pct,
             "process",
@@ -3599,7 +3648,9 @@ where
         return Err("No Hardsub text could be extracted from this video.".to_string());
     }
 
-    let final_src = if any_gap_fill {
+    let final_src = if passthrough_target_hardsub {
+        "hardsub-ocr-target".to_string()
+    } else if any_gap_fill {
         "hardsub-ocr+whisper".to_string()
     } else {
         "hardsub-ocr".to_string()
@@ -3755,7 +3806,13 @@ async fn fetch_yt_vtt_bundle(
                 .and_then(|s| s.to_str())
                 .and_then(|s| s.strip_prefix("sub."))
                 .unwrap_or("");
-            let source = caption_source(&mut cues, manual, lang, target_lang);
+            let mut source = caption_source(&mut cues, manual, lang, target_lang);
+            if !manual && languages_match(lang, target_lang) && languages_match(video_language, target_lang) {
+                for cue in &mut cues {
+                    cue.translated = cue.original.clone();
+                }
+                source = "youtube-cc-target";
+            }
             let _ = fs::remove_dir_all(tmp_dir);
             return Some(ExtractedRawBundle {
                 source: source.to_string(),
@@ -3778,6 +3835,7 @@ async fn extract_raw_cues<F>(
     url: &str,
     video_id: &str,
     title: &str,
+    allow_auto_skip_same_lang: bool,
     on_event: &F,
 ) -> Result<ExtractedRawBundle, String>
 where
@@ -3855,6 +3913,11 @@ where
             )
             .await
             {
+                if allow_auto_skip_same_lang && bundle.source == "youtube-cc-target" {
+                    return Err(format!(
+                        "{ALREADY_TARGET_LANG_PREFIX}Video đã cùng ngôn ngữ đích — không cần dịch AI"
+                    ));
+                }
                 return Ok(bundle);
             }
         }
@@ -3887,6 +3950,7 @@ where
             title,
             &tmp_dir,
             force_ocr,
+            allow_auto_skip_same_lang,
             on_event,
         )
         .await
@@ -3898,7 +3962,11 @@ where
                 // Auto mode found no hardsub -> proceed to Auto CC (if !prefer_whisper) or Whisper
             }
             Err(err) => {
-                if force_ocr || config.ocr_mode == "ocr_only" || !config.use_whisper_fallback {
+                if err.starts_with(ALREADY_TARGET_LANG_PREFIX)
+                    || force_ocr
+                    || config.ocr_mode == "ocr_only"
+                    || !config.use_whisper_fallback
+                {
                     let _ = fs::remove_dir_all(&tmp_dir);
                     return Err(err);
                 }
@@ -3936,7 +4004,23 @@ where
             )
             .await
             {
+                if allow_auto_skip_same_lang && bundle.source == "youtube-cc-target" {
+                    return Err(format!(
+                        "{ALREADY_TARGET_LANG_PREFIX}Video đã cùng ngôn ngữ đích — không cần dịch AI"
+                    ));
+                }
                 return Ok(bundle);
+            }
+        }
+    }
+
+    if allow_auto_skip_same_lang && !force_whisper {
+        if let Some((ref video_language, _)) = yt_meta {
+            if !video_language.is_empty() && languages_match(video_language, &config.target_lang) {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(format!(
+                    "{ALREADY_TARGET_LANG_PREFIX}Video đã cùng ngôn ngữ đích — không cần dịch AI"
+                ));
             }
         }
     }
@@ -3952,12 +4036,17 @@ where
         title,
         &tmp_dir,
         existing_raw,
+        allow_auto_skip_same_lang,
         on_event,
     )
     .await
     {
         Ok(bundle) => Ok(bundle),
         Err(whisper_err) => {
+            if whisper_err.starts_with(ALREADY_TARGET_LANG_PREFIX) {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(whisper_err);
+            }
             if can_fetch_yt_captions && prefer_whisper {
                 if let Some((ref video_language, ref sub_langs)) = yt_meta {
                     if let Some(bundle) = fetch_yt_vtt_bundle(
@@ -3973,6 +4062,11 @@ where
                     )
                     .await
                     {
+                        if allow_auto_skip_same_lang && bundle.source == "youtube-cc-target" {
+                            return Err(format!(
+                                "{ALREADY_TARGET_LANG_PREFIX}Video đã cùng ngôn ngữ đích — không cần dịch AI"
+                            ));
+                        }
                         return Ok(bundle);
                     }
                 }
@@ -3994,6 +4088,7 @@ async fn extract_whisper_cues<F>(
     title: &str,
     tmp_dir: &Path,
     existing_raw: Option<RawCuesCache>,
+    allow_auto_skip_same_lang: bool,
     on_event: &F,
 ) -> Result<ExtractedRawBundle, String>
 where
@@ -4116,6 +4211,31 @@ where
                     &String::from_utf8_lossy(&probe.stderr),
                 );
                 total_duration_ms = (duration > 0).then_some(duration);
+            }
+            if allow_auto_skip_same_lang {
+                let dur_secs = (total_duration_ms.unwrap_or(60_000) as f64) / 1000.0;
+                if let Ok(Some(audio)) = detect_audio_language_30s(
+                    &audio_raw,
+                    dur_secs,
+                    false,
+                    data_dir,
+                    bin_dir,
+                    config,
+                )
+                .await
+                {
+                    let is_same_lang_speech = audio.has_speech
+                        && languages_match(&audio.language, &config.target_lang)
+                        && audio.confidence.unwrap_or(0.0) >= 0.70;
+                    let is_no_speech = !audio.has_speech && audio.both_samples_without_speech;
+                    if is_same_lang_speech || is_no_speech {
+                        let _ = fs::remove_file(&audio_raw);
+                        let _ = fs::remove_dir_all(tmp_dir);
+                        return Err(format!(
+                            "{ALREADY_TARGET_LANG_PREFIX}Video đã cùng ngôn ngữ đích — không cần dịch AI"
+                        ));
+                    }
+                }
             }
             on_event(TranslateEvent::stage(
                 20,
@@ -4540,30 +4660,46 @@ where
         );
 
         let tr_pct = 20 + ((((chunk_idx * 75) + 40) / total_chunks.max(1)) as u8).min(78);
-        on_event(TranslateEvent::stage(
-            tr_pct,
-            "process",
-            "translating",
-            "translate",
-            format!(
-                "Translating chunk {}/{total_chunks} ({tr_pct}%)",
-                chunk_idx + 1
-            ),
-        ));
-        translate_cue_batches(
-            &mut chunk_cues,
-            &mut translated_all,
-            data_dir,
-            video_id,
-            title,
-            &latest_cfg,
-            &mut memory,
-            speaker_hints.as_deref(),
-            on_event,
-            tr_pct,
-            total_duration_ms,
-        )
-        .await?;
+        if languages_match(whisper_lang, &latest_cfg.target_lang) {
+            for cue in chunk_cues.iter_mut() {
+                cue.translated = cue.original.clone();
+                translated_all.push(cue.clone());
+            }
+            dedupe_checkpoint_cues(&mut translated_all);
+            on_event(TranslateEvent::milestone(
+                tr_pct,
+                "process",
+                Some("translate"),
+                "translation_complete",
+                &translated_all,
+                total_duration_ms,
+            ));
+        } else {
+            on_event(TranslateEvent::stage(
+                tr_pct,
+                "process",
+                "translating",
+                "translate",
+                format!(
+                    "Translating chunk {}/{total_chunks} ({tr_pct}%)",
+                    chunk_idx + 1
+                ),
+            ));
+            translate_cue_batches(
+                &mut chunk_cues,
+                &mut translated_all,
+                data_dir,
+                video_id,
+                title,
+                &latest_cfg,
+                &mut memory,
+                speaker_hints.as_deref(),
+                on_event,
+                tr_pct,
+                total_duration_ms,
+            )
+            .await?;
+        }
     }
 
     let _ = fs::remove_dir_all(tmp_dir);
@@ -5006,6 +5142,26 @@ pub async fn translate_video_subtitles<F>(
 where
     F: Fn(TranslateEvent),
 {
+    translate_video_subtitles_with_options(
+        data_dir, bin_dir, config, url, video_id, title, false, on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_video_subtitles_with_options<F>(
+    data_dir: &Path,
+    bin_dir: &Path,
+    config: &AppConfig,
+    url: &str,
+    video_id: &str,
+    title: &str,
+    allow_auto_skip_same_lang: bool,
+    on_progress: F,
+) -> Result<SubtitleBundle, String>
+where
+    F: Fn(TranslateEvent),
+{
     let callback = &on_progress;
     let last_text = std::sync::Mutex::new(String::new());
     let emit = |mut event: TranslateEvent| {
@@ -5020,6 +5176,11 @@ where
     };
     if let Some(cached) = load_cached_subtitles(data_dir, video_id, &config.target_lang) {
         if !cached.partial {
+            if allow_auto_skip_same_lang && cached.source == "hardsub-ocr-target" {
+                return Err(format!(
+                    "{ALREADY_TARGET_LANG_PREFIX}Video đã có sẵn phụ đề ngôn ngữ đích trên hình — không cần dịch AI"
+                ));
+            }
             emit(TranslateEvent::milestone(
                 100,
                 "complete",
@@ -5078,6 +5239,7 @@ where
                     url,
                     video_id,
                     title,
+                    allow_auto_skip_same_lang,
                     &emit,
                 )
                 .await

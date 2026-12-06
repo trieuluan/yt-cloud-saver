@@ -57,6 +57,10 @@
   let chipBtnEl = null;
   let subBtnEl = null;
   let dubBtnEl = null;
+  let barGroupEl = null;
+  let currentTargetLang = 'Vietnamese';
+  let confirmedSameLangVideoId = null;
+  let sameLangNoticeTimer = null;
 
   let subBundle = null;
   let subMode = 'off'; // 'off' | 'bilingual' | 'translated'
@@ -317,11 +321,15 @@
   async function refreshDefaultModeFromConfig() {
     try {
       const res = await sendBg('GET_CONFIG');
+      if (res?.config?.targetLang) {
+        currentTargetLang = res.config.targetLang;
+      }
       const nextDefault = SUBTITLE_API.resolveDefaultModeFromConfig
         ? SUBTITLE_API.resolveDefaultModeFromConfig(res)
         : 'auto';
       modeCtrl.setDefaultMode(nextDefault);
       renderModeMenuOptions();
+      updateSubButtons();
       if (!currentJob || (!ACTIVE_STATUSES.has(currentJob.status) && currentJob.status !== 'done')) {
         renderJobState(currentJob);
       }
@@ -955,6 +963,14 @@
           background: rgba(18, 22, 30, 0.72);
           border: 1px solid rgba(255, 255, 255, 0.16);
           backdrop-filter: blur(8px);
+          transition: opacity 0.18s ease;
+        }
+        .bar-group[data-same-lang="true"] {
+          opacity: 0.45;
+        }
+        .bar-group[data-same-lang="true"]:hover,
+        .bar-group[data-same-lang="true"]:focus-within {
+          opacity: 1;
         }
         button {
           height: 26px;
@@ -1014,6 +1030,7 @@
       </div>
     `;
 
+    barGroupEl = shadow.querySelector('.bar-group');
     subBtnEl = shadow.querySelector('.sub-btn');
     dubBtnEl = shadow.querySelector('.dub-btn');
     subBtnEl.addEventListener('click', (e) => {
@@ -1323,7 +1340,136 @@
   let activeTranslatePct = null;
   let activeTranslateStage = '';
 
+  function langKeyJs(lang) {
+    const base = String(lang || '').trim().toLowerCase().split(/[-_]/)[0];
+    const map = {
+      vietnamese: 'vie', vi: 'vie', vie: 'vie', 'tiếng việt': 'vie', 'tieng viet': 'vie',
+      english: 'eng', en: 'eng', eng: 'eng',
+      chinese: 'zho', 'simplified chinese': 'zho', 'traditional chinese': 'zho', zh: 'zho', zho: 'zho', chi: 'zho',
+      japanese: 'jpn', ja: 'jpn', jpn: 'jpn',
+      korean: 'kor', ko: 'kor', kor: 'kor',
+      french: 'fra', fr: 'fra', fra: 'fra', fre: 'fra',
+      spanish: 'spa', es: 'spa', spa: 'spa',
+      german: 'deu', de: 'deu', deu: 'deu', ger: 'deu',
+      thai: 'tha', th: 'tha', tha: 'tha',
+      indonesian: 'ind', id: 'ind', ind: 'ind',
+      russian: 'rus', ru: 'rus', rus: 'rus',
+      portuguese: 'por', pt: 'por', por: 'por',
+    };
+    return map[base] || null;
+  }
+
+  function languagesMatchJs(a, b) {
+    const ka = langKeyJs(a);
+    return Boolean(ka && ka === langKeyJs(b));
+  }
+
+  function detectYouTubePageSameLang(videoId, targetLang) {
+    if (!videoId) return false;
+    if (confirmedSameLangVideoId === videoId || currentJob?.subtitleDecision === 'skipped_same_lang') {
+      return true;
+    }
+    try {
+      const scripts = document.scripts;
+      for (let i = 0; i < scripts.length; i += 1) {
+        const txt = scripts[i]?.textContent;
+        if (!txt || !txt.includes(`"videoId":"${videoId}"`)) continue;
+        const audioMatch = txt.match(/"defaultAudioLanguage":"([^"]+)"/);
+        if (audioMatch && languagesMatchJs(audioMatch[1], targetLang)) {
+          return true;
+        }
+        const asrMatch = txt.match(/"vssId":"a\.([a-zA-Z_-]+)"/);
+        if (asrMatch && languagesMatchJs(asrMatch[1], targetLang)) {
+          return true;
+        }
+      }
+    } catch {
+      // Ignore DOM script inspection errors
+    }
+    return false;
+  }
+
+  function dismissPlayerSameLangNotice() {
+    if (sameLangNoticeTimer) {
+      clearTimeout(sameLangNoticeTimer);
+      sameLangNoticeTimer = null;
+    }
+    const old = document.getElementById('ytcs-same-lang-notice');
+    if (old) old.remove();
+  }
+
+  function showPlayerSameLangNotice(message, videoId) {
+    dismissPlayerSameLangNotice();
+    const player = document.querySelector('#movie_player') || document.querySelector('#player');
+    if (!player) return;
+
+    const notice = document.createElement('div');
+    notice.id = 'ytcs-same-lang-notice';
+    Object.assign(notice.style, {
+      position: 'absolute',
+      right: '14px',
+      bottom: '56px',
+      zIndex: '65',
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '8px',
+      padding: '7px 11px',
+      borderRadius: '10px',
+      background: 'rgba(15, 23, 42, 0.92)',
+      border: '1px solid rgba(52, 211, 153, 0.38)',
+      color: '#e2e8f0',
+      fontFamily: '"Roboto", "Arial", sans-serif',
+      fontSize: '12px',
+      boxShadow: '0 8px 24px rgba(0, 0, 0, 0.45)',
+      backdropFilter: 'blur(8px)',
+    });
+    notice.innerHTML = `
+      <span style="color:#4ade80;font-weight:700;">✓</span>
+      <span>${escapeHtmlSafe(message)}</span>
+      <button type="button" class="ytcs-force-extract" style="border:1px solid rgba(96,165,250,0.45);background:rgba(59,130,246,0.2);color:#93c5fd;border-radius:6px;padding:3px 8px;font-size:11px;font-weight:600;cursor:pointer;">Vẫn trích chữ</button>
+    `;
+    const forceBtn = notice.querySelector('.ytcs-force-extract');
+    forceBtn?.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      dismissPlayerSameLangNotice();
+      if (getVideoId() !== videoId) return;
+      confirmedSameLangVideoId = null;
+      subCycleStartMode = subStyle.defaultMode || 'bilingual';
+      subMode = subCycleStartMode;
+      updateSubButtons();
+      if (!syncRaf) syncRaf = requestAnimationFrame(tickSubtitles);
+      try {
+        await ensureTranslatedBundle({ allowAutoSkip: false });
+        if (getVideoId() === videoId && subMode !== 'off' && !syncRaf) {
+          syncRaf = requestAnimationFrame(tickSubtitles);
+        }
+      } catch (err) {
+        if (getVideoId() === videoId && subBtnEl) {
+          subMode = 'off';
+          subCycleStartMode = null;
+          subBtnEl.title = err.message;
+          subBtnEl.dataset.state = 'error';
+          const txtEl = subBtnEl.querySelector('.txt');
+          if (txtEl) txtEl.textContent = 'AI CC: Error';
+        }
+      }
+    });
+
+    player.appendChild(notice);
+    sameLangNoticeTimer = setTimeout(() => {
+      dismissPlayerSameLangNotice();
+    }, 4500);
+  }
+
   function updateSubButtons() {
+    const isSameLangHint =
+      subMode === 'off' &&
+      !dubEnabled &&
+      activeTranslatePct === null &&
+      detectYouTubePageSameLang(getVideoId(), currentTargetLang);
+    if (barGroupEl) {
+      barGroupEl.dataset.sameLang = isSameLangHint ? 'true' : 'false';
+    }
     if (subBtnEl) {
       const pctSuffix = activeTranslatePct !== null ? ` (${activeTranslatePct}%)` : '';
       subBtnEl.dataset.state =
@@ -1342,7 +1488,11 @@
             : 'AI CC: OFF';
       const txt = subBtnEl.querySelector('.txt');
       if (txt) txt.textContent = label + pctSuffix;
-      subBtnEl.title = activeTranslateStage || 'Toggle AI Subtitles (Option/Alt + C)';
+      subBtnEl.title =
+        activeTranslateStage ||
+        (isSameLangHint
+          ? 'Video có vẻ đã cùng ngôn ngữ đích (vẫn bấm được nếu cần kiểm tra)'
+          : 'Toggle AI Subtitles (Option/Alt + C)');
     }
     if (dubBtnEl) {
       dubBtnEl.dataset.state = dubEnabled ? 'done' : 'idle';
@@ -2107,6 +2257,12 @@
       }
 
       if (job.status === 'done') {
+        if (job.subtitleDecision === 'skipped_same_lang') {
+          return {
+            skippedSameLang: true,
+            reason: job.subtitleReason || 'Video đã có sẵn ngôn ngữ đích — không cần dịch AI',
+          };
+        }
         const finalBundle = await sendBg('GET_SUBTITLES', { videoId }).catch(() => subBundle);
         if (getVideoId() === videoId && finalBundle) {
           subBundle = finalBundle;
@@ -2122,13 +2278,24 @@
     }
   }
 
-  async function ensureTranslatedBundle() {
+  async function ensureTranslatedBundle(opts = {}) {
+    const allowAutoSkip = opts.allowAutoSkip !== false;
     const videoId = getVideoId();
     if (!videoId) return null;
     if (subBundle && subBundle.videoId === videoId && !subBundle.partial) {
+      if (allowAutoSkip && subBundle.source === 'hardsub-ocr-target') {
+        return {
+          skippedSameLang: true,
+          reason: 'Video đã có sẵn phụ đề ngôn ngữ đích trên hình — không cần dịch AI',
+        };
+      }
       return subBundle;
     }
-    if (translateInFlight && translateInFlight.videoId === videoId) {
+    if (
+      translateInFlight &&
+      translateInFlight.videoId === videoId &&
+      translateInFlight.allowAutoSkip === allowAutoSkip
+    ) {
       return translateInFlight.promise;
     }
 
@@ -2142,9 +2309,16 @@
             url: getCleanVideoUrl(videoId),
             videoId,
             title: getVideoTitle(),
+            allowAutoSkip,
           },
         });
         if (getVideoId() !== videoId) return null;
+        if (res?.skippedSameLang) {
+          return {
+            skippedSameLang: true,
+            reason: res.reason || 'Video đã có sẵn ngôn ngữ đích — không cần dịch AI',
+          };
+        }
         if (res?.cached && res?.bundle) {
           subBundle = res.bundle;
           return subBundle;
@@ -2169,7 +2343,7 @@
       }
     })();
 
-    translateInFlight = { videoId, promise: run };
+    translateInFlight = { videoId, allowAutoSkip, promise: run };
     return run;
   }
 
@@ -2192,7 +2366,20 @@
       updateSubButtons();
       if (!syncRaf) syncRaf = requestAnimationFrame(tickSubtitles);
       try {
-        await ensureTranslatedBundle();
+        const result = await ensureTranslatedBundle({ allowAutoSkip: true });
+        if (result?.skippedSameLang) {
+          if (getVideoId() === clickVideoId) {
+            confirmedSameLangVideoId = clickVideoId;
+            subMode = 'off';
+            subCycleStartMode = null;
+            updateSubButtons();
+            showPlayerSameLangNotice(
+              result.reason || 'Video đã có sẵn ngôn ngữ đích — không cần dịch AI',
+              clickVideoId,
+            );
+          }
+          return;
+        }
         if (getVideoId() === clickVideoId && subMode !== 'off' && !syncRaf) {
           syncRaf = requestAnimationFrame(tickSubtitles);
         }
@@ -2233,10 +2420,10 @@
         const curVid = getVideoId();
         if (subBundle && subBundle.videoId === curVid && subBundle.cues?.length) {
           if (subBundle.partial) {
-            ensureTranslatedBundle().catch(() => {});
+            ensureTranslatedBundle({ allowAutoSkip: false }).catch(() => {});
           }
         } else {
-          await ensureTranslatedBundle();
+          await ensureTranslatedBundle({ allowAutoSkip: false });
         }
         const video = document.querySelector('video.html5-main-video') || document.querySelector('video');
         const wasPlaying = Boolean(video && !video.paused);
@@ -2360,6 +2547,8 @@
     stopPolling();
     removeCloudPlayer();
     removeSubOverlay();
+    dismissPlayerSameLangNotice();
+    confirmedSameLangVideoId = null;
     subBundle = null;
     speakerVoiceMap.clear();
     speakerCountCache = null;

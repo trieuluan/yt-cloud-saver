@@ -3,7 +3,7 @@ use crate::tools::{
     build_env_path, find_binary, scan_remote_videos, scan_subtitle_video_ids, verify_remote_ready,
     CloudFileInfo,
 };
-use crate::translate::{classify_track_error, iso639_2_lang_code, languages_match, load_cached_subtitles, translate_video_subtitles, write_srt_file, SubtitleBundle, TrackError, TranslateEvent};
+use crate::translate::{classify_track_error, iso639_2_lang_code, languages_match, load_cached_subtitles, translate_video_subtitles, translate_video_subtitles_with_options, write_srt_file, SubtitleBundle, TrackError, TranslateEvent, ALREADY_TARGET_LANG_PREFIX};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -585,7 +585,7 @@ fn resolved_video_id(job: &Job, info: Option<&DownloadInfo>) -> Option<String> {
 fn subtitle_source(source: &str) -> Option<String> {
     match source {
         "youtube-cc" | "youtube-cc-target" | "whisper" => Some(source.into()),
-        "ocr" | "hardsub-ocr" | "hardsub-ocr+whisper" => Some("ocr".into()),
+        "ocr" | "hardsub-ocr" | "hardsub-ocr-target" | "hardsub-ocr+whisper" => Some("ocr".into()),
         _ => None,
     }
 }
@@ -2207,6 +2207,17 @@ impl JobManager {
         video_id: String,
         title: String,
     ) -> Job {
+        self.enqueue_translate_with_options(url, video_id, title, false)
+            .await
+    }
+
+    pub async fn enqueue_translate_with_options(
+        self: &Arc<Self>,
+        url: String,
+        video_id: String,
+        title: String,
+        allow_auto_skip: bool,
+    ) -> Job {
         let config = load_config(&self.data_dir);
         let mut state = self.inner.lock().await;
 
@@ -2257,11 +2268,11 @@ impl JobManager {
         self.persist_locked(&state.jobs);
         drop(state);
 
-        self.start_translation(job.clone(), config, title);
+        self.start_translation(job.clone(), config, title, allow_auto_skip);
         job
     }
 
-    fn start_translation(self: &Arc<Self>, job: Job, config: AppConfig, title: String) {
+    fn start_translation(self: &Arc<Self>, job: Job, config: AppConfig, title: String, allow_auto_skip: bool) {
         let url = job.url.clone();
         let video_id = job.video_id.clone().unwrap_or_default();
         let mgr = Arc::clone(self);
@@ -2274,8 +2285,8 @@ impl JobManager {
             }
 
             let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
-            let pipeline = translate_video_subtitles(
-                &mgr.data_dir, &mgr.bin_dir, &config, &url, &video_id, &title,
+            let pipeline = translate_video_subtitles_with_options(
+                &mgr.data_dir, &mgr.bin_dir, &config, &url, &video_id, &title, allow_auto_skip,
                 |event| { let _ = events_tx.send(event); },
             );
             tokio::pin!(pipeline);
@@ -2322,6 +2333,26 @@ impl JobManager {
                     tokio::spawn(async move {
                         let _ = crate::translate::backup_subtitles_to_cloud(&dir, &bin, &remote).await;
                     });
+                }
+                Err(err) if err.starts_with(ALREADY_TARGET_LANG_PREFIX) => {
+                    let clean_reason = err.trim_start_matches(ALREADY_TARGET_LANG_PREFIX).trim().to_string();
+                    {
+                        let mut state = mgr.inner.lock().await;
+                        if let Some(entry) = state.jobs.iter_mut().find(|j| j.id == job_id && is_active(&j.status)) {
+                            entry.subtitle_decision = Some("skipped_same_lang".into());
+                            entry.subtitle_reason = Some(clean_reason);
+                        }
+                        mgr.persist_locked(&state.jobs);
+                    }
+                    mgr.update_job(
+                        &job_id,
+                        Some("done"),
+                        Some(100),
+                        Some(JobStage::Code("sub_skipped_same_lang")),
+                        None,
+                        None,
+                    )
+                    .await;
                 }
                 Err(err) => {
                     if err != "Cancelled" {
@@ -2537,7 +2568,7 @@ impl JobManager {
             state.jobs.insert(0, job.clone());
             self.persist_locked(&state.jobs);
             drop(state);
-            self.start_translation(job.clone(), config, job.title.clone());
+            self.start_translation(job.clone(), config, job.title.clone(), false);
             return Ok(Some(job));
         }
         if is_active(&old.status) { return Err("Job is not available for retry".into()); }
@@ -2821,12 +2852,18 @@ impl JobManager {
                 .and_then(|vid| load_cached_subtitles(&self.data_dir, vid, &config.target_lang))
                 .filter(|b| !b.partial && !b.cues.is_empty());
             if let Some(bundle) = cached_bundle {
-                self.update_job(&job.id, None, Some(99), Some(JobStage::Code("embedding_subs")), None, None).await;
-                let mux_res = write_and_mux_bundle(ffmpeg.as_deref(), job_dir, &file_path, &bundle).await;
-                let (dec, src, rsn) = classify_mux_outcome(mux_res, mode, false, None);
-                decision = dec;
-                source = src;
-                reason = rsn;
+                if mode == SubtitleEmbedMode::Auto && bundle.source == "hardsub-ocr-target" {
+                    decision = "skipped_same_lang";
+                    reason = Some("Video đã có sẵn phụ đề ngôn ngữ đích trên hình".to_string());
+                    self.update_job(&job.id, None, None, Some(JobStage::Code("sub_skipped_same_lang")), None, None).await;
+                } else {
+                    self.update_job(&job.id, None, Some(99), Some(JobStage::Code("embedding_subs")), None, None).await;
+                    let mux_res = write_and_mux_bundle(ffmpeg.as_deref(), job_dir, &file_path, &bundle).await;
+                    let (dec, src, rsn) = classify_mux_outcome(mux_res, mode, false, None);
+                    decision = dec;
+                    source = src;
+                    reason = rsn;
+                }
             } else {
                 let yt_has_target_manual_sub = info
                     .as_ref()

@@ -2,7 +2,7 @@ use crate::config::AppConfig;
 use crate::ocr::signs::{extract_frame_signs, merge_sign_frames, FrameSignCandidate};
 use crate::ocr::{create_ocr_backend, HardsubBox, LockedRoiInfo, OcrTextBox, SignCue};
 use crate::tools::{build_env_path, find_binary};
-use crate::translate::SubtitleCue;
+use crate::translate::{lang_key, SubtitleCue};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ pub struct OcrVideoSession {
     pub segments: Vec<(f64, f64)>,
     pub duration_ms: Option<u64>,
     pub probe_has_foreign_text: bool,
+    pub probe_has_target_hardsub: bool,
 }
 
 /// Builds segment slices `(start_sec, duration_sec)`.
@@ -233,9 +234,22 @@ fn default_probe_band(region_cfg: &str, width: u32, height: u32) -> (f32, f32) {
 
 /// Converts per-frame ROI OCR boxes (`4 fps` = `250ms` per frame) into deduplicated `SubtitleCue`s,
 /// filtering static watermarks and merging fade-in/fade-out partial reads.
+#[cfg(test)]
 pub fn merge_roi_frames_into_cues(
     timed_boxes: &[(u64, Vec<OcrTextBox>)],
     frame_step_ms: u64,
+) -> Vec<SubtitleCue> {
+    merge_roi_frames_into_cues_for_target(timed_boxes, frame_step_ms, None, false)
+}
+
+/// Same as `merge_roi_frames_into_cues`, with optional dual-hardsub filtering: when a frame contains
+/// both a distinctive `target_lang` dialogue line and a foreign line (e.g. Vietnamese above Chinese),
+/// drop the foreign line so they are never concatenated together.
+pub fn merge_roi_frames_into_cues_for_target(
+    timed_boxes: &[(u64, Vec<OcrTextBox>)],
+    frame_step_ms: u64,
+    target_lang: Option<&str>,
+    prefer_target_line: bool,
 ) -> Vec<SubtitleCue> {
     if timed_boxes.is_empty() {
         return Vec::new();
@@ -257,6 +271,14 @@ pub fn merge_roi_frames_into_cues(
                     && !is_noise_or_watermark_token(&norm)
             })
             .collect();
+
+        if prefer_target_line {
+            if let Some(t_lang) = target_lang {
+                if valid.iter().any(|b| is_distinctive_target_text(&b.text, t_lang)) {
+                    valid.retain(|b| !is_foreign_text_for_target(&b.text, t_lang));
+                }
+            }
+        }
 
         if valid.is_empty() {
             frame_lines.push((*ts_ms, String::new(), 0.0));
@@ -665,29 +687,66 @@ fn list_sorted_jpegs(dir: &Path, prefix: &str) -> Vec<PathBuf> {
     files
 }
 
-// ponytail: Script heuristic cannot identify unaccented Vietnamese; treat it as foreign.
-// Replace with language identification if reliable local language models become available.
-fn foreign_probe_text(text: &str) -> bool {
-    let mut vietnamese = false;
-    let mut letters = false;
+struct ScriptProfile {
+    has_cjk_hanzi: bool,
+    has_jp_kana: bool,
+    has_hangul: bool,
+    has_cyrillic: bool,
+    has_thai: bool,
+    has_vn_diacritics: bool,
+    has_euro_diacritics: bool,
+    has_other_non_latin_alpha: bool,
+    latin_letters_count: usize,
+    total_letters_count: usize,
+}
+
+fn analyze_script_profile(text: &str) -> ScriptProfile {
+    let mut p = ScriptProfile {
+        has_cjk_hanzi: false,
+        has_jp_kana: false,
+        has_hangul: false,
+        has_cyrillic: false,
+        has_thai: false,
+        has_vn_diacritics: false,
+        has_euro_diacritics: false,
+        has_other_non_latin_alpha: false,
+        latin_letters_count: 0,
+        total_letters_count: 0,
+    };
     for c in text.chars() {
-        if matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
-        {
-            return true;
-        }
-        if c.is_alphabetic()
+        if matches!(
+            c,
+            '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}'
+        ) {
+            p.has_cjk_hanzi = true;
+            p.total_letters_count += 1;
+        } else if matches!(c, '\u{3040}'..='\u{30ff}') {
+            p.has_jp_kana = true;
+            p.total_letters_count += 1;
+        } else if matches!(
+            c,
+            '\u{ac00}'..='\u{d7af}' | '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}'
+        ) {
+            p.has_hangul = true;
+            p.total_letters_count += 1;
+        } else if matches!(c, '\u{0400}'..='\u{04ff}') {
+            p.has_cyrillic = true;
+            p.total_letters_count += 1;
+        } else if matches!(c, '\u{0e00}'..='\u{0e7f}') {
+            p.has_thai = true;
+            p.total_letters_count += 1;
+        } else if c.is_alphabetic()
             && !c.is_ascii_alphabetic()
             && !matches!(c, '\u{00c0}'..='\u{024f}' | '\u{1e00}'..='\u{1eff}')
         {
-            return true;
-        }
-        letters |= c.is_alphabetic();
-        vietnamese |= "ăâđêôơưĂÂĐÊÔƠƯàáảãạèéẻẽẹìíỉĩịòóỏõọùúủũụỳýỷỹỵÀÁẢÃẠÈÉẺẼẸÌÍỈĨỊÒÓỎÕỌÙÚỦŨỤ"
-            .contains(c)
-            || matches!(
-                c,
-                '\u{1ea0}'
-                    ..='\u{1ef9}'
+            p.has_other_non_latin_alpha = true;
+            p.total_letters_count += 1;
+        } else {
+            let is_vn_char = "ăâđêôơưĂÂĐÊÔƠƯàáảãạèéẻẽẹìíỉĩịòóỏõọùúủũụỳýỷỹỵÀÁẢÃẠÈÉẺẼẸÌÍỈĨỊÒÓỎÕỌÙÚỦŨỤ"
+                .contains(c)
+                || matches!(
+                    c,
+                    '\u{1ea0}'..='\u{1ef9}'
                         | '\u{0300}'
                         | '\u{0301}'
                         | '\u{0303}'
@@ -696,9 +755,90 @@ fn foreign_probe_text(text: &str) -> bool {
                         | '\u{0302}'
                         | '\u{0306}'
                         | '\u{031b}'
-            );
+                );
+            if is_vn_char {
+                p.has_vn_diacritics = true;
+            } else if matches!(c, '\u{00c0}'..='\u{024f}') && c.is_alphabetic() {
+                p.has_euro_diacritics = true;
+            }
+            if c.is_alphabetic() {
+                p.latin_letters_count += 1;
+                p.total_letters_count += 1;
+            }
+        }
     }
-    letters && !vietnamese
+    p
+}
+
+pub fn is_distinctive_target_text(text: &str, target_lang: &str) -> bool {
+    let p = analyze_script_profile(text);
+    let any_cjk_group = p.has_cjk_hanzi || p.has_jp_kana || p.has_hangul;
+    let any_non_latin = any_cjk_group || p.has_cyrillic || p.has_thai || p.has_other_non_latin_alpha;
+    match lang_key(target_lang).unwrap_or("vie") {
+        "vie" => p.has_vn_diacritics && !any_non_latin,
+        "zho" => p.has_cjk_hanzi && !p.has_jp_kana && !p.has_hangul,
+        "jpn" => p.has_jp_kana,
+        "kor" => p.has_hangul,
+        "rus" => p.has_cyrillic,
+        "tha" => p.has_thai,
+        "eng" => {
+            !any_non_latin
+                && !p.has_vn_diacritics
+                && !p.has_euro_diacritics
+                && p.latin_letters_count >= 4
+        }
+        _ => !any_non_latin && !p.has_vn_diacritics && (p.has_euro_diacritics || p.latin_letters_count >= 5),
+    }
+}
+
+pub fn is_foreign_text_for_target(text: &str, target_lang: &str) -> bool {
+    let p = analyze_script_profile(text);
+    let any_non_latin = p.has_cjk_hanzi
+        || p.has_jp_kana
+        || p.has_hangul
+        || p.has_cyrillic
+        || p.has_thai
+        || p.has_other_non_latin_alpha;
+    match lang_key(target_lang).unwrap_or("vie") {
+        "vie" => any_non_latin || (p.total_letters_count > 0 && !p.has_vn_diacritics),
+        "zho" => {
+            p.has_jp_kana
+                || p.has_hangul
+                || p.has_cyrillic
+                || p.has_thai
+                || p.has_vn_diacritics
+                || p.has_other_non_latin_alpha
+                || (!p.has_cjk_hanzi && p.latin_letters_count > 0)
+        }
+        "jpn" => {
+            p.has_hangul
+                || p.has_cyrillic
+                || p.has_thai
+                || p.has_vn_diacritics
+                || p.has_other_non_latin_alpha
+                || (!p.has_jp_kana && !p.has_cjk_hanzi && p.latin_letters_count > 0)
+        }
+        "kor" => {
+            p.has_jp_kana
+                || p.has_cjk_hanzi
+                || p.has_cyrillic
+                || p.has_thai
+                || p.has_vn_diacritics
+                || p.has_other_non_latin_alpha
+                || (!p.has_hangul && p.latin_letters_count > 0)
+        }
+        "rus" => !p.has_cyrillic && p.total_letters_count > 0,
+        "tha" => !p.has_thai && p.total_letters_count > 0,
+        "eng" => any_non_latin || p.has_vn_diacritics || p.has_euro_diacritics,
+        _ => any_non_latin || p.has_vn_diacritics,
+    }
+}
+
+// ponytail: Script heuristic cannot identify unaccented Vietnamese; treat it as foreign.
+// Replace with language identification if reliable local language models become available.
+#[cfg(test)]
+fn foreign_probe_text(text: &str) -> bool {
+    is_foreign_text_for_target(text, "Vietnamese")
 }
 
 /// Step 1: Downloads lightweight H.264 video stream and runs Fast 12-frame Hardsub Probe.
@@ -812,16 +952,19 @@ where
         return Err("OCR probe extracted no frames".to_string());
     }
     let lang_hint = config.whisper_language.clone();
+    let target_lang = config.target_lang.clone();
     let d_dir = data_dir.to_path_buf();
 
     let probe_res = tokio::task::spawn_blocking(
-        move || -> Result<(Option<LockedRoiInfo>, String, bool), String> {
+        move || -> Result<(Option<LockedRoiInfo>, String, bool, bool), String> {
             let mut backend = create_ocr_backend(&d_dir, 0.06)?;
             let engine_name = backend.engine_name().to_string();
             let mut hit_ys: Vec<(f32, f32)> = Vec::new();
             let mut text_counts: HashMap<String, usize> = HashMap::new();
             let mut valid_frames = 0usize;
             let mut foreign_text = false;
+            let mut target_text_counts: HashMap<String, usize> = HashMap::new();
+            let mut target_valid_frames = 0usize;
 
             for p in &probe_files {
                 let img =
@@ -830,6 +973,7 @@ where
                 let (w, h) = rgb.dimensions();
                 let boxes = backend.recognize_image(rgb.as_raw(), w, h, &lang_hint)?;
                 let mut frame_texts = Vec::new();
+                let mut frame_target_texts = Vec::new();
                 for b in boxes {
                     let norm = normalize_ocr_text(&b.text);
                     if b.confidence >= 0.60
@@ -840,7 +984,10 @@ where
                         let full_cy = band_y + b.center_y() * band_h;
                         let full_h = b.height * band_h;
                         hit_ys.push((full_cy, full_h));
-                        foreign_text |= foreign_probe_text(&b.text);
+                        foreign_text |= is_foreign_text_for_target(&b.text, &target_lang);
+                        if is_distinctive_target_text(&b.text, &target_lang) {
+                            frame_target_texts.push(norm.clone());
+                        }
                         frame_texts.push(norm);
                     }
                 }
@@ -849,13 +996,20 @@ where
                     let joined = frame_texts.join("");
                     *text_counts.entry(joined).or_insert(0) += 1;
                 }
+                if !frame_target_texts.is_empty() {
+                    target_valid_frames += 1;
+                    let joined_t = frame_target_texts.join("");
+                    *target_text_counts.entry(joined_t).or_insert(0) += 1;
+                }
             }
 
             let distinct_texts = text_counts.len();
             let min_hits = if dur_sec < 20.0 { 1 } else { 2 };
             if valid_frames < min_hits || (valid_frames >= 3 && distinct_texts <= 1) {
-                return Ok((None, engine_name, false));
+                return Ok((None, engine_name, false, false));
             }
+            let has_target_hardsub = target_valid_frames >= min_hits
+                && (target_valid_frames < 3 || target_text_counts.len() >= 2);
 
             hit_ys.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
             let (med_cy, med_h) = hit_ys[hit_ys.len() / 2];
@@ -883,6 +1037,7 @@ where
                 }),
                 engine_name,
                 foreign_text,
+                has_target_hardsub,
             ))
         },
     )
@@ -891,9 +1046,9 @@ where
 
     let _ = fs::remove_dir_all(&probe_dir);
 
-    let (locked_roi, engine_name, probe_has_foreign_text) = match probe_res {
-        (Some(roi), eng, foreign) => (roi, eng, foreign),
-        (None, eng, _) => {
+    let (locked_roi, engine_name, probe_has_foreign_text, probe_has_target_hardsub) = match probe_res {
+        (Some(roi), eng, foreign, target_hard) => (roi, eng, foreign, target_hard),
+        (None, eng, _, _) => {
             if !force_ocr && config.ocr_mode != "ocr_only" {
                 if local_video.is_none() {
                     let _ = fs::remove_file(&video_path);
@@ -918,6 +1073,7 @@ where
                 },
                 eng,
                 false,
+                false,
             )
         }
     };
@@ -930,6 +1086,7 @@ where
         segments: build_segment_plan(dur_sec),
         duration_ms: (duration_ms > 0).then_some(duration_ms),
         probe_has_foreign_text,
+        probe_has_target_hardsub,
     }))
 }
 
@@ -962,7 +1119,7 @@ where
         Some(video_path),
     )
     .await?;
-    Ok(session.is_some_and(|s| s.probe_has_foreign_text))
+    Ok(session.is_some_and(|s| s.probe_has_foreign_text && !s.probe_has_target_hardsub))
 }
 
 /// Scans a single `(seg_start_sec, seg_len_sec)` slice using a SINGLE-PASS `ffmpeg` decode
@@ -1164,7 +1321,12 @@ where
     .await
     .map_err(|e| format!("OCR segment worker failed: {e}"))??;
 
-    let mut cues = merge_roi_frames_into_cues(&seg_roi_frames, 250);
+    let mut cues = merge_roi_frames_into_cues_for_target(
+        &seg_roi_frames,
+        250,
+        Some(&config.target_lang),
+        session.probe_has_target_hardsub,
+    );
     if config.ocr_suggestions && (!cues.is_empty() || !full_files.is_empty()) {
         on_event(crate::translate::TranslateEvent::stage(
             scan_pct,
@@ -1788,5 +1950,74 @@ mod tests {
         let cues = merge_roi_frames_into_cues(&frames, 250);
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].original, "国外那边的正常业务照旧");
+    }
+
+    #[test]
+    fn target_and_dual_hardsub_classification() {
+        assert!(is_distinctive_target_text(
+            "CHỊ VIÊN VIÊN, TỤI MÌNH VÀO THẬT HẢ?",
+            "Vietnamese"
+        ));
+        assert!(!is_foreign_text_for_target(
+            "CHỊ VIÊN VIÊN, TỤI MÌNH VÀO THẬT HẢ?",
+            "Vietnamese"
+        ));
+        assert!(!is_distinctive_target_text("圆圆姐我们真的进来吗", "Vietnamese"));
+        assert!(is_foreign_text_for_target("圆圆姐我们真的进来吗", "Vietnamese"));
+        assert!(is_distinctive_target_text("圆圆姐我们真的进来吗", "Chinese"));
+        assert!(!is_foreign_text_for_target("圆圆姐我们真的进来吗", "Chinese"));
+
+        let frames = vec![
+            (
+                0,
+                vec![
+                    OcrTextBox {
+                        text: "CHỊ VIÊN VIÊN, TỤI MÌNH VÀO THẬT HẢ?".to_string(),
+                        confidence: 0.94,
+                        x: 0.16,
+                        y: 0.15,
+                        width: 0.68,
+                        height: 0.18,
+                    },
+                    OcrTextBox {
+                        text: "圆圆姐我们真的进来吗".to_string(),
+                        confidence: 0.96,
+                        x: 0.18,
+                        y: 0.55,
+                        width: 0.64,
+                        height: 0.24,
+                    },
+                ],
+            ),
+            (
+                250,
+                vec![
+                    OcrTextBox {
+                        text: "CHỊ VIÊN VIÊN, TỤI MÌNH VÀO THẬT HẢ?".to_string(),
+                        confidence: 0.95,
+                        x: 0.16,
+                        y: 0.15,
+                        width: 0.68,
+                        height: 0.18,
+                    },
+                    OcrTextBox {
+                        text: "圆圆姐我们真的进来吗".to_string(),
+                        confidence: 0.96,
+                        x: 0.18,
+                        y: 0.55,
+                        width: 0.64,
+                        height: 0.24,
+                    },
+                ],
+            ),
+        ];
+        let filtered = merge_roi_frames_into_cues_for_target(
+            &frames,
+            250,
+            Some("Vietnamese"),
+            true,
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].original, "CHỊ VIÊN VIÊN, TỤI MÌNH VÀO THẬT HẢ?");
     }
 }
