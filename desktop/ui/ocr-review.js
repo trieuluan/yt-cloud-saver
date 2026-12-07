@@ -265,7 +265,7 @@ if (typeof module !== 'undefined') module.exports = OcrReview;
 
 if (typeof document !== 'undefined') {
   const panel = document.getElementById('ocrReviewPanel');
-  let fileName, bundle, filter, viewState, currentKey, staged, history, busy, message, opener, zoomTrigger, token;
+  let fileName, bundle, filter, viewState, renderedViewState, currentKey, staged, history, busy, message, opener, zoomTrigger, token;
   let previewFilter = 'all', previewSearch = '', saveError = '', backups = [], backupLimit = null, pendingBackupAction = null;
   let historyFilter = 'all', historySearch = '', historyJumpInput = '', historyJumpKey = null, historyShowUnchanged = false, historyExpandInitialized = false, historyExpandAll = false, historyRenderCap = 50;
   const historyExpandedKeys = new Set();
@@ -1414,13 +1414,18 @@ if (typeof document !== 'undefined') {
   const render = () => {
     if (!fileName) return;
     if (!bundle) {
+      renderedViewState = null;
       panel.innerHTML = `<div class="detail-body"><div class="ocr-review-empty" role="status">${escape(message || 'Đang tải dữ liệu…')}</div><button type="button" class="sub-btn" data-close>‹ Thư viện</button></div>`;
       return;
     }
     if (viewState === 'history') {
+      const scrollTop = renderedViewState === 'history' ? panel.querySelector('.detail-body')?.scrollTop : undefined;
       panel.innerHTML = renderHistory();
+      if (scrollTop !== undefined) panel.querySelector('.detail-body').scrollTop = scrollTop;
+      renderedViewState = viewState;
       return;
     }
+    renderedViewState = viewState;
     const items = allItems();
     const stats = computeStats(items);
     if (!currentKey && items.length) {

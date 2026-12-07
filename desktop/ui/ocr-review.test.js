@@ -207,7 +207,15 @@ async function interactionCheck() {
   let confirmed = false;
   const classList = { add() {}, remove() {}, toggle() {}, contains: () => true };
   const node = { classList, focus() {}, setAttribute() {}, removeAttribute() {}, firstChild: { textContent: '' }, querySelector: () => node, querySelectorAll: () => [], scrollHeight: 10, clientHeight: 10, dataset: {} };
-  const panel = { ...node, innerHTML: '', addEventListener: (name, handler) => { (listeners[name] ||= []).push(handler); } };
+  let detailBody = { ...node, scrollTop: 0 };
+  let html = '';
+  const panel = {
+    ...node,
+    get innerHTML() { return html; },
+    set innerHTML(value) { html = value; detailBody = { ...node, scrollTop: 0 }; },
+    querySelector: (selector) => selector === '.detail-body' ? detailBody : node,
+    addEventListener: (name, handler) => { (listeners[name] ||= []).push(handler); },
+  };
   const document = { activeElement: node, getElementById: (id) => id === 'ocrReviewPanel' ? panel : node, querySelector: () => node, addEventListener() {} };
   const fixture = {
     title: 'Fixture',
@@ -489,6 +497,13 @@ async function interactionCheck() {
   }));
   await window.openOcrReview('fixture.json', { initialState: 'history' });
   assert.doesNotMatch(panel.innerHTML, /class="c-item open/);
+  detailBody.scrollTop = 350;
+  const historyKey = panel.innerHTML.match(/data-history-toggle="([^"]+)"/)[1];
+  await click({ historyToggle: historyKey });
+  assert.match(panel.innerHTML, /class="c-item open/);
+  assert.equal(detailBody.scrollTop, 350);
+  await window.openOcrReview('fixture.json', { initialState: 'history' });
+  assert.equal(detailBody.scrollTop, 0);
 
   // Legacy file without ocrReviewHistory but with ocrReview.decision
   delete fixture.ocrReviewHistory;
