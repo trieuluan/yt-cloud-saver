@@ -3,7 +3,7 @@
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwCxEm4aJAbTUb1fBMmigVYGzp/xO9/N9A8/hjWE1dhReMUMwzlTbDuR82T6/zRPYZvAKx7/Hhbt2YoiZlwifLTVE0qkN2ZTSrtgpHNEUcB9pAsMQ/Zeync1YV/uRtS/VTS7vSawTP2td/Opdmfu4WIqv8d/kAn1lSuX2DFDRJFL1W+ivuTEMM1rNwKjfxf6p0Al/KGTB8Txs+p8/DxHrXUse0CTXKGY0gru91YKkS7yKe1JA0B92Gn1FTuychFJTYjLl8qXJHPv8XpSxnd5+6cNis26SaLPOhkkphiFdn8bENGNhnPxaoC/Z9nbwr9d8UzXzrdp6ztaz+f24d9Os1QIDAQAB",
   "name": "YT Cloud Saver",
   "short_name": "YT Cloud",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "Save YouTube videos directly to Google Drive or any rclone cloud remote via your local companion server.",
   "icons": {
     "16": "icons/icon-16.png",

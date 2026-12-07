@@ -2,6 +2,11 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.3] - 2026-12-07
+
+### Fixed
+- **HLS downloads:** Show per-stream and weighted overall progress with downloaded size, speed, ETA, stream count, and a 99% cap until completion.
+
 ## [1.4.2] - 2026-12-07
 
 ### Added
