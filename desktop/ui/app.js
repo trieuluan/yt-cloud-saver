@@ -1243,7 +1243,9 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
     : isUpload
       ? 'cloud-pill-ul'
       : 'cloud-pill-dl';
-  const pillText = info.retrying
+  const pillText = info.phase === 'subtitle' || info.phase === 'merging'
+    ? TranslateQueue.translateStageText(job)
+    : info.retrying
     ? `Đang thử lại… · ${info.stepLabel}`
     : isUpload
       ? 'Đang upload · Bước 2/2'
@@ -1273,10 +1275,10 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
     ? `<div class="cloud-bar-seg"><div class="cloud-bar-fill phase-ul active" style="width:${pct}%"></div></div>`
     : '<div class="cloud-bar-seg"><div class="cloud-bar-fill" style="width:0%"></div></div>';
 
-  const leftStat = job.sizeText
+  const leftStat = info.phase === 'merging' ? 'Đã tải xong · Đang ghép video và âm thanh' : info.phase === 'subtitle' ? 'Đã tải video · Đang xử lý phụ đề' : job.sizeText
     ? `${info.stepLabel} · ${escapeHtml(job.sizeText)} · ${pct}%`
     : `${info.stepLabel} · ${pct}%`;
-  const rightStat = job.speedText ? escapeHtml(job.speedText) : '';
+  const rightStat = !['subtitle', 'merging'].includes(info.phase) && job.speedText ? escapeHtml(job.speedText) : '';
 
   return `
     <div class="job-item cloud-card ${cardCls}">

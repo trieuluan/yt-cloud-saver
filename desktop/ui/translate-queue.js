@@ -151,8 +151,11 @@ const TranslateQueue = (() => {
     const isUpload = status === 'uploading'
       || rawErrPhase === 'upload'
       || rawPhase === 'upload'
-      || rawStep === '2/2';
-    const phase = isUpload ? 'upload' : 'download';
+      || (status !== 'downloading' && rawStep === '2/2');
+    const stageCode = String(j.stageCode || '').toLowerCase();
+    const isSubtitle = status === 'downloading' && ['checking_sub_lang', 'embedding_subs'].includes(stageCode);
+    const isMerging = status === 'downloading' && stageCode === 'merging';
+    const phase = isUpload ? 'upload' : isSubtitle ? 'subtitle' : isMerging ? 'merging' : 'download';
     const stepNum = isUpload ? 2 : 1;
     const stepLabel = isUpload ? 'Bước 2/2' : 'Bước 1/2';
 

@@ -109,6 +109,20 @@ assert.deepEqual(
   { all: 5, cloud: 3, translate: 2, library: 42 },
 );
 
+const mergingJob = job({ kind: 'cloud', status: 'downloading', phase: 'download', step: '1/2', phaseProgress: 100, stageCode: 'merging', stageText: '' });
+assert.equal(TranslateQueue.cloudPhaseInfo(mergingJob).phase, 'merging');
+assert.equal(TranslateQueue.cloudPhaseInfo({ ...mergingJob, step: '2/2' }).phase, 'merging');
+assert.equal(TranslateQueue.cloudPhaseInfo({ ...mergingJob, stageCode: 'downloading', step: '2/2' }).phase, 'download');
+assert.equal(TranslateQueue.translateStageText(mergingJob), 'Đang ghép video & âm thanh…');
+assert.equal(TranslateQueue.cloudPhaseInfo({ ...mergingJob, status: 'uploading' }).phase, 'upload');
+
+// Subtitle processing happens after download but before upload.
+for (const stageCode of ['checking_sub_lang', 'embedding_subs']) {
+  const cloudJob = job({ kind: 'cloud', status: 'downloading', phase: 'download', step: '1/2', phaseProgress: 100, stageCode, stageText: '' });
+  assert.equal(TranslateQueue.cloudPhaseInfo(cloudJob).phase, 'subtitle');
+  assert.match(TranslateQueue.translateStageText(cloudJob), /phụ đề/);
+}
+
 // U2: cloudPhaseInfo — 2-phase progress, 0% (no fake 8%), retry, errorPhase, cancelled, done
 assert.deepEqual(
   TranslateQueue.cloudPhaseInfo(job({ kind: 'cloud', status: 'downloading', phase: 'download', step: '1/2', phaseProgress: 0, progress: 0 })),

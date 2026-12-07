@@ -2846,6 +2846,7 @@ impl JobManager {
         let mut reason = None;
         let mut source = None;
         if mode != SubtitleEmbedMode::Skip {
+            self.update_job(&job.id, None, None, Some(JobStage::Code("checking_sub_lang")), None, None).await;
             let ffmpeg = find_binary("ffmpeg", &self.bin_dir);
             let cached_bundle = video_id
                 .as_deref()
@@ -3020,50 +3021,50 @@ impl JobManager {
             .spawn()
             .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
 
-        if let Some(stdout) = child.stdout.take() {
-            let mut lines = BufReader::new(stdout).lines();
-            let mut progress = DownloadProgress::default();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(pct) = progress.observe(&line) {
-                    if let Some(size) = progress.total_bytes() {
-                        self.set_phase_total(&job.id, size).await;
+        let stdout = child.stdout.take();
+        let ((), out) = tokio::join!(async {
+            if let Some(stdout) = stdout {
+                let mut lines = BufReader::new(stdout).lines();
+                let mut progress = DownloadProgress::default();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(pct) = progress.observe(&line) {
+                        if let Some(size) = progress.total_bytes() {
+                            self.set_phase_total(&job.id, size).await;
+                        }
+                        let step = format!("{}/{}", progress.step(), progress.total());
+                        self.update_job(
+                            &job.id,
+                            None,
+                            Some(pct),
+                            Some(JobStage::Code("downloading")),
+                            None,
+                            None,
+                        )
+                        .await;
+                        self.update_job_stats(
+                            &job.id,
+                            None,
+                            None,
+                            Some("download".into()),
+                            Some(step),
+                        )
+                        .await;
+                    } else if line.contains("[Merger]") || line.contains("Merging formats") {
+                        self.update_job(
+                            &job.id,
+                            None,
+                            Some(99),
+                            Some(JobStage::Code("merging")),
+                            None,
+                            None,
+                        )
+                        .await;
                     }
-                    let step = format!("{}/{}", progress.step(), progress.total());
-                    self.update_job(
-                        &job.id,
-                        None,
-                        Some(pct),
-                        Some(JobStage::Code("downloading")),
-                        None,
-                        None,
-                    )
-                    .await;
-                    self.update_job_stats(
-                        &job.id,
-                        None,
-                        None,
-                        Some("download".into()),
-                        Some(step),
-                    )
-                    .await;
-                } else if line.contains("[Merger]") || line.contains("Merging formats") {
-                    self.update_job(
-                        &job.id,
-                        None,
-                        Some(99),
-                        Some(JobStage::Code("merging")),
-                        None,
-                        None,
-                    )
-                    .await;
                 }
             }
-        }
 
-        let out = child
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("yt-dlp failed: {e}"))?;
+        }, child.wait_with_output());
+        let out = out.map_err(|e| format!("yt-dlp failed: {e}"))?;
 
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
