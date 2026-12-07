@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const CloudLibrary = require('./cloud-library.js');
 const TranslateQueue = require('./translate-queue.js');
+const SubtitleSource = require('./subtitle-source.js');
 
 const appSource = fs.readFileSync(require.resolve('./app.js'), 'utf8');
 
@@ -108,6 +109,7 @@ function createHarness() {
   const context = {
     CloudLibrary,
     TranslateQueue,
+    SubtitleSource,
     OcrReview: {
       isOcrSource: (s) => String(s || '').toLowerCase().includes('ocr'),
       jobCaches: () => [],

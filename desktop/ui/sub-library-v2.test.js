@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const CloudLibrary = require('./cloud-library.js');
 const AppTooltip = require('./tooltip.js');
+const SubtitleSource = require('./subtitle-source.js');
 
 const appSource = fs.readFileSync(require.resolve('./app.js'), 'utf8');
 const helpersSlice = appSource.slice(
@@ -17,6 +18,7 @@ const subCardSlice = appSource.slice(
 
 const context = {
   CloudLibrary,
+  SubtitleSource,
   OcrReview: { isOcrSource: (s) => String(s || '').toLowerCase().includes('ocr') },
   latestOcrStatus: { ready: true, engineName: 'PP-OCRv5' },
   armedSubDeleteFile: null,
@@ -49,6 +51,8 @@ test('Subtitle Library V2 card renders 2 rows for pending items, +N overflow, an
   });
 
   assert.match(html, /sub-v2-card highlight/);
+  assert.match(html, /sub-source-pill tone-ocr is-compact/);
+  assert.match(html, />Video OCR</);
   assert.match(html, /Duyệt &amp; Sửa \(20\) ›/);
   assert.match(html, /12 sai frame/);
   assert.match(html, /5 trùng/);
@@ -228,4 +232,56 @@ test('Subtitle Library V2 card renders .bak pill normal and duplicate warning wi
   assert.match(noDup, /class="bak-pill-btn"/);
   assert.match(noDup, /2 bản \.bak</);
   assert.doesNotMatch(noDup, /has-dup/);
+});
+
+test('Subtitle Library V2 renders Vietnamese source labels and OCR engine across all 4 sources', () => {
+  const yt = context.renderSubLibraryCard({
+    fileName: 'yt_vi.json',
+    videoId: '9bZkp7q19f0',
+    title: 'YouTube CC Video',
+    source: 'youtube-cc',
+    lineCount: 100,
+    sizeBytes: 10240,
+  });
+  assert.match(yt, /tone-yt/);
+  assert.match(yt, />YouTube CC</);
+
+  const ocrVision = context.renderSubLibraryCard({
+    fileName: 'ocr_vi.json',
+    videoId: 'CwO-1ztHrm0',
+    title: 'OCR Apple Vision Video',
+    source: 'hardsub-ocr',
+    ocrEngine: 'apple-vision',
+    lineCount: 200,
+    sizeBytes: 20480,
+  });
+  assert.match(ocrVision, /tone-ocr/);
+  assert.match(ocrVision, />Video OCR</);
+  assert.match(ocrVision, /sub-source-engine">· Apple Vision</);
+  assert.match(ocrVision, /Đã sạch/);
+
+  const hybridPpocr = context.renderSubLibraryCard({
+    fileName: 'hybrid_vi.json',
+    videoId: 'dQw4w9WgXcQ',
+    title: 'Hybrid Video',
+    source: 'hardsub-ocr+whisper',
+    ocrEngine: 'ppocr-onnx',
+    lineCount: 300,
+    mismatchCount: 2,
+    sizeBytes: 30720,
+  });
+  assert.match(hybridPpocr, /tone-hybrid is-compact/);
+  assert.match(hybridPpocr, />Video OCR \+ Whisper</);
+  assert.match(hybridPpocr, /sub-source-engine">· PP-OCR</);
+
+  const whisper = context.renderSubLibraryCard({
+    fileName: 'wh_vi.json',
+    videoId: '7k8m9n0p1q2',
+    title: 'Whisper Video',
+    source: 'whisper',
+    lineCount: 150,
+    sizeBytes: 15360,
+  });
+  assert.match(whisper, /tone-whisper/);
+  assert.match(whisper, />Whisper STT</);
 });

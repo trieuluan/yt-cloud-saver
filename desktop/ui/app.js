@@ -1169,6 +1169,11 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
       `;
     }
 
+    const sourceInfo = typeof SubtitleSource !== 'undefined' ? SubtitleSource.inferJobSource(job) : null;
+    const sourcePillHtml = sourceInfo
+      ? SubtitleSource.renderSourcePill({ source: sourceInfo.source, ocrEngine: sourceInfo.ocrEngine, inline: true })
+      : '';
+
     return `
       <div class="job-item cloud-card cloud-done">
         <div class="cloud-done-row">
@@ -1176,6 +1181,7 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
             <span class="cloud-pill cloud-pill-done">✓ Hoàn tất</span>
             <span class="job-title-text" title="${escapeHtml(title)}">${escapeHtml(title)}${doneMeta}</span>
           </div>
+          ${sourcePillHtml}
           ${decisionPillHtml}
           ${renderCloudMoreMenu(job, isMoreOpen)}
         </div>
@@ -1841,6 +1847,10 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
   const freshHtml = recentText ? `<span class="sub-fresh-pill">✓ ${escapeHtml(recentText)}</span>` : '';
   const backupBadge = sub.backupCount ? `<button type="button" class="bak-pill-btn${sub.backupDuplicateCount ? ' has-dup' : ''}" data-ocr-review="${escapeHtml(sub.fileName)}" data-ocr-review-state="history">${Number(sub.backupCount)} bản .bak${sub.backupDuplicateCount ? ` · ${Number(sub.backupDuplicateCount)} trùng` : ''}</button>` : '';
 
+  const sourcePillHtml = typeof SubtitleSource !== 'undefined'
+    ? SubtitleSource.renderSourcePill({ source: sub.source, ocrEngine: sub.ocrEngine, compact: pendingCount > 0 })
+    : `<span class="sub-clean-source">${escapeHtml(sub.source || 'Whisper')}</span>`;
+
   if (pendingCount > 0) {
     const allBadges = computeSubBadges(sub, pendingCount);
     const maxBadges = recentText ? 2 : 3;
@@ -1870,6 +1880,7 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
         <div class="sub-v2-bottom">
           <div class="lib-badges">
             ${freshHtml}
+            ${sourcePillHtml}
             ${badgesHtml}
             ${overflowHtml}
             ${backupBadge}
@@ -1890,8 +1901,8 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
     ? '<span class="sub-dot-badge old"><span class="lib-badge-dot"></span><span class="badge-explain" tabindex="0" data-tooltip="Phiên bản cũ của cùng video" data-tooltip-sub="Đã có bản phụ đề mới hơn trong thư viện">Bản cũ</span></span>'
     : '';
   const statusLeftHtml = isOcr
-    ? `<span class="sub-dot-badge clean"><span class="lib-badge-dot"></span>Đã sạch</span>${oldBadgeHtml}`
-    : `<span class="sub-clean-source">${escapeHtml(sub.source || 'Whisper')}</span>${oldBadgeHtml}`;
+    ? `${sourcePillHtml}<span class="sub-dot-badge clean"><span class="lib-badge-dot"></span>Đã sạch</span>${oldBadgeHtml}`
+    : `${sourcePillHtml}${oldBadgeHtml}`;
 
   const primaryCleanBtn = (isOcr || reviewedCount > 0)
     ? `<button type="button" class="btn-ghost btn-xs" data-ocr-review="${escapeHtml(sub.fileName)}" data-ocr-review-state="history">Lịch sử sửa</button>`
@@ -2254,7 +2265,12 @@ function renderTranslateCard(job, cachedItems = [], allJobs = []) {
     const providers = tracks.map((t) => job.providers?.[t.id]).filter(Boolean).join(' · ');
     const rightFoot = phase === 'prepare' && key === 'running' && Number(job.progress) > 0 ? `${Math.round(Number(job.progress))}%` : providers;
     const error = retryErrors.get(job.id) || failed?.error?.message || job.error;
-    return `<div class="translate-card ${cardTone}"><div class="translate-card-head"><span class="translate-card-badge">${escapeHtml(badge)}</span><strong title="${escapeHtml(job.title || job.url || '')}">${escapeHtml(job.title || job.url || '')}</strong>${action}</div><div class="translate-phases">${phases}</div>${phase === 'process' || failed || key === 'cancelled' ? bars : ''}${phase === 'prepare' && !failed && key === 'running' ? `<div class="translate-track"><span class="ocr" style="width:${Math.min(100, Math.max(0, Number(job.progress) || 0))}%"></span></div>` : ''}<div class="translate-card-foot"><span>${key === 'cancelled' ? 'Đã dừng · ' : ''}${escapeHtml(phase === 'prepare' && key === 'running' ? (job.stageText || '') : (positions || job.stageText || ''))}</span><span>${escapeHtml(rightFoot)}</span></div>${job.configSnapshot?.ocrSuggestions && job.stageCode === 'analyzing_noise' ? '<div class="translate-card-foot">Đang phân tích nhiễu…</div>' : ''}${error ? `<div class="tq-error">${escapeHtml(error)}</div>` : ''}</div>`;
+    const exportSub = cachedItems.find((sub) => sub.videoId === job.videoId);
+    const sourceInfo = typeof SubtitleSource !== 'undefined' ? SubtitleSource.inferJobSource(job, exportSub) : null;
+    const sourcePillHtml = sourceInfo
+      ? SubtitleSource.renderSourcePill({ source: sourceInfo.source, ocrEngine: sourceInfo.ocrEngine, inline: true })
+      : '';
+    return `<div class="translate-card ${cardTone}"><div class="translate-card-head"><span class="translate-card-badge">${escapeHtml(badge)}</span>${sourcePillHtml}<strong title="${escapeHtml(job.title || job.url || '')}">${escapeHtml(job.title || job.url || '')}</strong>${action}</div><div class="translate-phases">${phases}</div>${phase === 'process' || failed || key === 'cancelled' ? bars : ''}${phase === 'prepare' && !failed && key === 'running' ? `<div class="translate-track"><span class="ocr" style="width:${Math.min(100, Math.max(0, Number(job.progress) || 0))}%"></span></div>` : ''}<div class="translate-card-foot"><span>${key === 'cancelled' ? 'Đã dừng · ' : ''}${escapeHtml(phase === 'prepare' && key === 'running' ? (job.stageText || '') : (positions || job.stageText || ''))}</span><span>${escapeHtml(rightFoot)}</span></div>${job.configSnapshot?.ocrSuggestions && job.stageCode === 'analyzing_noise' ? '<div class="translate-card-foot">Đang phân tích nhiễu…</div>' : ''}${error ? `<div class="tq-error">${escapeHtml(error)}</div>` : ''}</div>`;
   }
   const key = TranslateQueue.statusKey(job);
   const meta = TranslateQueue.statusMeta(job);
@@ -2297,6 +2313,10 @@ function renderTranslateCard(job, cachedItems = [], allJobs = []) {
   const errorHtml = (key === 'error' || key === 'cancelled') && error
     ? `<div class="tq-error">${escapeHtml(error)}</div>`
     : '';
+  const tqSourceInfo = typeof SubtitleSource !== 'undefined' ? SubtitleSource.inferJobSource(job, exportSub) : null;
+  const tqSourceHtml = tqSourceInfo
+    ? SubtitleSource.renderSourcePill({ source: tqSourceInfo.source, ocrEngine: tqSourceInfo.ocrEngine, inline: true })
+    : '';
 
   return `
     <div class="tq-card${key === 'running' ? ' is-running' : ''}">
@@ -2306,6 +2326,7 @@ function renderTranslateCard(job, cachedItems = [], allJobs = []) {
           <p class="tq-title" title="${escapeHtml(title)}">${escapeHtml(title)}</p>
           <div class="tq-meta">
             <span class="tq-badge ${meta.cls}">${escapeHtml(meta.label)}</span>
+            ${tqSourceHtml}
             <span class="tq-lang">${escapeHtml(lang.source)} → ${escapeHtml(lang.target)}</span>
             <span>${detail}</span>
           </div>

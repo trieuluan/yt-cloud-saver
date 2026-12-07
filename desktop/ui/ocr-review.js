@@ -218,9 +218,16 @@ const OcrReview = (() => {
       return t > latest ? t : latest;
     }, '');
 
+    const rawSource = bundle?.source || 'hardsub-ocr';
+    const formattedSource = typeof SubtitleSource !== 'undefined'
+      ? SubtitleSource.formatSourceLabel(rawSource).label
+      : rawSource;
+
     return {
       origCount: cues.length,
-      sourceLabel: bundle?.source || 'hardsub-ocr',
+      source: rawSource,
+      ocrEngine: bundle?.ocrEngine || null,
+      sourceLabel: formattedSource,
       loggedEntries,
       stats,
       hasDetailedHistory,
@@ -520,13 +527,17 @@ if (typeof document !== 'undefined') {
         }).join('')
       : `<div class="ocr-review-empty">${stats.total ? 'Không có mục nào trong bộ lọc này.' : 'Không có mục nào cần duyệt trong file phụ đề này.'}</div>`;
 
+    const listSourceHtml = typeof SubtitleSource !== 'undefined'
+      ? SubtitleSource.renderSourcePill({ source: bundle?.source || 'hardsub-ocr', ocrEngine: bundle?.ocrEngine, inline: true })
+      : '';
+
     return `
       <div class="app-topbar">
         <div class="topbar-left">
           <button type="button" class="back-btn" data-close>‹ Thư viện</button>
           <div class="title-stack">
             <div class="app-h1">Duyệt &amp; Sửa Sub</div>
-            <div class="file-meta">${escape(bundle.title || fileName)} · ${bundle.cues.length} cue</div>
+            <div class="file-meta"><span class="file-meta-title">${escape(bundle.title || fileName)} · ${bundle.cues.length} cue</span>${listSourceHtml}</div>
           </div>
         </div>
         <div class="topbar-right">
@@ -1137,6 +1148,10 @@ if (typeof document !== 'undefined') {
       `;
     }
 
+    const previewSourceHtml = typeof SubtitleSource !== 'undefined'
+      ? SubtitleSource.renderSourcePill({ source: bundle?.source || 'hardsub-ocr', ocrEngine: bundle?.ocrEngine, inline: true })
+      : '';
+
     return `
       <div class="ocr-topbar">
         <div class="ocr-topbar-row">
@@ -1151,7 +1166,7 @@ if (typeof document !== 'undefined') {
         </div>
         <div class="video-meta-bar">
           <span class="video-meta-title">${escape(bundle.title || fileName)}</span>
-          <span class="video-meta-count">${cueDelta !== 0 ? `${fmtCount(origCount)} → ${fmtCount(afterCount)} cue (${cueDelta})` : `${fmtCount(origCount)} cue`}</span>
+          <div class="video-meta-right">${previewSourceHtml}<span class="video-meta-count">${cueDelta !== 0 ? `${fmtCount(origCount)} → ${fmtCount(afterCount)} cue (${cueDelta})` : `${fmtCount(origCount)} cue`}</span></div>
         </div>
       </div>
 
@@ -1376,6 +1391,10 @@ if (typeof document !== 'undefined') {
       </div>
     ` : '';
 
+    const historySourceHtml = typeof SubtitleSource !== 'undefined'
+      ? SubtitleSource.renderSourcePill({ source: summary.source || bundle?.source || 'hardsub-ocr', ocrEngine: summary.ocrEngine || bundle?.ocrEngine, inline: true })
+      : `<span>${escape(sourceLabel)}</span>`;
+
     return `
       <div class="ocr-topbar">
         <div class="ocr-topbar-row">
@@ -1388,7 +1407,7 @@ if (typeof document !== 'undefined') {
         </div>
         <div class="video-meta-bar">
           <span class="video-meta-title">${escape(bundle.title || fileName)}</span>
-          <span class="video-meta-count">${fmtCount(origCount)} cue · ${escape(sourceLabel)}</span>
+          <div class="video-meta-right"><span class="video-meta-count">${fmtCount(origCount)} cue</span>${historySourceHtml}</div>
         </div>
       </div>
 

@@ -1163,8 +1163,9 @@ select:focus {
 .translate-card.error { border-color: #73313c; }
 .translate-card.cancelled { border-color: #2b313e; }
 .translate-card.done { border-color: #246b45; }
-.translate-card-head { display: flex; align-items: center; gap: 7px; }
-.translate-card-head strong { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.translate-card-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
+.translate-card-head strong { min-width: 80px; flex: 1 1 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.translate-card-head > button { margin-left: auto; flex-shrink: 0; }
 .translate-card-badge { flex-shrink: 0; color: #d8b4fe; background: #39224f; border: 1px solid #653b80; border-radius: 5px; padding: 3px 7px; font-size: 11px; font-weight: 600; }
 .translate-card.prepare .translate-card-badge { color: #5eead4; background: #103d39; border-color: #1b6259; }
 .translate-card.error .translate-card-badge { color: #fca5a5; background: #4a2229; border-color: #78343e; }
@@ -1814,9 +1815,18 @@ select:focus {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
+  flex-wrap: wrap;
   font-size: 11.5px;
   color: var(--sub-muted);
+}
+
+.video-meta-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .ocr-topbar .status-pill,
@@ -1850,6 +1860,7 @@ select:focus {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+  flex: 1 1 160px;
 }
 
 .video-meta-count {
@@ -1932,9 +1943,19 @@ select:focus {
 .file-meta {
   font-size: 11.5px;
   color: var(--sub-muted);
-  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.file-meta-title {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
 }
 
 .progress-pill {
@@ -3734,7 +3755,7 @@ body {
 }
 
 .cloud-head-main {
-  flex: 1;
+  flex: 1 1 200px;
   min-width: 0;
   display: flex;
   align-items: center;
@@ -4578,6 +4599,91 @@ body {
   font-size: 11px;
   color: #8b94a5;
   white-space: nowrap;
+}
+
+.sub-source-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+  cursor: default;
+  transition: border-color 140ms var(--sub-ease-out), background 140ms var(--sub-ease-out);
+}
+
+.sub-source-pill.is-compact,
+.sub-source-pill.is-inline {
+  padding: 1px 6px;
+  font-size: 10.5px;
+  gap: 4px;
+}
+
+.sub-source-pill:focus-visible {
+  outline: 1px dashed #3b82f6;
+  outline-offset: 2px;
+}
+
+.sub-source-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sub-source-icon svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+}
+
+.sub-source-engine {
+  color: #94a3b8;
+  font-weight: 400;
+}
+
+.sub-source-pill.tone-yt {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.10);
+  border-color: rgba(59, 130, 246, 0.25);
+}
+
+.sub-source-pill.tone-ocr {
+  color: #5eead4;
+  background: rgba(20, 184, 166, 0.10);
+  border-color: rgba(20, 184, 166, 0.26);
+}
+
+.sub-source-pill.tone-whisper {
+  color: #d8b4fe;
+  background: rgba(168, 85, 247, 0.10);
+  border-color: rgba(168, 85, 247, 0.26);
+}
+
+.sub-source-pill.tone-hybrid {
+  color: #7dd3fc;
+  background: linear-gradient(90deg, rgba(20, 184, 166, 0.12) 0%, rgba(168, 85, 247, 0.12) 100%);
+  border-color: rgba(56, 189, 248, 0.30);
+}
+
+.sub-source-pill.tone-neutral {
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.10);
+  border-color: rgba(148, 163, 184, 0.24);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sub-source-pill.tone-yt:hover { border-color: rgba(59, 130, 246, 0.45); }
+  .sub-source-pill.tone-ocr:hover { border-color: rgba(20, 184, 166, 0.48); }
+  .sub-source-pill.tone-whisper:hover { border-color: rgba(168, 85, 247, 0.48); }
+  .sub-source-pill.tone-hybrid:hover { border-color: rgba(56, 189, 248, 0.52); }
 }
 
 .lib-id-chip {
@@ -5606,6 +5712,18 @@ body {
   .quality-row select {
     width: 100%;
     min-width: 0;
+  }
+  .sub-source-engine {
+    display: none;
+  }
+  .sub-source-pill {
+    padding: 1px 6px;
+    font-size: 10.5px;
+    gap: 4px;
+  }
+  .cloud-done-row > .export-dropdown,
+  .cloud-done-row > .icon-more-btn {
+    margin-left: auto;
   }
 }
 
