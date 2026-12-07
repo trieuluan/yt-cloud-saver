@@ -435,6 +435,43 @@ async fn open_extension_folder(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_external_url(input: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(input).map_err(|e| format!("Invalid URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Only HTTP and HTTPS URLs are allowed".to_string());
+    }
+    Ok(url)
+}
+
+#[tauri::command]
+async fn open_url(url: String) -> Result<(), String> {
+    let url = validate_external_url(&url)?;
+    let status = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url.as_str()).status()
+    } else if cfg!(target_os = "windows") {
+        // Avoid cmd.exe interpreting URL query characters as shell commands.
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url.as_str()])
+            .status()
+    } else {
+        std::process::Command::new("xdg-open").arg(url.as_str()).status()
+    }.map_err(|e| format!("Failed to open URL: {e}"))?;
+    if !status.success() {
+        return Err("Could not open URL".to_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn external_url_scheme_validation() {
+    for url in ["http://example.com", "https://example.com"] {
+        assert!(validate_external_url(url).is_ok());
+    }
+    for url in ["file:///etc/passwd", "javascript:alert(1)", "not a url"] {
+        assert!(validate_external_url(url).is_err());
+    }
+}
+
 #[tauri::command]
 async fn open_chrome_extensions() -> Result<(), String> {
     let res = if cfg!(target_os = "macos") {
@@ -985,6 +1022,7 @@ pub fn run() {
             stop_vieneu_sidecar_cmd,
             pick_audio_file_cmd,
             open_extension_folder,
+            open_url,
             open_chrome_extensions
         ])
         .build(tauri::generate_context!())

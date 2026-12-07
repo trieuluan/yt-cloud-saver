@@ -1,5 +1,12 @@
 const { invoke } = window.__TAURI__.core;
 
+document.addEventListener('click', (event) => {
+  const link = event.target.closest('a[target="_blank"]');
+  if (!link) return;
+  event.preventDefault();
+  invoke('open_url', { url: link.href }).catch((error) => showToast(`Không mở được liên kết: ${error}`));
+}, true);
+
 const sysBtn = document.getElementById('sysBtn');
 const sysDrawer = document.getElementById('sysDrawer');
 const toolsRow = document.getElementById('toolsRow');
