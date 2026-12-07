@@ -1098,6 +1098,12 @@ fn save_raw_cache_ext(
     atomic_cache_write(&path, &json)
 }
 
+fn raw_cache_checkpoint(result: Result<(), String>) {
+    if let Err(err) = result {
+        eprintln!("[cache] raw cache write failed (cues kept in memory): {err}");
+    }
+}
+
 fn save_raw_cache(
     data_dir: &Path,
     video_id: &str,
@@ -3384,7 +3390,7 @@ where
             Err(ocr_err) => {
                 // Single-track error policy (B5c): OCR error puts OCR in error and holds translate in waiting.
                 let src_label = if any_gap_fill { "hardsub-ocr+whisper" } else { "hardsub-ocr" };
-                save_raw_cache_ext(
+                raw_cache_checkpoint(save_raw_cache_ext(
                     data_dir,
                     video_id,
                     src_label,
@@ -3395,7 +3401,7 @@ where
                     true,
                     seg_idx,
                     total_segs,
-                )?;
+                ));
                 on_event(TranslateEvent::track_error(scan_pct, "ocr", &ocr_err, &ocr_err));
                 on_event(TranslateEvent::track_waiting(scan_pct, "translate"));
                 return Err(ocr_err);
@@ -3453,7 +3459,7 @@ where
         dedupe_checkpoint_cues(&mut raw_all);
         signs_all.extend(seg_signs.iter().cloned());
 
-        save_raw_cache_ext(
+        raw_cache_checkpoint(save_raw_cache_ext(
             data_dir,
             video_id,
             src_label,
@@ -3464,7 +3470,7 @@ where
             seg_idx + 1 < total_segs,
             seg_idx + 1,
             total_segs,
-        )?;
+        ));
 
         on_event(TranslateEvent::milestone(
             scan_pct,
@@ -3674,7 +3680,7 @@ where
     if let Some(tr_err) = translate_error.or(gap_failure) {
         *translation_failed = true;
         let src_label = if any_gap_fill { "hardsub-ocr+whisper" } else { "hardsub-ocr" };
-        save_raw_cache_ext(
+        raw_cache_checkpoint(save_raw_cache_ext(
             data_dir,
             video_id,
             src_label,
@@ -3685,7 +3691,7 @@ where
             false,
             total_segs,
             total_segs,
-        )?;
+        ));
         return Err(tr_err);
     }
 
@@ -4703,7 +4709,7 @@ where
             total_duration_ms,
         ));
         let completed_chunks = chunk_idx + 1;
-        save_raw_cache(
+        raw_cache_checkpoint(save_raw_cache(
             data_dir,
             video_id,
             "whisper",
@@ -4711,7 +4717,7 @@ where
             completed_chunks < total_chunks,
             completed_chunks,
             total_chunks,
-        )?;
+        ));
         let _ = fs::remove_file(chunk_wav);
 
         let tr_pct = 20 + ((((chunk_idx * 75) + 40) / total_chunks.max(1)) as u8).min(78);
@@ -5301,7 +5307,7 @@ where
                 {
                     Ok(ext) => {
                         if ext.source != "youtube-cc-target" {
-                            save_raw_cache_ext(
+                            raw_cache_checkpoint(save_raw_cache_ext(
                                 data_dir,
                                 video_id,
                                 &ext.source,
@@ -5312,7 +5318,7 @@ where
                                 false,
                                 0,
                                 0,
-                            )?;
+                            ));
                         }
                         (
                             ext.source,
@@ -6645,6 +6651,61 @@ esac
             duplicate["token"].as_str().unwrap()
         )
         .is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn translate_without_raw_cache_survives_all_cache_write_failures() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::var_os("HIVEDECK_ARTIFACTS_DIR")
+            .map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+            .join(format!("raw-cache-failure-{}", uuid::Uuid::new_v4()));
+        let bin = root.join("bin");
+        let subtitles = root.join("subtitles");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&subtitles).unwrap();
+        let script = bin.join("yt-dlp");
+        fs::write(&script, r##"#!/bin/sh
+case " $* " in
+  *" --dump-single-json "*) printf '%s\n' '{"language":"en","subtitles":{"en":[{}]}}';;
+  *" --write-subs "*)
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-o" ]; then shift; output="$1"; break; fi
+      shift
+    done
+    printf 'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello world\n' > "${output}.en.vtt";;
+  *) exit 1;;
+esac
+"##).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        // Directories at both destination paths force writes to fail even when tests run as root.
+        fs::create_dir_all(raw_cache_path(&root, "fixture")).unwrap();
+        fs::create_dir_all(cache_path(&root, "fixture", "Vietnamese")).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 8192];
+            let _ = stream.read(&mut request).unwrap();
+            let body = json!({"choices":[{"message":{"content":"[{\"i\":0,\"t\":\"Xin chào thế giới\"}]"}}]}).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        let mut config = AppConfig::default();
+        config.temp_dir = root.join("temp").to_string_lossy().into_owned();
+        config.target_lang = "Vietnamese".into();
+        config.ai_provider = "ollama".into();
+        config.ai_profiles.clear();
+        config.ai_base_url = format!("http://{address}");
+        assert!(load_raw_cache(&root, "fixture").is_none());
+        let bundle = translate_video_subtitles(&root, &bin, &config, "https://example.invalid", "fixture", "title", |_| {})
+            .await.expect("cache failures must not fail translation");
+        server.join().unwrap();
+        assert_eq!(bundle.source, "youtube-cc");
+        assert_eq!(bundle.cues[0].original, "Hello world");
+        assert_eq!(bundle.cues[0].translated, "Xin chào thế giới");
         fs::remove_dir_all(root).unwrap();
     }
 
