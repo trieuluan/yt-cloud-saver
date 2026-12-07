@@ -16,32 +16,28 @@ use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use url::Url;
 
-/// YTCL-50 §3.6: permissive CORS let ANY webpage read API responses (and keys)
-/// from localhost. Allow only the desktop webview, dev server, and browser
-/// extensions. Everything else gets no CORS headers and a 403 on requests that
-/// carry a foreign Origin.
+// Origin limits browser access, not local processes that can forge headers.
+const EXTENSION_ORIGIN: &str = "chrome-extension://ecjeiiecjfebbocebenanhekaacibpog";
+
+/// Allow only the desktop webview, dev server, and pinned Chrome extension.
 fn is_trusted_origin(origin: &str) -> bool {
     origin == "tauri://localhost"
         || origin == "http://tauri.localhost"
         || origin == "http://localhost:1420"
         || origin == "http://127.0.0.1:1420"
-        || origin.starts_with("chrome-extension://")
-        || origin.starts_with("moz-extension://")
-        || origin.starts_with("safari-web-extension://")
+        || origin == EXTENSION_ORIGIN
 }
 
 async fn reject_foreign_origin(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if let Some(origin) = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-    {
-        if !is_trusted_origin(origin) {
-            return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
-        }
+    let origins = req.headers().get_all(header::ORIGIN);
+    let mut origins = origins.iter();
+    match (origins.next(), origins.next()) {
+        (Some(origin), None) if origin.to_str().is_ok_and(is_trusted_origin) => {}
+        (None, None) if req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD => {}
+        _ => return (StatusCode::FORBIDDEN, "origin not allowed").into_response(),
     }
     next.run(req).await
 }
@@ -602,8 +598,10 @@ mod origin_tests {
         assert!(is_trusted_origin("tauri://localhost"));
         assert!(is_trusted_origin("http://tauri.localhost"));
         assert!(is_trusted_origin("http://localhost:1420"));
-        assert!(is_trusted_origin("chrome-extension://abcdefghijklmnop"));
-        assert!(is_trusted_origin("moz-extension://abcdefghijklmnop"));
+        assert!(is_trusted_origin(super::EXTENSION_ORIGIN));
+        assert!(!is_trusted_origin("chrome-extension://abcdefghijklmnopabcdefghijklmnop"));
+        assert!(!is_trusted_origin("moz-extension://abcdefghijklmnop"));
+        assert!(!is_trusted_origin("safari-web-extension://abcdefghijklmnop"));
         assert!(!is_trusted_origin("https://evil.example"));
         assert!(!is_trusted_origin("https://www.youtube.com"));
         assert!(!is_trusted_origin("http://localhost:9999"));
@@ -644,7 +642,7 @@ mod http_api_tests {
         crate::secrets::set(&dir, "whisper/cloud", "FAKE-WHISPER-KEY-E2E").unwrap();
 
         let app = Router::new()
-            .route("/config", get(test_get_config))
+            .route("/config", get(test_get_config).post(|| async { StatusCode::OK }))
             .layer(axum::middleware::from_fn(reject_foreign_origin))
             .layer(cors_layer())
             .with_state(dir.clone());
@@ -666,13 +664,15 @@ mod http_api_tests {
         let code = curl(&["-s", "-o", "/dev/null", "-w", "%{http_code}", "-H", "Origin: https://evil.example", &url]);
         assert_eq!(code.trim(), "403", "foreign origin must be blocked");
 
-        // Extension origin is allowed and gets a CORS echo.
-        let ext = curl(&["-s", "-D", "-", "-H", "Origin: chrome-extension://abcdefgh", &url]);
-        let ext_l = ext.to_lowercase();
-        assert!(
-            ext_l.contains("access-control-allow-origin: chrome-extension://abcdefgh"),
-            "extension origin missing ACAO: {ext}"
-        );
+        // Only the pinned extension receives CORS access; missing Origin cannot mutate.
+        let ext = curl(&["-s", "-D", "-", "-H", &format!("Origin: {EXTENSION_ORIGIN}"), &url]);
+        assert!(ext.to_lowercase().contains(&format!("access-control-allow-origin: {EXTENSION_ORIGIN}")));
+        for origin in ["chrome-extension://abcdefghijklmnopabcdefghijklmnop", "https://evil.example"] {
+            let code = curl(&["-s", "-o", "/dev/null", "-w", "%{http_code}", "-H", &format!("Origin: {origin}"), &url]);
+            assert_eq!(code, "403");
+        }
+        assert_eq!(curl(&["-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", "POST", &url]), "403");
+        assert_eq!(curl(&["-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", "POST", "-H", &format!("Origin: {EXTENSION_ORIGIN}"), &url]), "200");
 
         let _ = crate::secrets::delete(&dir, "ai/gemini");
         let _ = crate::secrets::delete(&dir, "whisper/cloud");
