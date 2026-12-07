@@ -3923,6 +3923,15 @@ body {
 
 .cloud-card .job-stats {
   margin-top: 1px;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  overflow-wrap: anywhere;
+}
+
+.cloud-size-warning {
+  color: #fbbf24;
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .cloud-stat-left {

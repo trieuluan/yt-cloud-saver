@@ -1292,9 +1292,14 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
     : '<div class="cloud-bar-seg"><div class="cloud-bar-fill" style="width:0%"></div></div>';
 
   const leftStat = info.phase === 'merging' ? 'Đã tải xong · Đang ghép video và âm thanh' : info.phase === 'subtitle' ? 'Đã tải video · Đang xử lý phụ đề' : job.sizeText
-    ? `${info.stepLabel} · ${escapeHtml(job.sizeText)} · ${pct}%`
+    ? `${info.stepLabel} · ${escapeHtml(job.sizeText)} · ${/\/\s*~/.test(job.sizeText) ? '~' : ''}${pct}%`
     : `${info.stepLabel} · ${pct}%`;
-  const rightStat = !['subtitle', 'merging'].includes(info.phase) && job.speedText ? escapeHtml(job.speedText) : '';
+  const rightStat = !['subtitle', 'merging'].includes(info.phase)
+    ? [job.speedText, job.etaText && `ETA ${job.etaText}`].filter(Boolean).map(escapeHtml).join(' · ')
+    : '';
+  const sizeWarning = (job.isEstimatedSize === true || /\/\s*~/.test(job.sizeText || '')) && Number.isFinite(job.phaseTotalBytes) && job.phaseTotalBytes > 5_000_000_000
+    ? '<div class="cloud-size-warning">Dung lượng ước tính trên 5 GB · Quá trình tải có thể mất nhiều thời gian</div>'
+    : '';
 
   return `
     <div class="job-item cloud-card ${cardCls}">
@@ -1306,6 +1311,7 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
         <button class="btn-ghost btn-xs" type="button" data-cancel="${escapeHtml(job.id)}">Huỷ</button>
       </div>
       <div class="cloud-meta">${dotsHtml}<span>${metaText}</span></div>
+      ${sizeWarning}
       <div class="cloud-bars">${seg1Html}${seg2Html}</div>
       <div class="job-stats">
         <span class="cloud-stat-left">${leftStat}</span>

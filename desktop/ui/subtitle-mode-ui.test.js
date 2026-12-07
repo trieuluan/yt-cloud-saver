@@ -36,6 +36,19 @@ const { renderCloudJobCardHtml } = factory(
   () => '<button type="button" class="icon-more-btn">⋯</button>'
 );
 
+test('cloud progress displays optional stats and warns only above 5 GB', () => {
+  const job = { id: 'progress', status: 'downloading', phase: 'download', title: 'Video' };
+  const html = renderCloudJobCardHtml({ ...job, sizeText: '2 GB / ~6 GB', speedText: '4 MB/s · còn ~10:00', phaseTotalBytes: 6_000_000_000 });
+  assert.match(html, /2 GB \/ ~6 GB/);
+  assert.match(html, /4 MB\/s · còn ~10:00/);
+  assert.match(html, /Dung lượng ước tính trên 5 GB/);
+  assert.doesNotMatch(renderCloudJobCardHtml({ ...job, sizeText: '2 GB / ~5 GB', phaseTotalBytes: 5_000_000_000 }), /cloud-size-warning|ETA/);
+  assert.doesNotMatch(renderCloudJobCardHtml({ ...job, sizeText: '2 GB / 6 GB', phaseTotalBytes: 6_000_000_000 }), /cloud-size-warning/);
+  assert.match(renderCloudJobCardHtml({ ...job, isEstimatedSize: true, phaseTotalBytes: 6_000_000_000 }), /cloud-size-warning/);
+  assert.doesNotMatch(renderCloudJobCardHtml(job), /cloud-size-warning|ETA/);
+  assert.match(renderCloudJobCardHtml({ ...job, etaText: '<script>' }), /ETA &lt;script&gt;/);
+});
+
 test('STAGE_CODE_LABELS includes checking_sub_lang and sub_skipped_same_lang', () => {
   assert.equal(
     TranslateQueue.STAGE_CODE_LABELS.checking_sub_lang,

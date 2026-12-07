@@ -1743,6 +1743,28 @@ mod retry_tests {
     }
 
     #[test]
+    fn ytdlp_real_hls_progress_and_weights() {
+        let mut p = DownloadProgress::default();
+        p.set_metadata(&serde_json::json!({"duration": 100, "requested_formats": [{"tbr": 900}, {"tbr": 100}]}));
+        assert_eq!(p.total_bytes(), Some(12_500_000));
+        p.observe("[info] master: Downloading 1 format(s): 530+aud1-English");
+        assert_eq!(p.total(), 2);
+        p.observe("[download] Destination: video");
+        assert_eq!(p.observe("[download]  99.5% of ~  26.25MiB at    1.74MiB/s ETA 00:01 (frag 99/100)"), Some(89));
+        assert_eq!(p.observe("[download] 100.0% of ~  26.39MiB at    1.69MiB/s ETA 00:01 (frag 101/100)"), Some(89));
+        assert_eq!(p.observe("[download] 100% of   26.39MiB in 00:00:18 at 1.45MiB/s"), Some(90));
+        p.observe("[download] Destination: audio");
+        assert_eq!(p.observe("[download]   0.5% of ~ 121.52KiB at    260.73B/s ETA Unknown (frag 1/101)"), Some(90));
+        assert_eq!(p.step(), 2);
+        assert!(!p.speed_text.as_ref().unwrap().contains("Unknown"));
+        assert_eq!(p.observe("[download] 100% of   11.57MiB in 00:00:11 at 1.00MiB/s"), Some(100));
+        let mut unknown = DownloadProgress::default();
+        unknown.observe("[download] Destination: video");
+        assert_eq!(unknown.observe("[download] 100.0% of ~  26.39MiB at    1.69MiB/s ETA 00:01 (frag 101/100)"), Some(99));
+        assert_eq!(unknown.observe("[download] 100% of   26.39MiB in 00:00:18 at 1.45MiB/s"), Some(100));
+    }
+
+    #[test]
     fn ytdlp_two_streams_progress_is_monotonic() {
         let mut progress = DownloadProgress::default();
         for line in [
@@ -1854,6 +1876,10 @@ struct DownloadProgress {
     stream_seen: bool,
     overall: Option<u8>,
     stream_sizes: Vec<Option<u64>>,
+    weights: Vec<u64>,
+    downloaded: u64,
+    size_text: Option<String>,
+    speed_text: Option<String>,
 }
 
 impl DownloadProgress {
@@ -1869,27 +1895,69 @@ impl DownloadProgress {
                 self.stream_current += 1;
             }
             self.stream_seen = true;
+            self.stream_total = Some(self.total().max(self.stream_current + 1));
         }
-        let pct = parse_ytdlp_percent(line)?;
+        let raw = parse_ytdlp_percent(line)?;
+        let finished = raw == 100 && !line.contains("(frag ") && (line.contains(" in ") || !line.contains(" at "));
+        let fragment = line.split_once("(frag ").and_then(|(_, rest)| {
+            let (current, total) = rest.split_once('/')?;
+            let total = total.split(')').next()?.parse::<u64>().ok()?;
+            let current = current.parse::<u64>().ok()?;
+            (total > 0).then_some((current.min(total), total))
+        });
+        let pct = if finished { 100 } else if let Some((current, total)) = fragment {
+            ((current * 100 / total).min(99)) as u8
+        } else { raw.min(99) };
         if let Some(size) = line.split_once(" of ").and_then(|(_, rest)| {
-            let size = rest.split_whitespace().next()?.trim_start_matches('~');
+            let size = rest.trim_start().trim_start_matches('~').trim_start().split_whitespace().next()?;
             let split = size.find(|c: char| c.is_ascii_alphabetic())?;
             parse_size_text(&format!("{} {}", &size[..split], &size[split..]))
         }) {
-            self.stream_sizes.resize(self.stream_current + 1, None);
-            self.stream_sizes[self.stream_current].get_or_insert(size);
+            if !line.contains(" of ~") {
+                self.stream_sizes.resize(self.stream_current + 1, None);
+                if finished { self.stream_sizes[self.stream_current] = Some(size); }
+                else { self.stream_sizes[self.stream_current].get_or_insert(size); }
+            }
+            let previous = self.stream_sizes.iter().take(self.stream_current).flatten().copied().sum::<u64>();
+            let fraction = line.split_once("[download]").and_then(|(_, s)| s.split_once('%')).and_then(|(s, _)| s.trim().parse::<f64>().ok()).unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+            self.downloaded = previous.saturating_add((size as f64 * fraction) as u64);
         }
         let total = self.total();
-        let stream_pct = if self.stream_total.is_some() {
-            ((pct as usize + self.stream_current * 100) / total) as u8
-        } else {
-            pct
-        };
+        let weighted = self.weights.len() == total && self.weights.iter().all(|&w| w > 0);
+        let stream_pct = if weighted {
+            let sum: u128 = self.weights.iter().map(|&w| w as u128).sum();
+            let done: u128 = self.weights.iter().take(self.stream_current).map(|&w| w as u128 * 100).sum();
+            ((done + self.weights.get(self.stream_current).copied().unwrap_or(0) as u128 * pct as u128) / sum).min(100) as u8
+        } else { ((pct as usize + self.stream_current * 100) / total).min(100) as u8 };
+        let stream_pct = if finished && self.stream_current + 1 >= total { 100 } else { stream_pct.min(99) };
         self.overall = Some(self.overall.unwrap_or(0).max(stream_pct));
+        let total_text = self.total_bytes().map(|v| format!(" / ~{}", format_bytes(v))).unwrap_or_default();
+        self.size_text = Some(format!("{}{}", format_bytes(self.downloaded), total_text));
+        self.speed_text = line.split_once(" at ").map(|(_, s)| {
+            let speed = s.split_whitespace().next().unwrap_or("");
+            let eta = s.split_once(" ETA ").map(|(_, e)| e.split_whitespace().next().unwrap_or("Unknown")).filter(|&e| e != "Unknown");
+            match eta { Some(eta) => format!("{speed} · còn ~{eta}"), None => speed.to_string() }
+        }).filter(|s| !s.is_empty());
         self.overall
     }
 
+    fn set_metadata(&mut self, info: &serde_json::Value) {
+        let duration = info["duration"].as_f64().unwrap_or(0.0);
+        let formats = info["requested_formats"].as_array();
+        let formats = formats.cloned().unwrap_or_else(|| vec![info.clone()]);
+        let weights: Vec<u64> = formats.iter().map(|f| {
+            f["filesize"].as_u64().or_else(|| f["filesize_approx"].as_u64()).unwrap_or_else(|| {
+                (f["tbr"].as_f64().unwrap_or(0.0) * duration * 125.0) as u64
+            })
+        }).collect();
+        if !weights.is_empty() && weights.iter().all(|&w| w > 0) {
+            self.stream_total = Some(weights.len());
+            self.weights = weights;
+        }
+    }
+
     fn total_bytes(&self) -> Option<u64> {
+        if !self.weights.is_empty() { return self.weights.iter().try_fold(0u64, |sum, &v| sum.checked_add(v)); }
         let total = self.stream_total?;
         if self.stream_sizes.len() < total { return None; }
         self.stream_sizes[..total].iter().try_fold(0u64, |sum, size| sum.checked_add((*size)?))
@@ -1909,6 +1977,10 @@ fn parse_ytdlp_stream_count(line: &str) -> Option<usize> {
     if !lower.contains("format") {
         return None;
     }
+    if let Some((_, formats)) = lower.split_once("format(s):") {
+        let formats = formats.split_whitespace().next()?;
+        return Some(formats.split('+').filter(|s| !s.is_empty()).count()).filter(|&n| n > 0);
+    }
     let words: Vec<&str> = lower.split_whitespace().collect();
     words
         .iter()
@@ -1923,7 +1995,7 @@ fn parse_ytdlp_percent(line: &str) -> Option<u8> {
     let pct_idx = rest.find('%')?;
     let num_str = rest[..pct_idx].trim().split_whitespace().last()?;
     let val: f64 = num_str.parse().ok()?;
-    Some(val.round().clamp(0.0, 100.0) as u8)
+    Some(val.floor().clamp(0.0, 100.0) as u8)
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -3252,7 +3324,25 @@ impl JobManager {
             if let Some(stdout) = stdout {
                 let mut lines = BufReader::new(stdout).lines();
                 let mut progress = DownloadProgress::default();
+                let mut metadata_loaded = false;
                 while let Ok(Some(line)) = lines.next_line().await {
+                    if !metadata_loaded {
+                        if let Ok(entries) = fs::read_dir(job_dir) {
+                            for entry in entries.flatten() {
+                                let path = entry.path();
+                                if path.to_string_lossy().ends_with(".info.json") {
+                                    if let Ok(info) = fs::read(&path).and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).map_err(std::io::Error::other)) {
+                                        progress.set_metadata(&info);
+                                        metadata_loaded = true;
+                                        if let Some(size) = progress.total_bytes() {
+                                            self.set_phase_total(&job.id, size).await;
+                                            self.update_job_stats(&job.id, Some(format!("0 B / ~{}", format_bytes(size))), None, Some("download".into()), Some(format!("1/{}", progress.total()))).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(pct) = progress.observe(&line) {
                         if let Some(size) = progress.total_bytes() {
                             self.set_phase_total(&job.id, size).await;
@@ -3269,8 +3359,8 @@ impl JobManager {
                         .await;
                         self.update_job_stats(
                             &job.id,
-                            None,
-                            None,
+                            progress.size_text.clone(),
+                            progress.speed_text.clone(),
                             Some("download".into()),
                             Some(step),
                         )
