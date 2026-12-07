@@ -2,6 +2,12 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.1] - 2026-12-07
+
+### Fixed
+- **Open on YouTube/Drive:** Fixed buttons not opening the browser; `open_url` accepts only HTTP and HTTPS URLs.
+- **Edit history:** Preserve scroll position when expanding a cue instead of jumping to the top.
+
 ## [1.4.0] - 2026-12-07
 
 ### Added

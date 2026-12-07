@@ -1,6 +1,6 @@
 [package]
 name = "yt-cloud-saver-desktop"
-version = "1.4.0"
+version = "1.4.1"
 description = "YT Cloud Saver Desktop Companion App"
 authors = ["Louis"]
 edition = "2021"
