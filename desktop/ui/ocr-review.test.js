@@ -18,6 +18,12 @@ const protectedCue = { original: '去', ocrReview: { suggestion: { kind: 'keep',
 const uncertainCue = { original: '不确定的字幕', ocrReview: { suggestion: { kind: 'uncertain', locked: false, keep: null } } };
 const cues = [cue, sign, protectedCue, uncertainCue];
 assert.deepEqual(OcrReview.reviewQueue(cues), [0]);
+const backgroundCue = { original: '•••', ocrReview: { suggestion: { kind: 'background', keep: null } } };
+assert.deepEqual(OcrReview.reviewQueue([backgroundCue]), [0]);
+assert.equal(OcrReview.categoryOf(backgroundCue), 'noise');
+assert.equal(OcrReview.problemLabel(backgroundCue), 'Nhiễu không phải thoại');
+assert.equal(OcrReview.matches(backgroundCue, 'noise'), true);
+assert.equal(OcrReview.hasReview({ cues: [backgroundCue] }), true);
 const uncertainWithProposal = { original: '不确定的字幕', ocrReview: { suggestion: { kind: 'uncertain', locked: false, keep: '不确定的字幕改' } } };
 assert.deepEqual(OcrReview.reviewQueue([uncertainCue, uncertainWithProposal]), [1]);
 assert.equal(OcrReview.canApply(cue), true);
@@ -188,6 +194,10 @@ const richHistory = OcrReview.summarizeHistory({
     },
   ],
 });
+const removedMergeHistory = OcrReview.summarizeHistory({ cues: [], ocrReviewHistory: [{ action: 'delete', cueIndexBefore: 0, cueIndexAfter: null, originalBefore: 'a' }] });
+assert.equal(removedMergeHistory.counts.delete, 1);
+assert.equal(removedMergeHistory.entries[0].originalAfter, null);
+assert.equal(removedMergeHistory.unchangedSamples.length, 0);
 assert.equal(richHistory.hasDetailedHistory, true);
 assert.equal(richHistory.isLegacy, false);
 assert.deepEqual(richHistory.counts, { all: 4, trim: 1, manual: 1, merge: 1, delete: 1 });
@@ -204,7 +214,8 @@ async function interactionCheck() {
   const fs = require('node:fs');
   const listeners = {};
   const backupCalls = [];
-  let confirmed = false;
+  let dialogChoice = 'cancel';
+  let lastDialog;
   const classList = { add() {}, remove() {}, toggle() {}, contains: () => true };
   const node = { classList, focus() {}, setAttribute() {}, removeAttribute() {}, firstChild: { textContent: '' }, querySelector: () => node, querySelectorAll: () => [], scrollHeight: 10, clientHeight: 10, dataset: {} };
   let detailBody = { ...node, scrollTop: 0 };
@@ -216,7 +227,20 @@ async function interactionCheck() {
     querySelector: (selector) => selector === '.detail-body' ? detailBody : node,
     addEventListener: (name, handler) => { (listeners[name] ||= []).push(handler); },
   };
-  const document = { activeElement: node, getElementById: (id) => id === 'ocrReviewPanel' ? panel : node, querySelector: () => node, addEventListener() {} };
+  const document = {
+    activeElement: node, getElementById: (id) => id === 'ocrReviewPanel' ? panel : node, querySelector: () => node, addEventListener() {},
+    body: { appendChild() {} },
+    createElement: () => {
+      const handlers = {};
+      return lastDialog = {
+        innerHTML: '', returnValue: '', addEventListener: (name, fn) => { handlers[name] = fn; },
+        querySelector: () => node, remove() {},
+        close(value = '') { this.returnValue = value; handlers.close(); },
+        showModal() { if (dialogChoice !== null) this.close(dialogChoice); },
+        choose(value) { handlers.click({ target: { closest: () => ({ dataset: { choice: value } }) } }); },
+      };
+    },
+  };
   const fixture = {
     title: 'Fixture',
     videoId: 'fixture',
@@ -273,7 +297,7 @@ async function interactionCheck() {
       return { token: 'new-token', backupPath: '/tmp/fixture.json.bak', backupFileName: 'fixture.json.bak.20261206-035200', backupCount: 1, backupSizeBytes: 10, backupDeduped: false, changedCount: 1, cueCount: 1 };
     }
   };
-  const window = { confirm: () => confirmed };
+  const window = {};
   vm.runInNewContext(fs.readFileSync(require.resolve('./ocr-review.js'), 'utf8'), { window, document, invoke, escapeHtml: (value) => String(value), console });
 
   const click = (dataset, attributes = []) => listeners.click[1]({
@@ -320,6 +344,16 @@ async function interactionCheck() {
   assert.match(panel.innerHTML, /✓ Bỏ <code>背景…噪声<\/code>/);
   await click({ stage: 'replace' });
 
+  // Cancel closing or opening another file preserves staged changes.
+  assert.equal(await window.closeOcrReview(), false);
+  assert.match(lastDialog.innerHTML, /data-choice="save"/);
+  assert.match(lastDialog.innerHTML, /data-choice="discard"/);
+  assert.match(lastDialog.innerHTML, /data-choice="cancel"/);
+  await window.openOcrReview('clean.json');
+  await click({}, ['data-go-preview']);
+  assert.match(panel.innerHTML, /1<\/span> \/ 2 cue sẽ đổi/);
+  await click({}, ['data-go-list']);
+
   // Preview with N = 1 pending: verify "Duyệt tiếp (1 còn chờ)" appears
   await click({}, ['data-go-preview']);
   assert.match(panel.innerHTML, /1<\/span> \/ 2 cue sẽ đổi/);
@@ -360,6 +394,16 @@ async function interactionCheck() {
   assert.doesNotMatch(panel.innerHTML, /Duyệt tiếp/);
   assert.match(panel.innerHTML, /✓ Đã rà soát xong/);
 
+  // Saving from the close dialog keeps the panel open if saving fails.
+  commitMode = 'deferred';
+  dialogChoice = 'save';
+  const closeWithSave = window.closeOcrReview();
+  await new Promise((resolve) => setImmediate(resolve));
+  deferredCommit.reject(new Error('Backup failed'));
+  assert.equal(await closeWithSave, false);
+  assert.match(panel.innerHTML, /Lưu thất bại/);
+  dialogChoice = 'cancel';
+
   // Saving state (busy = true) -> Error state -> Retry succeeds
   commitMode = 'deferred';
   const pendingSave = click({}, ['data-commit-save']);
@@ -388,6 +432,18 @@ async function interactionCheck() {
   assert.equal(committed[1].action, 'manual');
   assert.equal(committed[1].translated, 'trơn lắm');
 
+  // Save from the dialog closes only after the write succeeds.
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  await click({ stage: 'replace' });
+  dialogChoice = null;
+  const savingClose = window.closeOcrReview();
+  assert.equal(await window.closeOcrReview(), false);
+  lastDialog.choose('save');
+  assert.equal(await savingClose, true);
+  assert.equal(committed[0].action, 'replace');
+  dialogChoice = 'cancel';
+
   // Bulk trim suggestions must preserve the dialogue and cue count.
   fixture.cues = [
     { original: '这是你身为晚辈的礼！', ocrReview: { suggestion: { kind: 'trim', keep: '这是你身为晚辈的礼', stableFrames: 2, locked: false } } },
@@ -406,8 +462,8 @@ async function interactionCheck() {
   assert.equal(committed[0].original, '这是你身为晚辈的礼');
   assert.equal(committed[1].original, '你这个媳妇什么样子自己清楚');
 
-  // Explicit whole-cue noise can still be deleted; the current OCR generator does not emit it.
-  fixture.cues = [{ original: '•••', ocrReview: { suggestion: { kind: 'noise', keep: null } } }];
+  // Rust background suggestions appear in the noise group and can be deleted.
+  fixture.cues = [backgroundCue];
   await window.openOcrReview('fixture.json');
   await click({ openItem: 'ocr:0' });
   assert.match(panel.innerHTML, /data-stage="delete"/);
@@ -416,6 +472,35 @@ async function interactionCheck() {
   await click({}, ['data-commit-save']);
   assert.equal(committed[0].action, 'delete');
 
+  // Do not silently discard a staged edit on the other cue of a duplicate pair.
+  fixture.cues = [
+    { ...cue, startMs: 0, endMs: 1000, translated: 'a' },
+    { original: 'duplicate', translated: 'b', startMs: 900, endMs: 2000, ocrReview: { suggestion: { kind: 'duplicate' } } },
+  ];
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  await click({ stage: 'replace' });
+  await click({ stage: 'keep_second' });
+  await click({}, ['data-go-list']);
+  await click({ openItem: 'ocr:1' });
+  await click({}, ['data-edit']);
+  dialogChoice = null;
+  const editText = { value: 'bản sửa chưa lưu' };
+  listeners.submit[0]({ target: { matches: () => true, elements: { text: editText } }, preventDefault() {} });
+  assert.match(lastDialog.innerHTML, /Cue này đang được gộp/);
+  assert.equal(editText.value, 'bản sửa chưa lưu');
+  lastDialog.close();
+  await new Promise((resolve) => setImmediate(resolve));
+  dialogChoice = 'cancel';
+  await click({}, ['data-go-preview']);
+  committed = null;
+  await click({}, ['data-commit-save']);
+  assert.equal(committed, null);
+  assert.match(panel.innerHTML, /Cue trước có thay đổi chưa lưu/);
+  dialogChoice = 'discard';
+  assert.equal(await window.closeOcrReview(), true);
+  dialogChoice = 'cancel';
+
   // Hour-long cue timestamp preserved in preview
   await window.openOcrReview('long.json');
   await click({ openItem: 'ocr:0' });
@@ -423,6 +508,7 @@ async function interactionCheck() {
   assert.match(panel.innerHTML, /01:04:53\.250 – 01:04:54\.250/);
 
   // Open read-only History mode for clean OCR subtitle (empty state)
+  dialogChoice = 'discard';
   await window.openOcrReview('clean.json', { initialState: 'history' });
   assert.match(panel.innerHTML, /Lịch sử sửa/);
   assert.doesNotMatch(panel.innerHTML, /bak-panel/);

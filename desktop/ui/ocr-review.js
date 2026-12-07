@@ -10,21 +10,21 @@ const OcrReview = (() => {
     const availableImages = Number.isInteger(metadata?.availableImages) ? Math.max(0, Math.min(metadata.availableImages, images.length)) : images.length;
     return { availableImages, referencedImages: Math.max(referencedImages, availableImages), images: images.slice(0, availableImages) };
   };
-  const matches = (cue, filter) => Boolean(cue.ocrReview) && (filter === 'all' || cue.ocrReview.suggestion.kind === filter);
+  const matches = (cue, filter) => Boolean(cue.ocrReview) && (filter === 'all' || cue.ocrReview.suggestion.kind === filter || (filter === 'noise' && cue.ocrReview.suggestion.kind === 'background'));
   const bulk = (cues) => cues.map((cue, index) => ({ cue, index })).filter(({ cue }) => safeTrim(cue) && !cue.ocrReview.decision);
   const undoEntries = (entries) => [...entries].reverse();
   const previousDecision = (history, index) => [...history].reverse().flat().find((entry) => entry.index === index);
   const isOcrSource = (source) => String(source || '').startsWith('hardsub-ocr');
   const jobCaches = (job, caches) => job.videoId ? caches.filter((cache) => cache.videoId === job.videoId && isOcrSource(cache.source)) : [];
-  const hasReview = (bundle) => (bundle?.cues || []).some((cue) => cue.ocrReview && (cue.ocrReview.suggestion.kind === 'trim' || cue.ocrReview.suggestion.kind === 'uncertain' || cue.ocrReview.suggestion.kind === 'sign'));
+  const hasReview = (bundle) => (bundle?.cues || []).some((cue) => cue.ocrReview && (cue.ocrReview.suggestion.kind === 'trim' || cue.ocrReview.suggestion.kind === 'uncertain' || cue.ocrReview.suggestion.kind === 'sign' || cue.ocrReview.suggestion.kind === 'background' || cue.ocrReview.suggestion.kind === 'noise'));
   const normalizeText = (text) => String(text || '').replace(/\s+/g, ' ').trim();
   const differs = (cue) => { const keep = cue.ocrReview?.suggestion.keep; return Boolean(keep) && normalizeText(keep) !== normalizeText(cue.original); };
   const canApply = (cue) => cue.ocrReview?.suggestion.kind === 'trim' && differs(cue);
   const duplicateLabels = { keep_first: 'Giữ #1', keep_second: 'Giữ #2', merge: 'Gộp 2 cue', keep_both: 'Giữ cả 2' };
   const isDuplicate = (cue) => cue.ocrReview?.suggestion.kind === 'duplicate';
-  const actionable = (cue) => Boolean(cue.ocrReview) && (isDuplicate(cue) || (cue.ocrReview.suggestion.kind === 'noise' && !cue.ocrReview.suggestion.keep) || ((cue.ocrReview.suggestion.kind === 'trim' || cue.ocrReview.suggestion.kind === 'uncertain') && differs(cue)));
-  const problemLabel = (cue) => isDuplicate(cue) ? 'Cue trùng lặp' : cue.ocrReview?.suggestion.kind === 'trim' && differs(cue) ? 'Thừa ký tự' : cue.ocrReview?.suggestion.kind === 'noise' && !cue.ocrReview.suggestion.keep ? 'Nhiễu không phải thoại' : 'Chữ sai so với frame';
-  const categoryOf = (cue) => isDuplicate(cue) ? 'duplicate' : cue.ocrReview?.suggestion.kind === 'trim' && differs(cue) ? 'trim' : cue.ocrReview?.suggestion.kind === 'noise' && !cue.ocrReview.suggestion.keep ? 'noise' : 'mismatch';
+  const actionable = (cue) => Boolean(cue.ocrReview) && (isDuplicate(cue) || (['noise', 'background'].includes(cue.ocrReview.suggestion.kind) && !cue.ocrReview.suggestion.keep) || ((cue.ocrReview.suggestion.kind === 'trim' || cue.ocrReview.suggestion.kind === 'uncertain') && differs(cue)));
+  const problemLabel = (cue) => isDuplicate(cue) ? 'Cue trùng lặp' : cue.ocrReview?.suggestion.kind === 'trim' && differs(cue) ? 'Thừa ký tự' : ['noise', 'background'].includes(cue.ocrReview?.suggestion.kind) && !cue.ocrReview.suggestion.keep ? 'Nhiễu không phải thoại' : 'Chữ sai so với frame';
+  const categoryOf = (cue) => isDuplicate(cue) ? 'duplicate' : cue.ocrReview?.suggestion.kind === 'trim' && differs(cue) ? 'trim' : ['noise', 'background'].includes(cue.ocrReview?.suggestion.kind) && !cue.ocrReview.suggestion.keep ? 'noise' : 'mismatch';
   const reviewQueue = (cues) => cues.map((cue, index) => ({ cue, index })).filter(({ cue }) => actionable(cue)).map(({ index }) => index);
   const signCues = (cues) => cues.map((cue, index) => ({ cue, index })).filter(({ cue }) => cue.ocrReview?.suggestion.kind === 'sign');
   const originalParts = (cue) => {
@@ -1452,6 +1452,12 @@ if (typeof document !== 'undefined') {
   const stageAction = (item, actionObj, advance = true) => {
     const k = OcrReview.key(item);
     const prev = staged[k] ? { ...staged[k] } : null;
+    const isMerge = (action) => ['merge', 'keep_first', 'keep_second'].includes(action);
+    if (prev && (isMerge(prev.action) || isMerge(actionObj.action)) && prev.action !== actionObj.action && (['manual', 'replace'].includes(prev.action) || ['manual', 'replace'].includes(actionObj.action))) {
+      message = 'Cue này đã có thay đổi chưa lưu. Hãy hoàn tác hoặc lưu trước khi sửa và gộp.';
+      render();
+      return;
+    }
     history.push({ keys: [k], prev: { [k]: prev }, viewState, currentKey });
     staged[k] = actionObj;
     message = '';
@@ -1502,9 +1508,39 @@ if (typeof document !== 'undefined') {
     render();
   };
 
+  let reviewDialogOpen = false;
+  const reviewDialog = async (title, text, actions) => {
+    if (reviewDialogOpen) return 'cancel';
+    reviewDialogOpen = true;
+    const dialog = document.createElement('dialog');
+    dialog.className = 'subtitle-delete-dialog';
+    dialog.innerHTML = `<div class="subtitle-delete-head"><h2 class="subtitle-delete-title">${title}</h2><button type="button" class="subtitle-delete-close" data-choice="cancel" aria-label="Đóng">✕</button></div><div class="subtitle-delete-body"><div class="subtitle-delete-info">${text}</div></div><div class="subtitle-delete-actions">${actions}</div>`;
+    document.body.appendChild(dialog);
+    try {
+      dialog.addEventListener('click', (event) => {
+        if (event.target === dialog) return dialog.close('cancel');
+        const button = event.target.closest('button[data-choice]');
+        if (button) dialog.close(button.dataset.choice);
+      });
+      return await new Promise((resolve) => {
+        dialog.addEventListener('close', () => resolve(dialog.returnValue || 'cancel'), { once: true });
+        dialog.showModal();
+        dialog.querySelector('[data-choice="cancel"]')?.focus();
+      });
+    } finally {
+      dialog.remove();
+      reviewDialogOpen = false;
+    }
+  };
+
   const commitSave = async () => {
     const changes = Object.values(staged).filter((c) => c.action !== 'deferred');
     if (!changes.length || busy) return;
+    if (changes.some((change) => ['merge', 'keep_first', 'keep_second'].includes(change.action) && changes.some((other) => other !== change && other.cueIndex === change.cueIndex - 1))) {
+      saveError = 'Cue trước có thay đổi chưa lưu. Hãy hoàn tác thay đổi đó hoặc thao tác gộp trước khi lưu để tránh mất nội dung.';
+      render();
+      return;
+    }
     if (changes.some((change) => change.action === 'delete' && bundle.cues[change.cueIndex]?.ocrReview?.suggestion?.keep && OcrReview.hanCount(bundle.cues[change.cueIndex].original) >= 4)) {
       saveError = 'Không thể xoá cue có lời thoại và phần đề xuất giữ lại';
       render();
@@ -1529,7 +1565,7 @@ if (typeof document !== 'undefined') {
       previewSearch = '';
       const savedFile = fileName;
       const title = bundle?.title || savedFile;
-      window.closeOcrReview();
+      await window.closeOcrReview();
       if (typeof loadState === 'function') await loadState();
       window.showSaveResultBanner?.(savedFile, title, result);
     } catch (error) {
@@ -1540,8 +1576,13 @@ if (typeof document !== 'undefined') {
     }
   };
 
-  window.closeOcrReview = () => {
-    if (busy) return;
+  window.closeOcrReview = async () => {
+    if (busy || reviewDialogOpen) return false;
+    if (Object.values(staged || {}).some((change) => change.action !== 'deferred')) {
+      const choice = await reviewDialog('Thay đổi chưa lưu', 'Lưu thay đổi trước khi đóng?', '<button type="button" class="sub-btn sub-btn-success" data-choice="save">Lưu</button><button type="button" class="sub-btn sub-btn-danger" data-choice="discard">Bỏ thay đổi</button><button type="button" class="btn-ghost" data-choice="cancel">Hủy</button>');
+      if (choice === 'save') { await commitSave(); return !fileName; }
+      if (choice !== 'discard') return false;
+    }
     closeZoom();
     focusActivity(false);
     panel.classList.add('hidden');
@@ -1550,10 +1591,11 @@ if (typeof document !== 'undefined') {
     pendingBackupAction = null;
     evidenceCache.clear();
     opener?.focus?.();
+    return true;
   };
 
   window.openOcrReview = async (name, opts = {}) => {
-    if (busy) return;
+    if (busy || reviewDialogOpen || (fileName && !await window.closeOcrReview())) return;
     opener = document.activeElement;
     fileName = name;
     bundle = null;
@@ -1693,6 +1735,10 @@ if (typeof document !== 'undefined') {
     const items = allItems();
     const item = findItem(items, currentKey);
     if (!item) return;
+    if (['merge', 'keep_first', 'keep_second'].includes(staged[OcrReview.key(item)]?.action)) {
+      reviewDialog('Không thể sửa cue', 'Cue này đang được gộp. Hãy hoàn tác hoặc lưu thao tác gộp trước khi sửa tay.', '<button type="button" class="sub-btn" data-choice="cancel">Đã hiểu</button>');
+      return;
+    }
     const text = event.target.elements.text.value.trim();
     const translated = event.target.elements.translated?.value.trim() || item.cue.translated || '';
     if (!text) {

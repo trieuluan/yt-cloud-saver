@@ -491,7 +491,7 @@ pub fn commit_ocr_review_changes(
             }
             let after = if change.action == "delete" { None } else { cues.get(target) };
             history.push(json!({
-                "editedAt": edited_at, "action": if matches!(action, "keep_first" | "keep_second") { "keep" } else { action },
+                "editedAt": edited_at, "action": action,
                 "source": source, "cueIndexBefore": target, "cueIndexAfter": if after.is_some() { Some(target) } else { None },
                 "startMsBefore": target_before["startMs"], "endMsBefore": target_before["endMs"],
                 "startMsAfter": after.map(|c| &c["startMs"]), "endMsAfter": after.map(|c| &c["endMs"]),
@@ -7210,6 +7210,27 @@ mod subtitle_backup_integration_tests {
             let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             assert_eq!(saved["ocrReviewHistory"].as_array().unwrap().len(), 2);
             let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn commit_review_keep_first_and_second_record_merge_history() {
+        for action in ["keep_first", "keep_second"] {
+            let root = sandbox();
+            let (name, token) = write_sub(&root, "first");
+            let mut change = delete_change("keep");
+            change.action = action.into();
+            change.cue_index = 1;
+            change.expected_start_ms = 600;
+            commit_ocr_review_changes(&root, &name, &token, vec![change], 3).unwrap();
+            let saved: Value = serde_json::from_slice(&fs::read(root.join("subtitles").join(&name)).unwrap()).unwrap();
+            let entry = &saved["ocrReviewHistory"][0];
+            assert_eq!(entry["action"], action);
+            assert_eq!(entry["mergedFrom"].as_array().unwrap().len(), 2);
+            assert_eq!(entry["cueIndexAfter"], 0);
+            assert_eq!(saved["cues"].as_array().unwrap().len(), 1);
+            assert_eq!(saved["cues"][0]["original"], if action == "keep_first" { "first" } else { "keep" });
+            fs::remove_dir_all(root).unwrap();
         }
     }
 
