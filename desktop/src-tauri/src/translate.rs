@@ -568,7 +568,10 @@ pub(crate) fn cache_token(raw: &[u8]) -> String {
 
 pub(crate) fn atomic_cache_write(path: &Path, raw: &[u8]) -> Result<(), String> {
     let temp = path.with_extension(format!("queue-{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&temp, raw).map_err(|error| error.to_string())?;
+    if let Err(error) = fs::write(&temp, raw) {
+        let _ = fs::remove_file(&temp);
+        return Err(error.to_string());
+    }
     if let Err(error) = fs::rename(&temp, path) {
         let _ = fs::remove_file(temp);
         return Err(error.to_string());
@@ -1076,10 +1079,10 @@ fn save_raw_cache_ext(
     partial: bool,
     completed_chunks: usize,
     total_chunks: usize,
-) {
+) -> Result<(), String> {
     let path = raw_cache_path(data_dir, video_id);
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let cache = RawCuesCache {
         source: source.to_string(),
@@ -1091,9 +1094,8 @@ fn save_raw_cache_ext(
         total_chunks,
         cues: cues.to_vec(),
     };
-    if let Ok(json) = serde_json::to_string_pretty(&cache) {
-        let _ = fs::write(path, json);
-    }
+    let json = serde_json::to_vec_pretty(&cache).map_err(|e| e.to_string())?;
+    atomic_cache_write(&path, &json)
 }
 
 fn save_raw_cache(
@@ -1104,7 +1106,7 @@ fn save_raw_cache(
     partial: bool,
     completed_chunks: usize,
     total_chunks: usize,
-) {
+) -> Result<(), String> {
     save_raw_cache_ext(
         data_dir,
         video_id,
@@ -1116,7 +1118,7 @@ fn save_raw_cache(
         partial,
         completed_chunks,
         total_chunks,
-    );
+    )
 }
 
 fn list_chunk_audio(tmp_dir: &Path, is_cloud: bool) -> Vec<PathBuf> {
@@ -2195,7 +2197,7 @@ async fn translate_cue_batches<F: Fn(TranslateEvent)>(
             signs: Vec::new(),
             cues: translated_all.clone(),
         };
-        save_cached_subtitles(data_dir, &mut partial_bundle);
+        save_cached_subtitles(data_dir, &mut partial_bundle)?;
         on_event(TranslateEvent::milestone(
             progress,
             "process",
@@ -2349,18 +2351,15 @@ pub fn load_cached_subtitles(
     serde_json::from_str(&raw).ok()
 }
 
-fn save_cached_subtitles(data_dir: &Path, bundle: &mut SubtitleBundle) {
-    let Ok(_guard) = QUEUE_DECISIONS_LOCK.lock() else {
-        return;
-    };
+fn save_cached_subtitles(data_dir: &Path, bundle: &mut SubtitleBundle) -> Result<(), String> {
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|e| e.to_string())?;
     crate::ocr::evidence::enforce_budget_for_cues(data_dir, &bundle.video_id, &mut bundle.cues);
     let path = cache_path(data_dir, &bundle.video_id, &bundle.target_lang);
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    if let Ok(json) = serde_json::to_string_pretty(bundle) {
-        let _ = fs::write(path, json);
-    }
+    let json = serde_json::to_vec_pretty(bundle).map_err(|e| e.to_string())?;
+    atomic_cache_write(&path, &json)
 }
 
 fn parse_timestamp_ms(ts: &str) -> Option<u64> {
@@ -3278,7 +3277,7 @@ where
                         signs: signs_all.clone(),
                         cues: translated_all.clone(),
                     };
-                    save_cached_subtitles(data_dir, &mut partial_bundle);
+                    save_cached_subtitles(data_dir, &mut partial_bundle)?;
                     on_event(TranslateEvent::milestone(
                         22,
                         "process",
@@ -3347,7 +3346,7 @@ where
                     true,
                     seg_idx,
                     total_segs,
-                );
+                )?;
                 on_event(TranslateEvent::track_error(scan_pct, "ocr", &ocr_err, &ocr_err));
                 on_event(TranslateEvent::track_waiting(scan_pct, "translate"));
                 return Err(ocr_err);
@@ -3415,7 +3414,7 @@ where
             seg_idx + 1 < total_segs,
             seg_idx + 1,
             total_segs,
-        );
+        )?;
 
         on_event(TranslateEvent::milestone(
             scan_pct,
@@ -3460,7 +3459,7 @@ where
                 signs: Vec::new(),
                 cues: translated_all.clone(),
             };
-            save_cached_subtitles(data_dir, &mut partial_bundle);
+            save_cached_subtitles(data_dir, &mut partial_bundle)?;
             on_event(TranslateEvent::milestone(
                 tr_pct,
                 "process",
@@ -3561,7 +3560,7 @@ where
                 signs: signs_all.clone(),
                 cues: translated_all.clone(),
             };
-            save_cached_subtitles(data_dir, &mut partial_bundle);
+            save_cached_subtitles(data_dir, &mut partial_bundle)?;
             on_event(TranslateEvent::milestone(
                 tr_pct,
                 "process",
@@ -3594,7 +3593,7 @@ where
                 signs: signs_all.clone(),
                 cues: translated_all.clone(),
             };
-            save_cached_subtitles(data_dir, &mut partial_bundle);
+            save_cached_subtitles(data_dir, &mut partial_bundle)?;
         }
 
         // Ensure progress jumps >= 22% right after Segment 0 so Extension immediately renders live!
@@ -3635,7 +3634,7 @@ where
             false,
             total_segs,
             total_segs,
-        );
+        )?;
         return Err(tr_err);
     }
 
@@ -4637,8 +4636,6 @@ where
         if let Some(ref p) = temp_pcm_wav {
             let _ = fs::remove_file(p);
         }
-        let _ = fs::remove_file(chunk_wav);
-
         raw_all.extend(chunk_cues.clone());
         on_event(TranslateEvent::milestone(
             base_pct,
@@ -4657,7 +4654,8 @@ where
             completed_chunks < total_chunks,
             completed_chunks,
             total_chunks,
-        );
+        )?;
+        let _ = fs::remove_file(chunk_wav);
 
         let tr_pct = 20 + ((((chunk_idx * 75) + 40) / total_chunks.max(1)) as u8).min(78);
         if languages_match(whisper_lang, &latest_cfg.target_lang) {
@@ -5257,7 +5255,7 @@ where
                                 false,
                                 0,
                                 0,
-                            );
+                            )?;
                         }
                         (
                             ext.source,
@@ -5313,7 +5311,7 @@ where
             signs,
             cues,
         };
-        save_cached_subtitles(data_dir, &mut bundle);
+        save_cached_subtitles(data_dir, &mut bundle)?;
         let _ = fs::remove_file(raw_cache_path(data_dir, video_id));
         emit(TranslateEvent::milestone(
             100,
@@ -5408,7 +5406,7 @@ where
             signs: signs.clone(),
             cues: translated_all.clone(),
         };
-        save_cached_subtitles(data_dir, &mut partial_bundle);
+        save_cached_subtitles(data_dir, &mut partial_bundle)?;
         emit(TranslateEvent::milestone(
             pct,
             "process",
@@ -5435,7 +5433,7 @@ where
         signs,
         cues: translated_all,
     };
-    save_cached_subtitles(data_dir, &mut bundle);
+    save_cached_subtitles(data_dir, &mut bundle)?;
     let _ = fs::remove_file(raw_cache_path(data_dir, video_id));
     emit(TranslateEvent::milestone(
         100,
@@ -5636,20 +5634,18 @@ pub fn prepare_retranslate_from_cache(
             s
         })
         .collect();
-    if !raw_cues.is_empty() || !raw_signs.is_empty() {
-        save_raw_cache_ext(
-            data_dir,
-            &bundle.video_id,
-            &bundle.source,
-            bundle.ocr_engine,
-            bundle.hardsub_box,
-            &raw_signs,
-            &raw_cues,
-            false,
-            0,
-            0,
-        );
-    }
+    save_raw_cache_ext(
+        data_dir,
+        &bundle.video_id,
+        &bundle.source,
+        bundle.ocr_engine,
+        bundle.hardsub_box,
+        &raw_signs,
+        &raw_cues,
+        false,
+        0,
+        0,
+    )?;
     let _ = fs::remove_file(&path);
     Ok((bundle.video_id, bundle.title))
 }
@@ -6590,13 +6586,39 @@ esac
     }
 
     #[tokio::test]
+    async fn cache_write_failure_preserves_subtitles_and_raw() {
+        let dir = std::env::var_os("HIVEDECK_ARTIFACTS_DIR")
+            .map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+            .join(format!("cache-failure-{}", uuid::Uuid::new_v4()));
+        let mut config = AppConfig::default();
+        config.target_lang = "Japanese".into();
+        let mut cue = mk_cue(0, 1000, "original");
+        cue.translated = "translated".into();
+        save_raw_cache(&dir, "fixture", "fixture", &[cue], false, 0, 0).unwrap();
+        let raw_path = raw_cache_path(&dir, "fixture");
+        let raw = fs::read(&raw_path).unwrap();
+        fs::create_dir_all(cache_path(&dir, "fixture", "Japanese")).unwrap();
+        assert!(translate_video_subtitles(&dir, &dir, &config, "url", "fixture", "title", |_| {}).await.is_err());
+        assert_eq!(fs::read(&raw_path).unwrap(), raw);
+
+        let old_path = dir.join("subtitles").join("old.json");
+        let old = br#"{"videoId":"blocked","title":"title","targetLang":"vi","source":"fixture","cues":[{"startMs":0,"endMs":1000,"original":"original","translated":"edited"}]}"#;
+        fs::write(&old_path, old).unwrap();
+        fs::create_dir_all(raw_cache_path(&dir, "blocked")).unwrap();
+        assert!(prepare_retranslate_from_cache(&dir, "old.json").is_err());
+        assert_eq!(fs::read(&old_path).unwrap(), old);
+        assert_eq!(fs::read(&raw_path).unwrap(), raw);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn translation_keeps_snapshot_when_settings_change_mid_job() {
         let dir = std::env::temp_dir().join(format!("ytcs-snapshot-{}", uuid::Uuid::new_v4()));
         let mut config = AppConfig::default();
         config.target_lang = "Japanese".into();
         let mut cue = mk_cue(0, 1000, "original");
         cue.translated = "translated".into();
-        save_raw_cache(&dir, "fixture", "fixture", &[cue], false, 0, 0);
+        save_raw_cache(&dir, "fixture", "fixture", &[cue], false, 0, 0).unwrap();
         let result =
             translate_video_subtitles(&dir, &dir, &config, "url", "fixture", "title", |_| {
                 let mut updated = config.clone();
