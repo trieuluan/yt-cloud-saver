@@ -603,6 +603,27 @@ fn take_download_info(dir: &Path) -> Option<DownloadInfo> {
     info
 }
 
+/// Cancelled cloud job: `keep_local=false` drops the whole job dir; `keep_local=true` keeps
+/// finished media and drops junk (yt-dlp temps, empty files). Empty dir is removed too.
+fn cleanup_cancelled_job_dir(job_dir: &Path, keep_local: bool) {
+    if !keep_local {
+        let _ = fs::remove_dir_all(job_dir);
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(job_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let junk = name.ends_with(".part")
+                || name.ends_with(".ytdl")
+                || entry.metadata().is_ok_and(|m| m.is_file() && m.len() == 0);
+            if junk {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    let _ = fs::remove_dir(job_dir); // succeeds only when no retained media remains
+}
+
 #[derive(Default)]
 struct SubtitleProbe {
     target_softsub: bool,
@@ -906,6 +927,54 @@ mod retry_tests {
         assert!(!dir.exists());
         assert!(other.exists());
         fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deleting_cancelled_job_removes_its_temp_directory() {
+        let _backend = crate::secrets::test_support::install_fake_backend(Arc::new(crate::secrets::test_support::FakeKeyring::new()));
+        let m = manager();
+        let temp = m.data_dir.join("downloads");
+        let mut config = AppConfig::default();
+        config.temp_dir = temp.to_string_lossy().into_owned();
+        fs::write(m.data_dir.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+        let mut job = fixture();
+        job.id = Uuid::new_v4().to_string();
+        job.status = "cancelled".into();
+        let dir = temp.join(&job.id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("video.mp4"), b"video").unwrap();
+        m.inner.lock().await.jobs.push(job.clone());
+        assert!(m.remove(&job.id).await);
+        assert!(!dir.exists());
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_job_dir_cleanup_respects_keep_local() {
+        let root = std::env::temp_dir().join(format!("ytcs-cancel-cleanup-{}", Uuid::new_v4()));
+        let kept = root.join("kept");
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("video.mp4"), b"v").unwrap();
+        fs::write(kept.join("video.mp4.part"), b"p").unwrap();
+        fs::write(kept.join("x.ytdl"), b"y").unwrap();
+        fs::write(kept.join("empty.bin"), b"").unwrap();
+        cleanup_cancelled_job_dir(&kept, true);
+        assert!(kept.join("video.mp4").is_file());
+        assert!(!kept.join("video.mp4.part").exists());
+        assert!(!kept.join("x.ytdl").exists());
+        assert!(!kept.join("empty.bin").exists());
+
+        let dropped = root.join("dropped");
+        fs::create_dir_all(&dropped).unwrap();
+        fs::write(dropped.join("video.mp4"), b"v").unwrap();
+        cleanup_cancelled_job_dir(&dropped, false);
+        assert!(!dropped.exists());
+
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        cleanup_cancelled_job_dir(&empty, true);
+        assert!(!empty.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -2552,7 +2621,7 @@ impl JobManager {
     pub async fn remove(self: &Arc<Self>, id: &str) -> bool {
         let _ = self.cancel(id).await;
         let mut state = self.inner.lock().await;
-        let cleanup = state.jobs.iter().any(|j| j.id == id && j.kind == "cloud" && j.status == "error")
+        let cleanup = state.jobs.iter().any(|j| j.id == id && j.kind == "cloud" && matches!(j.status.as_str(), "error" | "cancelled"))
             && !state.running_jobs.contains(id)
             && Uuid::parse_str(id).is_ok();
         let before = state.jobs.len();
@@ -2906,7 +2975,22 @@ impl JobManager {
                 }
             }
             Err(err) => {
-                if err != "Cancelled" {
+                if err == "Cancelled" {
+                    // ponytail: name comes from state; a job removed mid-run loses it and its
+                    // dest `.partial` may stay — sweep by local file name if that ever leaks.
+                    let uploaded = self
+                        .inner
+                        .lock()
+                        .await
+                        .jobs
+                        .iter()
+                        .find(|j| j.id == job.id)
+                        .and_then(|j| j.file_name.clone());
+                    if let Some(name) = uploaded {
+                        self.cleanup_remote_partials(&job.remote, &name).await;
+                    }
+                    cleanup_cancelled_job_dir(&job_dir, config.keep_local);
+                } else {
                     self.update_job(
                         &job.id,
                         Some("error"),
@@ -3211,6 +3295,33 @@ impl JobManager {
         }
         self.persist_locked(&state.jobs);
         Some(event)
+    }
+
+    /// rclone leaves `<name>.<rand>.partial` in the destination when killed mid-upload. Sweep them.
+    async fn cleanup_remote_partials(&self, dest: &str, name: &str) {
+        let Some(rclone) = find_binary("rclone", &self.bin_dir) else { return };
+        let env_path = build_env_path(&self.bin_dir);
+        let Ok(out) = Command::new(&rclone)
+            .env("PATH", &env_path)
+            .args(["lsf", dest, "--files-only"])
+            .output()
+            .await
+        else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let file = line.trim();
+            if file.starts_with(name) && file.ends_with(".partial") {
+                let _ = Command::new(&rclone)
+                    .env("PATH", &env_path)
+                    .args(["deletefile", &join_remote(dest, file)])
+                    .output()
+                    .await;
+            }
+        }
     }
 
     async fn upload_to_cloud(&self, job: &Job, file_path: &Path) -> Result<(), String> {
