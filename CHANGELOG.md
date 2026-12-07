@@ -2,6 +2,27 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.2] - 2026-12-07
+
+### Added
+- **Subtitle sources:** Show YouTube CC, Video OCR, Whisper STT, or Video OCR + Whisper pills and OCR engine tooltips in the library, job details, and OCR Review.
+- **API keys:** Delete saved API keys from settings.
+
+### Changed
+- **Extension:** Align the extension version with the app (1.3.0 → 1.4.2).
+- **Local API:** Trust only the pinned extension origin; requests without an Origin are limited to GET and HEAD.
+- **Translation queue:** Process jobs in FIFO order with bounded concurrency.
+- **OCR Review:** Prompt to save, discard, or cancel when closing unsaved edits; classify background as noise.
+- **Interrupted jobs:** Mark queued and downloading jobs as errors on app restart.
+
+### Fixed
+- **Save to Cloud:** Prevent yt-dlp stderr deadlock from stalling at step 1/2, 100%.
+- **Save menu:** Prevent the popup menu from overflowing.
+- **Subtitle cache:** Write caches atomically and preserve translations when raw or final cache writes fail.
+- **Job cleanup:** Remove temporary directories and `.partial` files on cloud cancellation, and clean up failed jobs when deleted.
+- **Queue and layout:** Correct queue display order and 390px layout; shorten upstream JSON errors.
+- **OCR Review:** Prevent editor data loss and preserve history scroll position.
+
 ## [1.4.1] - 2026-12-07
 
 ### Fixed
