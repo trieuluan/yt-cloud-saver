@@ -884,6 +884,82 @@ mod retry_tests {
         JobManager::new(dir.clone(), dir.join("bin"))
     }
     async fn add(m: &JobManager) { m.inner.lock().await.jobs.push(fixture()); }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deleting_failed_job_removes_only_its_temp_directory() {
+        let _backend = crate::secrets::test_support::install_fake_backend(Arc::new(crate::secrets::test_support::FakeKeyring::new()));
+        let m = manager();
+        let temp = m.data_dir.join("downloads");
+        let mut config = AppConfig::default();
+        config.temp_dir = temp.to_string_lossy().into_owned();
+        fs::write(m.data_dir.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+        let mut job = fixture();
+        job.id = Uuid::new_v4().to_string();
+        job.status = "error".into();
+        let dir = temp.join(&job.id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("video.mp4"), b"video").unwrap();
+        let other = temp.join("other");
+        fs::create_dir_all(&other).unwrap();
+        m.inner.lock().await.jobs.push(job.clone());
+        assert!(m.remove(&job.id).await);
+        assert!(!dir.exists());
+        assert!(other.exists());
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restarted_translation_jobs_are_errors() {
+        let m = manager();
+        let jobs: Vec<Job> = ["queued", "downloading"].iter().map(|status| {
+            let mut job = fixture();
+            job.id = Uuid::new_v4().to_string();
+            job.kind = "translate".into();
+            job.status = (*status).into();
+            job
+        }).collect();
+        fs::write(JobManager::jobs_path(&m.data_dir), serde_json::to_vec(&jobs).unwrap()).unwrap();
+        let restarted = JobManager::new(m.data_dir.clone(), m.bin_dir.clone());
+        let restored = restarted.list().await;
+        assert_eq!(restored.len(), 2);
+        for job in restored {
+            assert_eq!(job.status, "error");
+            assert_eq!(job.error.as_deref(), Some("App restarted while job was active"));
+        }
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn translation_fifo_cancel_and_reservation() {
+        let m = manager();
+        let limit = load_config(&m.data_dir).max_concurrent;
+        assert!(limit > 0);
+        {
+            let mut state = m.inner.lock().await;
+            for i in 0..limit { state.running_jobs.insert(format!("block-{i}")); }
+        }
+        let first = m.enqueue_translate("a".into(), "a".into(), "a".into()).await;
+        let second = m.enqueue_translate("b".into(), "b".into(), "b".into()).await;
+        let third = m.enqueue_translate("c".into(), "c".into(), "c".into()).await;
+        assert_eq!(m.get(&first.id).await.unwrap().status, "queued");
+        m.cancel(&second.id).await.unwrap();
+        {
+            let mut state = m.inner.lock().await;
+            state.running_jobs.remove("block-0");
+        }
+        m.pump().await;
+        {
+            let state = m.inner.lock().await;
+            assert!(state.running_jobs.contains(&first.id));
+            assert!(!state.translation_queue.contains_key(&second.id));
+            assert!(state.translation_queue.contains_key(&third.id));
+            assert!(state.cancels.contains_key(&first.id));
+        }
+        m.cancel(&first.id).await.unwrap();
+        assert_eq!(m.get(&first.id).await.unwrap().status, "cancelled");
+        assert_eq!(m.get(&third.id).await.unwrap().status, "queued");
+        m.cancel(&third.id).await.unwrap();
+    }
     async fn phase(m: &JobManager, status: &str, pct: u8) {
         m.update_job("test", Some(status), Some(pct), None, None, None).await;
     }
@@ -1901,6 +1977,8 @@ fn legacy_extract_rclone_progress(line: &str) -> Option<(u8, Option<String>, Opt
 struct InnerState {
     jobs: Vec<Job>,
     cancels: HashMap<String, oneshot::Sender<()>>,
+    translation_queue: HashMap<String, (AppConfig, String, bool)>,
+    running_jobs: HashSet<String>,
     saved_ids: HashSet<String>,
     saved_files: HashMap<String, CloudFileInfo>,
     subtitled_ids: Option<HashSet<String>>,
@@ -1932,6 +2010,8 @@ impl JobManager {
             inner: Mutex::new(InnerState {
                 jobs,
                 cancels: HashMap::new(),
+                translation_queue: HashMap::new(),
+                running_jobs: HashSet::new(),
                 saved_ids: cache.ids.into_iter().collect(),
                 saved_files: cache.files,
                 subtitled_ids: None,
@@ -2242,10 +2322,10 @@ impl JobManager {
             timestamp: 0,
             quality: config.target_lang.clone(),
             remote: config.ai_provider.clone(),
-            status: "downloading".to_string(),
-            progress: 5,
+            status: "queued".to_string(),
+            progress: 0,
             stage_text: String::new(),
-            stage_code: Some("translate_start".to_string()),
+            stage_code: Some("queued".to_string()),
             file_name: None,
             size_text: None,
             speed_text: None,
@@ -2265,25 +2345,20 @@ impl JobManager {
         };
 
         state.jobs.insert(0, job.clone());
+        state.translation_queue.insert(job.id.clone(), (config, title, allow_auto_skip));
         self.persist_locked(&state.jobs);
         drop(state);
 
-        self.start_translation(job.clone(), config, title, allow_auto_skip);
-        job
+        self.pump().await;
+        self.get(&job.id).await.unwrap_or(job)
     }
 
-    fn start_translation(self: &Arc<Self>, job: Job, config: AppConfig, title: String, allow_auto_skip: bool) {
+    fn start_translation(self: &Arc<Self>, job: Job, config: AppConfig, title: String, allow_auto_skip: bool, mut rx: oneshot::Receiver<()>) {
         let url = job.url.clone();
         let video_id = job.video_id.clone().unwrap_or_default();
         let mgr = Arc::clone(self);
         let job_id = job.id.clone();
         tokio::spawn(async move {
-            let (tx, mut rx) = oneshot::channel::<()>();
-            {
-                let mut st = mgr.inner.lock().await;
-                st.cancels.insert(job_id.clone(), tx);
-            }
-
             let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
             let pipeline = translate_video_subtitles_with_options(
                 &mgr.data_dir, &mgr.bin_dir, &config, &url, &video_id, &title, allow_auto_skip,
@@ -2292,6 +2367,7 @@ impl JobManager {
             tokio::pin!(pipeline);
             let res = loop {
                 tokio::select! {
+                    biased;
                     _ = &mut rx => break Err("Cancelled".to_string()),
                     Some(event) = events_rx.recv() => mgr.update_translation(&job_id, event).await,
                     result = &mut pipeline => break result,
@@ -2299,11 +2375,6 @@ impl JobManager {
             };
             while let Ok(event) = events_rx.try_recv() {
                 mgr.update_translation(&job_id, event).await;
-            }
-
-            {
-                let mut st = mgr.inner.lock().await;
-                st.cancels.remove(&job_id);
             }
 
             match res {
@@ -2362,6 +2433,12 @@ impl JobManager {
                     }
                 }
             }
+            {
+                let mut state = mgr.inner.lock().await;
+                state.cancels.remove(&job_id);
+                state.running_jobs.remove(&job_id);
+            }
+            mgr.pump().await;
         });
 
     }
@@ -2461,6 +2538,7 @@ impl JobManager {
         state.jobs[idx].updated_at = Utc::now().to_rfc3339();
         let job = state.jobs[idx].clone();
 
+        state.translation_queue.remove(id);
         if let Some(tx) = state.cancels.remove(id) {
             let _ = tx.send(());
         }
@@ -2474,11 +2552,22 @@ impl JobManager {
     pub async fn remove(self: &Arc<Self>, id: &str) -> bool {
         let _ = self.cancel(id).await;
         let mut state = self.inner.lock().await;
+        let cleanup = state.jobs.iter().any(|j| j.id == id && j.kind == "cloud" && j.status == "error")
+            && !state.running_jobs.contains(id)
+            && Uuid::parse_str(id).is_ok();
         let before = state.jobs.len();
         state.jobs.retain(|j| j.id != id);
         let removed = state.jobs.len() < before;
         if removed {
             self.persist_locked(&state.jobs);
+            if cleanup {
+                let job_dir = PathBuf::from(load_config(&self.data_dir).temp_dir).join(id);
+                if let Err(err) = fs::remove_dir_all(&job_dir) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!("Failed to remove job directory {}: {err}", job_dir.display());
+                    }
+                }
+            }
         }
         removed
     }
@@ -2559,20 +2648,21 @@ impl JobManager {
             job.step = translation.step;
             job.error_phase = None;
             job.stage_text.clear();
-            job.status = "downloading".into();
+            job.status = "queued".into();
             job.progress = old.progress.max(5).min(95);
-            job.stage_code = Some("translate_start".to_string());
+            job.stage_code = Some("queued".to_string());
             job.error = None;
             job.created_at = Utc::now().to_rfc3339();
             job.updated_at = job.created_at.clone();
             state.jobs.insert(0, job.clone());
+            state.translation_queue.insert(job.id.clone(), (config, job.title.clone(), false));
             self.persist_locked(&state.jobs);
             drop(state);
-            self.start_translation(job.clone(), config, job.title.clone(), false);
-            return Ok(Some(job));
+            self.pump().await;
+            return Ok(Some(self.get(&job.id).await.unwrap_or(job)));
         }
         if is_active(&old.status) { return Err("Job is not available for retry".into()); }
-        if load_config(&self.data_dir).keep_local && old.file_name.as_ref().is_some_and(|f| PathBuf::from(&load_config(&self.data_dir).temp_dir).join(&old.id).join(f).is_file()) {
+        if old.file_name.as_ref().is_some_and(|f| PathBuf::from(&load_config(&self.data_dir).temp_dir).join(&old.id).join(f).is_file()) {
             let job = &mut state.jobs[index];
             job.status = "queued".into(); job.progress = 0; job.stage_code = Some("queued".into());
             job.subtitle_mode = mode.or(job.subtitle_mode); job.subtitle_decision = None; job.subtitle_source = None; job.subtitle_reason = None;
@@ -2705,51 +2795,63 @@ impl JobManager {
         Box::pin(async move {
             let config = load_config(&self.data_dir);
             let mut to_start = vec![];
+            let mut translations = vec![];
 
             {
-                let state = self.inner.lock().await;
-                let running = state
-                    .jobs
-                    .iter()
-                    .filter(|j| j.status == "downloading" || j.status == "uploading")
-                    .count();
+                let mut state = self.inner.lock().await;
+                let running = state.running_jobs.len();
                 let slots = config.max_concurrent.saturating_sub(running);
-                if slots > 0 {
-                    for job in state.jobs.iter().rev() {
-                        if job.status == "queued" {
-                            to_start.push(job.clone());
-                            if to_start.len() >= slots {
-                                break;
+                let queued: Vec<Job> = state.jobs.iter().rev()
+                    .filter(|j| j.status == "queued")
+                    .take(slots).cloned().collect();
+                for job in queued {
+                    if job.kind == "translate" {
+                        if let Some((cfg, title, allow_auto_skip)) = state.translation_queue.remove(&job.id) {
+                            let (tx, rx) = oneshot::channel();
+                            state.cancels.insert(job.id.clone(), tx);
+                            state.running_jobs.insert(job.id.clone());
+                            if let Some(entry) = state.jobs.iter_mut().find(|j| j.id == job.id) {
+                                entry.status = "downloading".into();
+                                entry.progress = entry.progress.max(5);
+                                entry.stage_code = Some("translate_start".into());
                             }
+                            translations.push((job, cfg, title, allow_auto_skip, rx));
                         }
+                    } else {
+                        if let Some(entry) = state.jobs.iter_mut().find(|j| j.id == job.id) {
+                            entry.status = "downloading".into();
+                        }
+                        let (tx, rx) = oneshot::channel();
+                        state.cancels.insert(job.id.clone(), tx);
+                        state.running_jobs.insert(job.id.clone());
+                        to_start.push((job, rx));
                     }
                 }
+                self.persist_locked(&state.jobs);
             }
 
-            for job in to_start {
+            for (job, cfg, title, allow_auto_skip, rx) in translations {
+                self.start_translation(job, cfg, title, allow_auto_skip, rx);
+            }
+            for (job, rx) in to_start {
                 let mgr = Arc::clone(self);
                 let cfg = execution_config(&job, &config);
                 tokio::spawn(async move {
-                    mgr.run_job(job, cfg).await;
+                    mgr.run_job(job, cfg, rx).await;
                 });
             }
         })
     }
 
-    async fn run_job(self: Arc<Self>, job: Job, config: AppConfig) {
+    async fn run_job(self: Arc<Self>, job: Job, config: AppConfig, mut rx: oneshot::Receiver<()>) {
         let job_dir = PathBuf::from(&config.temp_dir).join(&job.id);
         let _ = fs::create_dir_all(&job_dir);
-
-        let (tx, mut rx) = oneshot::channel::<()>();
-        {
-            let mut state = self.inner.lock().await;
-            state.cancels.insert(job.id.clone(), tx);
-        }
 
         self.update_job(&job.id, Some("downloading"), Some(0), Some(JobStage::Code("starting")), None, None)
             .await;
 
         let result = tokio::select! {
+            biased;
             _ = &mut rx => Err("Cancelled".to_string()),
             res = self.execute_pipeline(&job, &job_dir, &config) => res,
         };
@@ -2815,12 +2917,13 @@ impl JobManager {
                     )
                     .await;
                 }
-                if !config.keep_local {
-                    let _ = fs::remove_dir_all(&job_dir);
-                }
             }
         }
 
+        {
+            let mut state = self.inner.lock().await;
+            state.running_jobs.remove(&job.id);
+        }
         let mgr = Arc::clone(&self);
         tokio::spawn(async move {
             mgr.pump().await;
@@ -2829,7 +2932,7 @@ impl JobManager {
 
     async fn execute_pipeline(&self, job: &Job, job_dir: &Path, config: &AppConfig) -> Result<(), String> {
         verify_remote_ready(&self.bin_dir, &job.remote).await?;
-        let retained = if config.keep_local { job.file_name.as_ref().map(|name| job_dir.join(name)).filter(|p| p.is_file()) } else { None };
+        let retained = job.file_name.as_ref().map(|name| job_dir.join(name)).filter(|p| p.is_file());
         let file_path = match retained { Some(path) => path, None => self.download_video(job, job_dir, &config.cookies_browser).await? };
         let info = take_download_info(job_dir);
         let video_id = resolved_video_id(job, info.as_ref());

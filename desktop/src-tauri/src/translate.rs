@@ -2797,6 +2797,13 @@ fn filter_gap_cues(cues: &mut Vec<SubtitleCue>, ocr: &[SubtitleCue]) {
     }
 }
 
+fn gap_fill_result<T: Default>(result: Result<T, String>, failure: &mut Option<String>, context: &str) -> T {
+    result.unwrap_or_else(|err| {
+        failure.get_or_insert_with(|| format!("Whisper gap-fill {context}: {err}"));
+        T::default()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn postprocess_ocr_segment_audio(
     data_dir: &Path,
@@ -2811,6 +2818,7 @@ async fn postprocess_ocr_segment_audio(
     seg_cues: &mut Vec<SubtitleCue>,
     speaker_tracker: &mut crate::diarize::SpeakerTracker,
     yamnet_session: &std::sync::Arc<std::sync::Mutex<Option<ort::session::Session>>>,
+    gap_failure: &mut Option<String>,
 ) -> (Option<Vec<String>>, bool) {
     let seg_offset_ms = (seg_start_sec * 1000.0).round() as u64;
     let seg_end_ms = ((seg_start_sec + seg_len_sec) * 1000.0).round() as u64;
@@ -2848,6 +2856,9 @@ async fn postprocess_ocr_segment_audio(
         .unwrap_or(false);
 
     if !ok || !seg_wav.is_file() {
+        if !gaps.is_empty() {
+            gap_failure.get_or_insert_with(|| format!("Whisper gap-fill segment {seg_idx}: audio extraction failed"));
+        }
         return (None, false);
     }
 
@@ -2957,16 +2968,20 @@ async fn postprocess_ocr_segment_audio(
                     .map(|o| o.status.success())
                     .unwrap_or(false);
                 if !slice_ok || !slice_path.is_file() {
+                    gap_failure.get_or_insert_with(|| format!("Whisper gap-fill segment {seg_idx} gap {g_idx}: audio slicing failed"));
+                    let _ = fs::remove_file(&slice_path);
                     continue;
                 }
 
                 let mut gap_cues = if is_cloud {
-                    transcribe_chunk_cloud(config, &slice_path, whisper_lang, *g_start)
-                        .await
-                        .unwrap_or_default()
+                    gap_fill_result(
+                        transcribe_chunk_cloud(config, &slice_path, whisper_lang, *g_start).await,
+                        gap_failure,
+                        &format!("segment {seg_idx} gap {g_idx}"),
+                    )
                 } else if let Some(ref wh_bin) = local_whisper {
                     let out_pref = tmp_dir.join(format!("gap_out_{seg_idx:03}_{g_idx:02}"));
-                    let _ = Command::new(wh_bin)
+                    let output = Command::new(wh_bin)
                         .args([
                             "-m",
                             &model_path.to_string_lossy(),
@@ -2986,7 +3001,23 @@ async fn postprocess_ocr_segment_audio(
                         .output()
                         .await;
                     let srt_file = tmp_dir.join(format!("gap_out_{seg_idx:03}_{g_idx:02}.srt"));
-                    let raw_srt = fs::read_to_string(&srt_file).unwrap_or_default();
+                    let raw_srt = match output {
+                        Ok(output) if output.status.success() => match fs::read_to_string(&srt_file) {
+                            Ok(srt) => srt,
+                            Err(err) => {
+                                gap_failure.get_or_insert_with(|| format!("Whisper gap-fill segment {seg_idx} gap {g_idx}: cannot read transcription: {err}"));
+                                String::new()
+                            }
+                        },
+                        Ok(output) => {
+                            gap_failure.get_or_insert_with(|| format!("Whisper gap-fill segment {seg_idx} gap {g_idx}: Whisper exited with {}", output.status));
+                            String::new()
+                        }
+                        Err(err) => {
+                            gap_failure.get_or_insert_with(|| format!("Whisper gap-fill segment {seg_idx} gap {g_idx}: Whisper failed to start: {err}"));
+                            String::new()
+                        }
+                    };
                     let _ = fs::remove_file(&srt_file);
                     parse_vtt_or_srt(&raw_srt)
                         .into_iter()
@@ -3014,6 +3045,8 @@ async fn postprocess_ocr_segment_audio(
             if used_gap_fill {
                 seg_cues.sort_by_key(|c| c.start_ms);
             }
+        } else if !selected_gaps.is_empty() {
+            gap_failure.get_or_insert_with(|| format!("Whisper gap-fill segment {seg_idx}: executable, model, or cloud credentials unavailable"));
         }
     }
 
@@ -3126,6 +3159,7 @@ async fn run_progressive_ocr_and_translate<F>(
     tmp_dir: &Path,
     force_ocr: bool,
     allow_auto_skip_same_lang: bool,
+    translation_failed: &mut bool,
     on_event: &F,
 ) -> Result<Option<ExtractedRawBundle>, String>
 where
@@ -3163,6 +3197,7 @@ where
     let need_audio = !passthrough_target_hardsub
         && (config.use_speaker_diarization
             || (config.ocr_gap_fill_whisper && config.use_whisper_fallback));
+    let mut gap_failure = None;
     let audio_source = if need_audio {
         on_event(TranslateEvent::stage(
             16,
@@ -3171,8 +3206,12 @@ where
             "download_audio",
             "Fetching compressed audio for WeSpeaker...",
         ));
-        download_compressed_audio_for_ocr(ytdlp, ffmpeg, bin_dir, config, url, video_id, tmp_dir)
-            .await
+        let audio = download_compressed_audio_for_ocr(ytdlp, ffmpeg, bin_dir, config, url, video_id, tmp_dir)
+            .await;
+        if audio.is_none() && config.ocr_gap_fill_whisper && config.use_whisper_fallback {
+            gap_failure = Some("Whisper gap-fill audio download failed".to_string());
+        }
+        audio
     } else {
         None
     };
@@ -3384,6 +3423,7 @@ where
                 &mut seg_cues,
                 &mut speaker_tracker,
                 &yamnet_session,
+                &mut gap_failure,
             )
             .await
         } else {
@@ -3552,7 +3592,7 @@ where
                 source: src_label.to_string(),
                 ocr_engine: Some(engine_name.clone()),
                 hardsub_box,
-                partial: !is_final_seg_and_batch,
+                partial: !is_final_seg_and_batch || gap_failure.is_some(),
                 glossary: memory.to_glossary_map(),
                 cast: memory.cast.clone(),
                 speaker_overrides: BTreeMap::new(),
@@ -3621,7 +3661,8 @@ where
         total_duration_ms,
     ));
 
-    if let Some(tr_err) = translate_error {
+    if let Some(tr_err) = translate_error.or(gap_failure) {
+        *translation_failed = true;
         let src_label = if any_gap_fill { "hardsub-ocr+whisper" } else { "hardsub-ocr" };
         save_raw_cache_ext(
             data_dir,
@@ -3827,6 +3868,14 @@ async fn fetch_yt_vtt_bundle(
     None
 }
 
+fn should_fallback_after_ocr_error(err: &str, translation_failed: bool, force_ocr: bool, config: &AppConfig) -> bool {
+    !err.starts_with(ALREADY_TARGET_LANG_PREFIX)
+        && !translation_failed
+        && !force_ocr
+        && config.ocr_mode != "ocr_only"
+        && config.use_whisper_fallback
+}
+
 async fn extract_raw_cues<F>(
     data_dir: &Path,
     bin_dir: &Path,
@@ -3938,6 +3987,7 @@ where
     if should_try_ocr {
         let ffmpeg_for_ocr = find_binary("ffmpeg", bin_dir)
             .ok_or_else(|| "ffmpeg is required for Hardsub Video OCR".to_string())?;
+        let mut translation_failed = false;
         match run_progressive_ocr_and_translate(
             data_dir,
             bin_dir,
@@ -3950,6 +4000,7 @@ where
             &tmp_dir,
             force_ocr,
             allow_auto_skip_same_lang,
+            &mut translation_failed,
             on_event,
         )
         .await
@@ -3961,11 +4012,7 @@ where
                 // Auto mode found no hardsub -> proceed to Auto CC (if !prefer_whisper) or Whisper
             }
             Err(err) => {
-                if err.starts_with(ALREADY_TARGET_LANG_PREFIX)
-                    || force_ocr
-                    || config.ocr_mode == "ocr_only"
-                    || !config.use_whisper_fallback
-                {
+                if !should_fallback_after_ocr_error(&err, translation_failed, force_ocr, config) {
                     let _ = fs::remove_dir_all(&tmp_dir);
                     return Err(err);
                 }
@@ -6907,6 +6954,29 @@ esac
             speaker: None,
             ocr_review: None,
         }
+    }
+
+    #[test]
+    fn translation_failure_does_not_fallback_to_whisper() {
+        let mut config = AppConfig::default();
+        config.ocr_mode = "auto".into();
+        config.use_whisper_fallback = true;
+        assert!(!should_fallback_after_ocr_error("translation failed", true, false, &config));
+        assert!(should_fallback_after_ocr_error("ocr failed", false, false, &config));
+        assert!(!should_fallback_after_ocr_error("ocr failed", false, true, &config));
+        config.use_whisper_fallback = false;
+        assert!(!should_fallback_after_ocr_error("ocr failed", false, false, &config));
+    }
+
+    #[test]
+    fn gap_fill_failure_keeps_ocr_cues() {
+        let mut cues = vec![mk_cue(0, 1000, "OCR result")];
+        let mut failure = None;
+        let gap_cues: Vec<SubtitleCue> = gap_fill_result(Err("provider failed".into()), &mut failure, "segment 1 gap 2");
+        assert!(failure.unwrap().contains("provider failed"));
+        cues.extend(gap_cues);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].original, "OCR result");
     }
 
     #[test]
