@@ -274,7 +274,10 @@ pub fn merge_roi_frames_into_cues_for_target(
 
         if prefer_target_line {
             if let Some(t_lang) = target_lang {
-                if valid.iter().any(|b| is_distinctive_target_text(&b.text, t_lang)) {
+                if valid
+                    .iter()
+                    .any(|b| is_distinctive_target_text(&b.text, t_lang))
+                {
                     valid.retain(|b| !is_foreign_text_for_target(&b.text, t_lang));
                 }
             }
@@ -746,15 +749,16 @@ fn analyze_script_profile(text: &str) -> ScriptProfile {
                 .contains(c)
                 || matches!(
                     c,
-                    '\u{1ea0}'..='\u{1ef9}'
-                        | '\u{0300}'
-                        | '\u{0301}'
-                        | '\u{0303}'
-                        | '\u{0309}'
-                        | '\u{0323}'
-                        | '\u{0302}'
-                        | '\u{0306}'
-                        | '\u{031b}'
+                    '\u{1ea0}'
+                        ..='\u{1ef9}'
+                            | '\u{0300}'
+                            | '\u{0301}'
+                            | '\u{0303}'
+                            | '\u{0309}'
+                            | '\u{0323}'
+                            | '\u{0302}'
+                            | '\u{0306}'
+                            | '\u{031b}'
                 );
             if is_vn_char {
                 p.has_vn_diacritics = true;
@@ -773,7 +777,8 @@ fn analyze_script_profile(text: &str) -> ScriptProfile {
 pub fn is_distinctive_target_text(text: &str, target_lang: &str) -> bool {
     let p = analyze_script_profile(text);
     let any_cjk_group = p.has_cjk_hanzi || p.has_jp_kana || p.has_hangul;
-    let any_non_latin = any_cjk_group || p.has_cyrillic || p.has_thai || p.has_other_non_latin_alpha;
+    let any_non_latin =
+        any_cjk_group || p.has_cyrillic || p.has_thai || p.has_other_non_latin_alpha;
     match lang_key(target_lang).unwrap_or("vie") {
         "vie" => p.has_vn_diacritics && !any_non_latin,
         "zho" => p.has_cjk_hanzi && !p.has_jp_kana && !p.has_hangul,
@@ -787,7 +792,11 @@ pub fn is_distinctive_target_text(text: &str, target_lang: &str) -> bool {
                 && !p.has_euro_diacritics
                 && p.latin_letters_count >= 4
         }
-        _ => !any_non_latin && !p.has_vn_diacritics && (p.has_euro_diacritics || p.latin_letters_count >= 5),
+        _ => {
+            !any_non_latin
+                && !p.has_vn_diacritics
+                && (p.has_euro_diacritics || p.latin_letters_count >= 5)
+        }
     }
 }
 
@@ -841,7 +850,15 @@ fn foreign_probe_text(text: &str) -> bool {
     is_foreign_text_for_target(text, "Vietnamese")
 }
 
-/// Step 1: Downloads lightweight H.264 video stream and runs Fast 12-frame Hardsub Probe.
+// ponytail: 13 samples can miss brief subtitles; increase coverage or add adaptive sampling if needed.
+fn local_probe_points(duration_ms: u64) -> Vec<f64> {
+    let duration = duration_ms as f64 / 1000.0;
+    (0..13)
+        .map(|i| duration * (0.08 + 0.82 * (i as f64 + 0.5) / 13.0))
+        .collect()
+}
+
+/// Step 1: Downloads lightweight H.264 video stream and runs a Hardsub probe.
 /// Returns `Ok(None)` when `ocr_mode == "auto"` and no Hardsub is present so caller falls back to Whisper.
 pub async fn prepare_video_ocr_session<F>(
     data_dir: &Path,
@@ -891,6 +908,7 @@ where
     };
 
     let probe_meta = Command::new(&ffmpeg)
+        .kill_on_drop(local_video.is_some())
         .args(["-hide_banner", "-i", &video_path.to_string_lossy()])
         .output()
         .await
@@ -921,30 +939,66 @@ where
         "fps=1/{step_sec:.3},crop=iw:ih*{band_h:.4}:0:ih*{band_y:.4},scale='min(640,iw)':-2"
     );
 
-    let probe_output = Command::new(&ffmpeg)
-        .args([
-            "-y",
-            "-ss",
-            &format!("{start_sec:.2}"),
-            "-i",
-            &video_path.to_string_lossy(),
-            "-an",
-            "-vf",
-            &probe_vf,
-            "-frames:v",
-            "13",
-            "-q:v",
-            "3",
-            &probe_dir.join("probe_%03d.jpg").to_string_lossy(),
-        ])
-        .output()
-        .await
-        .map_err(|e| format!("ffmpeg OCR frame extraction failed: {e}"))?;
-    if !probe_output.status.success() {
-        return Err(format!(
-            "ffmpeg OCR frame extraction failed: {}",
-            String::from_utf8_lossy(&probe_output.stderr)
-        ));
+    if local_video.is_some() {
+        let local_vf = format!("crop=iw:ih*{band_h:.4}:0:ih*{band_y:.4},scale='min(640,iw)':-2");
+        for (i, point) in local_probe_points(duration_ms).into_iter().enumerate() {
+            let output = Command::new(&ffmpeg)
+                .kill_on_drop(true)
+                .args([
+                    "-y",
+                    "-ss",
+                    &format!("{point:.6}"),
+                    "-i",
+                    &video_path.to_string_lossy(),
+                    "-an",
+                    "-vf",
+                    &local_vf,
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "3",
+                    "-update",
+                    "1",
+                    &probe_dir
+                        .join(format!("probe_{i:03}.jpg"))
+                        .to_string_lossy(),
+                ])
+                .output()
+                .await
+                .map_err(|e| format!("ffmpeg OCR frame extraction failed: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "ffmpeg OCR frame extraction failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+        }
+    } else {
+        let probe_output = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-ss",
+                &format!("{start_sec:.2}"),
+                "-i",
+                &video_path.to_string_lossy(),
+                "-an",
+                "-vf",
+                &probe_vf,
+                "-frames:v",
+                "13",
+                "-q:v",
+                "3",
+                &probe_dir.join("probe_%03d.jpg").to_string_lossy(),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("ffmpeg OCR frame extraction failed: {e}"))?;
+        if !probe_output.status.success() {
+            return Err(format!(
+                "ffmpeg OCR frame extraction failed: {}",
+                String::from_utf8_lossy(&probe_output.stderr)
+            ));
+        }
     }
 
     let probe_files = list_sorted_jpegs(&probe_dir, "probe_");
@@ -1046,37 +1100,38 @@ where
 
     let _ = fs::remove_dir_all(&probe_dir);
 
-    let (locked_roi, engine_name, probe_has_foreign_text, probe_has_target_hardsub) = match probe_res {
-        (Some(roi), eng, foreign, target_hard) => (roi, eng, foreign, target_hard),
-        (None, eng, _, _) => {
-            if !force_ocr && config.ocr_mode != "ocr_only" {
-                if local_video.is_none() {
-                    let _ = fs::remove_file(&video_path);
+    let (locked_roi, engine_name, probe_has_foreign_text, probe_has_target_hardsub) =
+        match probe_res {
+            (Some(roi), eng, foreign, target_hard) => (roi, eng, foreign, target_hard),
+            (None, eng, _, _) => {
+                if !force_ocr && config.ocr_mode != "ocr_only" {
+                    if local_video.is_none() {
+                        let _ = fs::remove_file(&video_path);
+                    }
+                    on_event(crate::translate::TranslateEvent::stage(
+                        18,
+                        "prepare",
+                        "preparing",
+                        "prepare",
+                        "No Hardsub detected on video — falling back to Whisper STT...",
+                    ));
+                    return Ok(None);
                 }
-                on_event(crate::translate::TranslateEvent::stage(
-                    18,
-                    "prepare",
-                    "preparing",
-                    "prepare",
-                    "No Hardsub detected on video — falling back to Whisper STT...",
-                ));
-                return Ok(None);
-            }
-            (
-                LockedRoiInfo {
-                    y_top: band_y,
-                    height: band_h,
-                    hardsub_box: HardsubBox {
-                        bottom_pct: ((1.0 - (band_y + band_h * 0.75)) * 100.0).clamp(4.0, 30.0),
-                        height_pct: 11.0,
+                (
+                    LockedRoiInfo {
+                        y_top: band_y,
+                        height: band_h,
+                        hardsub_box: HardsubBox {
+                            bottom_pct: ((1.0 - (band_y + band_h * 0.75)) * 100.0).clamp(4.0, 30.0),
+                            height_pct: 11.0,
+                        },
                     },
-                },
-                eng,
-                false,
-                false,
-            )
-        }
-    };
+                    eng,
+                    false,
+                    false,
+                )
+            }
+        };
 
     Ok(Some(OcrVideoSession {
         video_path,
@@ -1090,15 +1145,15 @@ where
     }))
 }
 
-/// Probe a local video. Errors must be treated as uncertain by the caller.
-pub async fn has_foreign_hardsub<F>(
+/// Probe a local video. Returns (foreign, target); errors indicate uncertainty.
+pub async fn probe_hardsub<F>(
     data_dir: &Path,
     bin_dir: &Path,
     config: &AppConfig,
     video_path: &Path,
     tmp_dir: &Path,
     on_event: &F,
-) -> Result<bool, String>
+) -> Result<(bool, bool), String>
 where
     F: Fn(crate::translate::TranslateEvent),
 {
@@ -1119,7 +1174,26 @@ where
         Some(video_path),
     )
     .await?;
-    Ok(session.is_some_and(|s| s.probe_has_foreign_text && !s.probe_has_target_hardsub))
+    Ok(session.map_or((false, false), |s| {
+        (s.probe_has_foreign_text, s.probe_has_target_hardsub)
+    }))
+}
+
+#[cfg(test)]
+pub async fn has_foreign_hardsub<F>(
+    data_dir: &Path,
+    bin_dir: &Path,
+    config: &AppConfig,
+    video_path: &Path,
+    tmp_dir: &Path,
+    on_event: &F,
+) -> Result<bool, String>
+where
+    F: Fn(crate::translate::TranslateEvent),
+{
+    let (foreign, target) =
+        probe_hardsub(data_dir, bin_dir, config, video_path, tmp_dir, on_event).await?;
+    Ok(foreign && !target)
 }
 
 /// Scans a single `(seg_start_sec, seg_len_sec)` slice using a SINGLE-PASS `ffmpeg` decode
@@ -1426,13 +1500,31 @@ fn add_roi_suggestions(
 mod tests {
     use super::*;
 
+    #[test]
+    fn local_probe_points_are_evenly_spaced_within_duration() {
+        for duration_ms in [1, 500, 10_000, 7_200_000] {
+            let points = local_probe_points(duration_ms);
+            let duration = duration_ms as f64 / 1000.0;
+            assert_eq!(points.len(), 13);
+            assert!(points[0] > 0.0 && points[12] < duration);
+            let step = duration * 0.82 / 13.0;
+            for pair in points.windows(2) {
+                assert!((pair[1] - pair[0] - step).abs() < duration * 1e-12);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn foreign_hardsub_probe_respects_ocr_off() {
-        let config = AppConfig { ocr_mode: "off".into(), ..Default::default() };
+        let config = AppConfig {
+            ocr_mode: "off".into(),
+            ..Default::default()
+        };
         let missing = Path::new("/nonexistent/ocr-probe-test");
         let result = has_foreign_hardsub(missing, missing, &config, missing, missing, &|_| {
             panic!("disabled OCR must not emit probe events");
-        }).await;
+        })
+        .await;
         assert_eq!(result, Err("OCR probe disabled by ocr_mode".to_string()));
         assert_eq!(config.ocr_mode, "off");
     }
@@ -1962,10 +2054,22 @@ mod tests {
             "CHỊ VIÊN VIÊN, TỤI MÌNH VÀO THẬT HẢ?",
             "Vietnamese"
         ));
-        assert!(!is_distinctive_target_text("圆圆姐我们真的进来吗", "Vietnamese"));
-        assert!(is_foreign_text_for_target("圆圆姐我们真的进来吗", "Vietnamese"));
-        assert!(is_distinctive_target_text("圆圆姐我们真的进来吗", "Chinese"));
-        assert!(!is_foreign_text_for_target("圆圆姐我们真的进来吗", "Chinese"));
+        assert!(!is_distinctive_target_text(
+            "圆圆姐我们真的进来吗",
+            "Vietnamese"
+        ));
+        assert!(is_foreign_text_for_target(
+            "圆圆姐我们真的进来吗",
+            "Vietnamese"
+        ));
+        assert!(is_distinctive_target_text(
+            "圆圆姐我们真的进来吗",
+            "Chinese"
+        ));
+        assert!(!is_foreign_text_for_target(
+            "圆圆姐我们真的进来吗",
+            "Chinese"
+        ));
 
         let frames = vec![
             (
@@ -2011,12 +2115,8 @@ mod tests {
                 ],
             ),
         ];
-        let filtered = merge_roi_frames_into_cues_for_target(
-            &frames,
-            250,
-            Some("Vietnamese"),
-            true,
-        );
+        let filtered =
+            merge_roi_frames_into_cues_for_target(&frames, 250, Some("Vietnamese"), true);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].original, "CHỊ VIÊN VIÊN, TỤI MÌNH VÀO THẬT HẢ?");
     }

@@ -49,6 +49,12 @@ test('cloud progress displays optional stats and warns only above 5 GB', () => {
   assert.match(renderCloudJobCardHtml({ ...job, etaText: '<script>' }), /ETA &lt;script&gt;/);
 });
 
+test('cloud subtitle processing shows actual progress', () => {
+  const job = { id: 'sub', status: 'downloading', phase: 'download', stageCode: 'embedding_subs', progress: 42, phaseProgress: 100 };
+  assert.match(renderCloudJobCardHtml(job), /Đang xử lý phụ đề · 42%/);
+  assert.doesNotMatch(renderCloudJobCardHtml({ ...job, stageCode: 'checking_sub_lang' }), /xử lý phụ đề · \d+%/);
+});
+
 test('STAGE_CODE_LABELS includes checking_sub_lang and sub_skipped_same_lang', () => {
   assert.equal(
     TranslateQueue.STAGE_CODE_LABELS.checking_sub_lang,

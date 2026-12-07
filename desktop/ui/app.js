@@ -1291,7 +1291,7 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
     ? `<div class="cloud-bar-seg"><div class="cloud-bar-fill phase-ul active" style="width:${pct}%"></div></div>`
     : '<div class="cloud-bar-seg"><div class="cloud-bar-fill" style="width:0%"></div></div>';
 
-  const leftStat = info.phase === 'merging' ? 'Đã tải xong · Đang ghép video và âm thanh' : info.phase === 'subtitle' ? 'Đã tải video · Đang xử lý phụ đề' : job.sizeText
+  const leftStat = info.phase === 'merging' ? 'Đã tải xong · Đang ghép video và âm thanh' : info.phase === 'subtitle' ? `Đã tải video · Đang xử lý phụ đề${job.stageCode === 'embedding_subs' ? ` · ${Math.min(99, Math.max(0, Number(job.progress) || 0))}%` : ''}` : job.sizeText
     ? `${info.stepLabel} · ${escapeHtml(job.sizeText)} · ${/\/\s*~/.test(job.sizeText) ? '~' : ''}${pct}%`
     : `${info.stepLabel} · ${pct}%`;
   const rightStat = !['subtitle', 'merging'].includes(info.phase)

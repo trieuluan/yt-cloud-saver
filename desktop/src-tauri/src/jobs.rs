@@ -627,6 +627,7 @@ fn cleanup_cancelled_job_dir(job_dir: &Path, keep_local: bool) {
 #[derive(Default)]
 struct SubtitleProbe {
     target_softsub: bool,
+    target_hardsub: bool,
     audio: Option<(String, f32)>,
     no_speech: bool,
     foreign_hardsub: Option<bool>,
@@ -638,7 +639,7 @@ trait LanguageProbe {
 
 impl LanguageProbe for SubtitleProbe {
     fn probe(&self, _video: &Path, _target: &str) -> SubtitleProbe {
-        SubtitleProbe { target_softsub: self.target_softsub, audio: self.audio.clone(), no_speech: self.no_speech, foreign_hardsub: self.foreign_hardsub }
+        SubtitleProbe { target_softsub: self.target_softsub, target_hardsub: self.target_hardsub, audio: self.audio.clone(), no_speech: self.no_speech, foreign_hardsub: self.foreign_hardsub }
     }
 }
 
@@ -648,7 +649,7 @@ fn should_skip_subtitles(mode: SubtitleEmbedMode, probe: &impl LanguageProbe, vi
         SubtitleEmbedMode::Always => false,
         SubtitleEmbedMode::Auto => {
             let result = probe.probe(video, target);
-            result.target_softsub || (result.foreign_hardsub == Some(false)
+            result.target_softsub || result.target_hardsub || (result.foreign_hardsub == Some(false)
                 && (result.no_speech || result.audio.as_ref().is_some_and(|(lang, confidence)|
                     languages_match(lang, target) && *confidence >= 0.70)))
         }
@@ -797,7 +798,7 @@ mod subtitle_mode_tests {
         struct MockProbe(SubtitleProbe);
         impl LanguageProbe for MockProbe {
             fn probe(&self, _: &Path, _: &str) -> SubtitleProbe {
-                SubtitleProbe { target_softsub: self.0.target_softsub, audio: self.0.audio.clone(), no_speech: self.0.no_speech, foreign_hardsub: self.0.foreign_hardsub }
+                SubtitleProbe { target_softsub: self.0.target_softsub, target_hardsub: self.0.target_hardsub, audio: self.0.audio.clone(), no_speech: self.0.no_speech, foreign_hardsub: self.0.foreign_hardsub }
             }
         }
         let video = Path::new("unused.mp4");
@@ -812,6 +813,7 @@ mod subtitle_mode_tests {
         assert!(!decide(SubtitleEmbedMode::Always, audio("vi", 0.95, Some(false))));
         assert!(decide(SubtitleEmbedMode::Skip, SubtitleProbe::default()));
         assert!(decide(SubtitleEmbedMode::Auto, SubtitleProbe { target_softsub: true, ..Default::default() }));
+        assert!(decide(SubtitleEmbedMode::Auto, SubtitleProbe { target_hardsub: true, ..Default::default() }));
         assert!(!decide(SubtitleEmbedMode::Auto, SubtitleProbe::default()));
         assert!(!decide(SubtitleEmbedMode::Auto, audio("vi", 0.69, Some(false))));
         assert!(!decide(SubtitleEmbedMode::Auto, audio("vi", 0.95, None)));
@@ -3200,15 +3202,16 @@ impl JobManager {
                         }
                     }
                     if !probe.target_softsub && !yt_has_target_manual_sub {
-                        if let Some(duration) = info.as_ref().and_then(|i| i.duration) {
+                        if let Ok((foreign, target)) = crate::ocr::pipeline::probe_hardsub(&self.data_dir, &self.bin_dir, config, &file_path, job_dir, &|_| {}).await {
+                            probe.foreign_hardsub = Some(foreign);
+                            probe.target_hardsub = target;
+                        }
+                        if let Some(duration) = info.as_ref().and_then(|i| i.duration).filter(|_| !probe.target_hardsub) {
                             let live = info.as_ref().is_some_and(|i| i.is_live.unwrap_or(false) || i.live_status.as_deref() == Some("was_live"));
                             if let Ok(Some(audio)) = crate::translate::detect_audio_language_30s(&file_path, duration, live, &self.data_dir, &self.bin_dir, config).await {
                                 probe.no_speech = !audio.has_speech && audio.both_samples_without_speech;
                                 if audio.has_speech {
                                     probe.audio = Some((audio.language, audio.confidence.unwrap_or(0.0) as f32));
-                                }
-                                if probe.no_speech || probe.audio.as_ref().is_some_and(|(lang, confidence)| languages_match(lang, &config.target_lang) && *confidence >= 0.70) {
-                                    probe.foreign_hardsub = crate::ocr::pipeline::has_foreign_hardsub(&self.data_dir, &self.bin_dir, config, &file_path, job_dir, &|_| {}).await.ok();
                                 }
                                 if let Some((ref lang, confidence)) = probe.audio {
                                     if languages_match(lang, &config.target_lang) && confidence < 0.70 {
@@ -3240,6 +3243,8 @@ impl JobManager {
                     decision = "skipped_same_lang";
                     reason = Some(if probe.target_softsub {
                         "File MP4 đã có sẵn phụ đề ngôn ngữ đích"
+                    } else if probe.target_hardsub {
+                        "Video đã có sẵn phụ đề ngôn ngữ đích trên hình"
                     } else if probe.no_speech {
                         "Không phát hiện lời nói hoặc hardsub ngoại ngữ"
                     } else {
@@ -3247,10 +3252,21 @@ impl JobManager {
                     }.to_string());
                     self.update_job(&job.id, None, None, Some(JobStage::Code("sub_skipped_same_lang")), None, None).await;
                 } else {
-                    self.update_job(&job.id, None, Some(99), Some(JobStage::Code("embedding_subs")), None, None).await;
+                    self.update_job(&job.id, None, Some(0), Some(JobStage::Code("embedding_subs")), None, None).await;
                     let mux_res = match &video_id {
                         Some(vid) => {
-                            match translate_video_subtitles(&self.data_dir, &self.bin_dir, config, &job.url, vid, &job.title, |_| {}).await {
+                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TranslateEvent>();
+                            let pipeline = translate_video_subtitles(&self.data_dir, &self.bin_dir, config, &job.url, vid, &job.title, |event| { let _ = tx.send(event); });
+                            tokio::pin!(pipeline);
+                            let result = loop {
+                                tokio::select! {
+                                    Some(event) = rx.recv() => {
+                                        self.update_job(&job.id, None, Some(event.progress.min(99)), None, None, None).await;
+                                    }
+                                    result = &mut pipeline => break result,
+                                }
+                            };
+                            match result {
                                 Ok(bundle) => write_and_mux_bundle(ffmpeg.as_deref(), job_dir, &file_path, &bundle).await,
                                 Err(err) => Err(err),
                             }
