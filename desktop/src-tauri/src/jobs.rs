@@ -1765,6 +1765,19 @@ mod retry_tests {
     }
 
     #[test]
+    fn ytdlp_hls_progress_corrects_underestimated_total() {
+        let mut p = DownloadProgress::default();
+        p.set_metadata(&serde_json::json!({"filesize_approx": 1_000_000}));
+        p.observe("[download] Destination: video");
+        assert_eq!(p.observe("[download]   6.0% of ~  26.30MiB at    1.45MiB/s ETA Unknown (frag 7/100)"), Some(7));
+        let estimate = p.downloaded * 100 / 7;
+        assert!(estimate >= p.downloaded);
+        assert_eq!(p.size_text, Some(format!("{} / ~{}", format_bytes(p.downloaded), format_bytes(estimate))));
+        assert_eq!(p.observe("[download]   0.1% of ~  13.26MiB at    5.47KiB/s ETA Unknown (frag 1/100)"), Some(7));
+        assert_eq!(p.observe("[download] 100.0% of ~  26.39MiB at    1.69MiB/s ETA 00:01 (frag 101/100)"), Some(99));
+    }
+
+    #[test]
     fn ytdlp_two_streams_progress_is_monotonic() {
         let mut progress = DownloadProgress::default();
         for line in [
@@ -1931,7 +1944,17 @@ impl DownloadProgress {
         } else { ((pct as usize + self.stream_current * 100) / total).min(100) as u8 };
         let stream_pct = if finished && self.stream_current + 1 >= total { 100 } else { stream_pct.min(99) };
         self.overall = Some(self.overall.unwrap_or(0).max(stream_pct));
-        let total_text = self.total_bytes().map(|v| format!(" / ~{}", format_bytes(v))).unwrap_or_default();
+        let total = self.total_bytes().and_then(|total| {
+            // ponytail: a 2× mismatch rejects coarse metadata estimates; refine if better HLS metadata becomes available.
+            let estimate = (stream_pct >= 2 && self.downloaded > 0)
+                .then(|| ((self.downloaded as u128 * 100) / stream_pct as u128).min(u64::MAX as u128) as u64);
+            if total < self.downloaded || estimate.is_some_and(|v| v > total.saturating_mul(2) || total > v.saturating_mul(2)) {
+                estimate
+            } else {
+                Some(total)
+            }
+        }).filter(|&total| total >= self.downloaded);
+        let total_text = total.map(|v| format!(" / ~{}", format_bytes(v))).unwrap_or_default();
         self.size_text = Some(format!("{}{}", format_bytes(self.downloaded), total_text));
         self.speed_text = line.split_once(" at ").map(|(_, s)| {
             let speed = s.split_whitespace().next().unwrap_or("");
