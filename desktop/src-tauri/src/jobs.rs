@@ -685,7 +685,33 @@ async fn mux_subtitles(ffmpeg: &Path, video: &Path, srt: &Path, output: &Path, t
 }
 
 fn summarize_embed_error(err: &str) -> String {
-    let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or(err).trim();
+    let cleaned = if let Some(brace_idx) = err.find('{') {
+        let prefix = err[..brace_idx].trim().trim_end_matches(':').trim();
+        let json_part = err[brace_idx..].trim();
+        let json_msg = serde_json::from_str::<serde_json::Value>(json_part)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/message")
+                    .or_else(|| v.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .filter(|s| !s.is_empty());
+        match (prefix.is_empty(), json_msg) {
+            (false, Some(msg)) => format!("{prefix}: {msg}"),
+            (true, Some(msg)) => msg,
+            (false, None) => prefix.to_string(),
+            (true, None) => String::new(),
+        }
+    } else {
+        err.to_string()
+    };
+
+    let line = cleaned
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or(&cleaned)
+        .trim();
     let mut out = String::new();
     for ch in line.chars().take(120) {
         out.push(ch);
@@ -752,6 +778,19 @@ async fn write_and_mux_bundle(
 #[cfg(test)]
 mod subtitle_mode_tests {
     use super::*;
+
+    #[test]
+    fn summarize_embed_error_strips_raw_json() {
+        let raw = r#"Gemini HTTP 400 Bad Request: {"error":{"code":400,"message":"API key not valid.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo"}]}}"#;
+        assert_eq!(
+            summarize_embed_error(raw),
+            "Gemini HTTP 400 Bad Request: API key not valid."
+        );
+
+        let no_msg = r#"Gemini HTTP 400 Bad Request: {"error":{"code":400,"details":[{"@type":"x"}]}}"#;
+        assert_eq!(summarize_embed_error(no_msg), "Gemini HTTP 400 Bad Request");
+        assert_eq!(summarize_embed_error("ffmpeg failed\ndetail"), "ffmpeg failed");
+    }
 
     #[test]
     fn decisions_fail_safe() {

@@ -161,3 +161,19 @@ const tiered = TranslateQueue.tierJobs(mixedJobs, 'newest');
 assert.deepEqual(tiered.active.map((j) => j.id), ['c1']);
 assert.deepEqual(tiered.queuedAndError.map((j) => j.id), ['c2', 't2']);
 assert.deepEqual(tiered.done.map((j) => j.id), ['c3', 't1']);
+
+// BUG-3: under default 'newest' sort, queued items in queuedAndError follow FIFO (createdAt asc)
+const fifoJobs = [
+  job({ id: 'q5', status: 'queued', createdAt: '2026-11-29T10:05:00Z', updatedAt: '2026-11-29T10:05:00Z' }),
+  job({ id: 'q3', status: 'queued', createdAt: '2026-11-29T10:03:00Z', updatedAt: '2026-11-29T10:03:00Z' }),
+  job({ id: 'e1', status: 'error', createdAt: '2026-11-29T10:00:00Z', updatedAt: '2026-11-29T10:02:00Z' }),
+  job({ id: 'q4', status: 'queued', createdAt: '2026-11-29T10:04:00Z', updatedAt: '2026-11-29T10:04:00Z' }),
+];
+assert.deepEqual(
+  TranslateQueue.tierJobs(fifoJobs, 'newest').queuedAndError.map((j) => j.id),
+  ['q3', 'q4', 'q5', 'e1'],
+);
+assert.deepEqual(
+  TranslateQueue.tierJobs(fifoJobs, 'oldest').queuedAndError.map((j) => j.id),
+  ['e1', 'q3', 'q4', 'q5'],
+);

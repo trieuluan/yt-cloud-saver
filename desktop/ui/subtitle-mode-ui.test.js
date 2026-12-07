@@ -106,6 +106,21 @@ test('renderCloudJobCardHtml renders embed_failed error badge and retry button',
   assert.match(html, /Thử gắn lại sub/);
 });
 
+test('renderCloudJobCardHtml strips raw upstream JSON from embed_failed reason', () => {
+  const html = renderCloudJobCardHtml({
+    id: 'job-err-json',
+    status: 'done',
+    title: 'Me at the zoo',
+    subtitleDecision: 'embed_failed',
+    subtitleReason:
+      'Chưa gắn được sub (Gemini HTTP 400 Bad Request: {"error":{"code":400,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain...) · Đã lưu MP4 gốc',
+  });
+
+  assert.match(html, /Chưa gắn được sub \(Gemini HTTP 400 Bad Request\) · Đã lưu MP4 gốc/);
+  assert.doesNotMatch(html, /googleapis\.com/);
+  assert.doesNotMatch(html, /\{"error"/);
+});
+
 test('renderCloudJobCardHtml keeps normal embedded done card compact without decision row', () => {
   const html = renderCloudJobCardHtml({
     id: 'job-ok-1',

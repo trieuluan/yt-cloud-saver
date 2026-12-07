@@ -258,14 +258,22 @@ const TranslateQueue = (() => {
   const tierJobs = (jobs = [], sort = 'newest') => {
     const sorted = sortJobs(jobs, sort);
     const active = [];
-    const queuedAndError = [];
+    const queued = [];
+    const errorOrCancelled = [];
     const done = [];
     for (const job of sorted) {
       const k = statusKey(job);
       if (k === 'running') active.push(job);
       else if (k === 'done') done.push(job);
-      else queuedAndError.push(job);
+      else if (sort === 'newest' && k === 'queued') queued.push(job);
+      else errorOrCancelled.push(job);
     }
+    if (sort === 'newest' && queued.length > 1) {
+      queued.sort((a, b) => createdMs(a) - createdMs(b));
+    }
+    const queuedAndError = sort === 'newest'
+      ? [...queued, ...errorOrCancelled]
+      : errorOrCancelled;
     return { active, queuedAndError, done };
   };
 

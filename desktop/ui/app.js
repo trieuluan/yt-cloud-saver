@@ -1102,6 +1102,16 @@ function renderEmptyCardHtml(filter) {
 }
 
 function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile = null) {
+  const sanitizeSubtitleReason = (reason) => {
+    const text = String(reason || '').trim();
+    if (!text || !text.includes('{')) return text;
+    const msgMatch = text.match(/"message"\s*:\s*"([^"]+)"/);
+    const extracted = msgMatch ? msgMatch[1].trim() : '';
+    return text
+      .replace(/\s*:?\s*\{[\s\S]*?(?=\)\s*(?:·|$)|$)/, extracted ? `: ${extracted}` : '')
+      .replace(/\s+\)/g, ')')
+      .trim();
+  };
   const info = TranslateQueue.cloudPhaseInfo(job);
   const pct = monotonicCloudPct(job, info);
   const isRunning = job.status === 'downloading' || job.status === 'uploading';
@@ -1116,7 +1126,7 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
   if (isDone) {
     const doneMeta = job.sizeText ? ` · ${escapeHtml(job.sizeText)}` : '';
     const decision = job.subtitleDecision || '';
-    const reasonText = String(job.subtitleReason || '').trim();
+    const reasonText = sanitizeSubtitleReason(job.subtitleReason);
     const isSkippedSameLang = decision === 'skipped_same_lang';
     const isEmbedFailed = decision === 'embed_failed' || decision === 'failed_fallback';
     const isUncertainFallback =
