@@ -543,6 +543,20 @@ pub fn take_migration_notice() -> Option<usize> {
     MIGRATION_NOTICE.lock().ok().and_then(|mut g| g.take())
 }
 
+pub fn delete_api_key(data_dir: &Path, target: &str) -> Result<(), String> {
+    let id = if target == "whisper/cloud" {
+        target.to_string()
+    } else if let Some(provider) = target.strip_prefix("ai/") {
+        if !load_config(data_dir).ai_profiles.contains_key(provider) {
+            return Err("Nhà cung cấp không hợp lệ".into());
+        }
+        ai_secret_id(provider)
+    } else {
+        return Err("Loại API key không hợp lệ".into());
+    };
+    secrets::delete(data_dir, &id)
+}
+
 pub fn save_config(data_dir: &Path, patch: ConfigPatch) -> Result<AppConfig, String> {
     fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let mut cfg = load_config(data_dir);
@@ -995,6 +1009,34 @@ mod secrets_cache_config_tests {
 
     fn empty_patch() -> ConfigPatch {
         serde_json::from_str::<ConfigPatch>("{}").unwrap()
+    }
+
+    #[test]
+    fn explicit_delete_preserves_other_keys_and_empty_patches() {
+        let fake = Arc::new(FakeKeyring::new());
+        fake.seed("ai/gemini", "gemini-key");
+        fake.seed("ai/openai", "openai-key");
+        fake.seed("whisper/cloud", "whisper-key");
+        let _guard = install_fake_backend(fake.clone());
+        let d = tmp_dir();
+        let patch = serde_json::from_value(serde_json::json!({
+            "aiApiKey": " ", "whisperCloudApiKey": "", "aiProfiles": {
+                "gemini": {"baseUrl": "", "model": "m", "apiKey": ""}
+            }
+        })).unwrap();
+        save_config(&d, patch).unwrap();
+        assert!(fake.contains("ai/gemini"));
+        assert!(fake.contains("whisper/cloud"));
+        assert!(delete_api_key(&d, "ai/unknown").is_err());
+        assert!(delete_api_key(&d, "other").is_err());
+        delete_api_key(&d, "ai/gemini").unwrap();
+        assert!(!fake.contains("ai/gemini"));
+        assert!(fake.contains("ai/openai"));
+        assert!(!load_config(&d).ai_profiles["gemini"].has_key);
+        delete_api_key(&d, "whisper/cloud").unwrap();
+        assert!(!fake.contains("whisper/cloud"));
+        assert!(!load_config(&d).whisper_cloud_has_key);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

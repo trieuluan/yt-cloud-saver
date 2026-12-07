@@ -1157,25 +1157,33 @@
 
   function stopPolling() {
     if (pollTimer) {
-      clearInterval(pollTimer);
+      clearTimeout(pollTimer);
       pollTimer = null;
     }
   }
 
   function startPolling(jobId) {
     stopPolling();
-    pollTimer = setInterval(async () => {
+    let delay = 1200;
+    const poll = async () => {
+      const timer = pollTimer;
       try {
         const { job } = await sendBg('GET_JOB', { id: jobId });
+        if (pollTimer !== timer) return;
         currentJob = job;
         renderJobState(job);
         if (!job || !ACTIVE_STATUSES.has(job.status)) {
           stopPolling();
+          return;
         }
+        delay = 1200;
       } catch {
-        stopPolling();
+        if (pollTimer !== timer) return;
+        delay = Math.min(delay * 2, 30000);
       }
-    }, 1200);
+      pollTimer = setTimeout(poll, delay);
+    };
+    pollTimer = setTimeout(poll, delay);
   }
 
   async function triggerSaveVideo(videoId, explicitMode = null) {

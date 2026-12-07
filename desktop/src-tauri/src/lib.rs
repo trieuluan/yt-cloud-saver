@@ -499,6 +499,12 @@ async fn save_app_config(state: State<'_, AppState>, patch: ConfigPatch) -> Resu
 }
 
 #[tauri::command]
+async fn delete_api_key(state: State<'_, AppState>, target: String) -> Result<bool, String> {
+    config::delete_api_key(&state.data_dir, &target)?;
+    Ok(secrets::has(&state.data_dir, &target))
+}
+
+#[tauri::command]
 async fn connect_gdrive(state: State<'_, AppState>, remote_name: Option<String>) -> Result<Vec<String>, String> {
     let name = remote_name.unwrap_or_else(|| "gdrive".to_string());
     connect_google_drive(&state.bin_dir, &name).await?;
@@ -958,6 +964,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_dashboard_state,
             save_app_config,
+            delete_api_key,
             connect_gdrive,
             list_dirs,
             create_dir,

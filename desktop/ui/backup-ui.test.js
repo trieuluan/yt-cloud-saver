@@ -76,6 +76,26 @@ function makeFakeElement(initial = {}) {
 }
 
 (async () => {
+  // API key deletion requires confirmation and keeps the UI unchanged on failure.
+  const keyDeleteStart = source.indexOf('async function deleteSavedKey(');
+  const keyDeleteEnd = source.indexOf('\ndocument.getElementById(\'deleteAiKeyBtn\')', keyDeleteStart);
+  assert(keyDeleteStart >= 0 && keyDeleteEnd > keyDeleteStart);
+  for (const [confirmed, fail, target] of [[false, false, 'ai/gemini'], [true, true, 'ai/gemini'], [true, false, 'ai/gemini'], [true, false, 'whisper/cloud']]) {
+    const calls = [];
+    const input = { value: 'pending', placeholder: 'saved' };
+    const context = {
+      window: { __TAURI__: { dialog: { confirm: async () => confirmed } } },
+      invoke: async (command, args) => { calls.push({ command, args }); if (fail) throw Error('failed'); return false; },
+      aiProfiles: { gemini: { apiKey: 'pending', hasKey: true } }, currentAiProvider: 'gemini',
+      showToast() {}, SAVED_KEY_PLACEHOLDER: 'saved',
+    };
+    vm.runInNewContext(source.slice(keyDeleteStart, keyDeleteEnd), context);
+    await context.deleteSavedKey(target, input);
+    assert.equal(calls.length, confirmed ? 1 : 0);
+    assert.equal(input.value, confirmed && !fail ? '' : 'pending');
+    if (target === 'ai/gemini') assert.equal(context.aiProfiles.gemini.hasKey, !(confirmed && !fail));
+  }
+
   // 1. Delete confirmation dialog
   for (const [choice, expected] of [['keep', false], ['all', true]]) {
     const { calls, html } = await checkDelete(choice, [{ sizeBytes: 2048 }]);

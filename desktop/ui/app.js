@@ -2410,7 +2410,8 @@ async function persistSettings() {
         customVoices,
       },
     });
-    // Keys are in the secrets store now — drop them from the DOM.
+    // Keys are in the secrets store now — drop them from memory and the DOM.
+    for (const profile of Object.values(aiProfiles)) profile.apiKey = '';
     if (aiApiKeyInput.value) {
       aiApiKeyInput.value = '';
       aiApiKeyInput.placeholder = SAVED_KEY_PLACEHOLDER;
@@ -2590,6 +2591,27 @@ changeWhisperKeyBtn?.addEventListener('click', () => {
   whisperCloudKeyInput.placeholder = 'gsk_...';
   whisperCloudKeyInput.focus();
 });
+async function deleteSavedKey(target, input) {
+  if (!await window.__TAURI__.dialog.confirm('Xóa API key đã lưu? Không thể hoàn tác.', { title: 'Xác nhận xóa key', kind: 'warning' })) return;
+  try {
+    const hasKey = await invoke('delete_api_key', { target });
+    if (target.startsWith('ai/')) {
+      const profile = aiProfiles[target.slice(3)];
+      if (profile) { profile.apiKey = ''; profile.hasKey = hasKey; }
+    }
+    if (target === 'whisper/cloud' || currentAiProvider === target.slice(3)) {
+      input.value = '';
+      input.placeholder = hasKey ? SAVED_KEY_PLACEHOLDER : target === 'whisper/cloud' ? 'gsk_...' : 'Paste API key...';
+    }
+    showToast('Đã xóa API key đã lưu. Key từ biến môi trường vẫn được sử dụng nếu có.');
+  } catch (error) {
+    showToast(`Không xóa được API key: ${error}`);
+  }
+}
+
+document.getElementById('deleteAiKeyBtn')?.addEventListener('click', () => deleteSavedKey(`ai/${currentAiProvider}`, aiApiKeyInput));
+document.getElementById('deleteWhisperKeyBtn')?.addEventListener('click', () => deleteSavedKey('whisper/cloud', whisperCloudKeyInput));
+
 [targetLangSelect, geminiThinkingSelect, whisperLangSelect, whisperFallbackInput, preferWhisperInput, ocrRegionSelect, ocrSuggestionsInput, ocrSignsInput, ocrGapFillInput, preferOcrInput, skipMusicWhisperInput, speakerDiarizeInput].filter(Boolean).forEach((el) => el.addEventListener('change', () => {
   renderYamnetSens(currentYamnetSens);
   renderOcrUI();
