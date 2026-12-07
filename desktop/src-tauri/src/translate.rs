@@ -2197,7 +2197,7 @@ async fn translate_cue_batches<F: Fn(TranslateEvent)>(
             signs: Vec::new(),
             cues: translated_all.clone(),
         };
-        save_cached_subtitles(data_dir, &mut partial_bundle)?;
+        cache_checkpoint(data_dir, &mut partial_bundle);
         on_event(TranslateEvent::milestone(
             progress,
             "process",
@@ -2360,6 +2360,16 @@ fn save_cached_subtitles(data_dir: &Path, bundle: &mut SubtitleBundle) -> Result
     }
     let json = serde_json::to_vec_pretty(bundle).map_err(|e| e.to_string())?;
     atomic_cache_write(&path, &json)
+}
+
+// ponytail: cache failures surface as eprintln! only; add a job-level warning once the
+// job record/UI has a warnings channel.
+fn cache_checkpoint(data_dir: &Path, bundle: &mut SubtitleBundle) {
+    if let Err(err) = save_cached_subtitles(data_dir, bundle) {
+        eprintln!(
+            "[cache] subtitle cache write failed (translation kept in memory): {err}"
+        );
+    }
 }
 
 fn parse_timestamp_ms(ts: &str) -> Option<u64> {
@@ -3316,7 +3326,7 @@ where
                         signs: signs_all.clone(),
                         cues: translated_all.clone(),
                     };
-                    save_cached_subtitles(data_dir, &mut partial_bundle)?;
+                    cache_checkpoint(data_dir, &mut partial_bundle);
                     on_event(TranslateEvent::milestone(
                         22,
                         "process",
@@ -3499,7 +3509,7 @@ where
                 signs: Vec::new(),
                 cues: translated_all.clone(),
             };
-            save_cached_subtitles(data_dir, &mut partial_bundle)?;
+            cache_checkpoint(data_dir, &mut partial_bundle);
             on_event(TranslateEvent::milestone(
                 tr_pct,
                 "process",
@@ -3600,7 +3610,7 @@ where
                 signs: signs_all.clone(),
                 cues: translated_all.clone(),
             };
-            save_cached_subtitles(data_dir, &mut partial_bundle)?;
+            cache_checkpoint(data_dir, &mut partial_bundle);
             on_event(TranslateEvent::milestone(
                 tr_pct,
                 "process",
@@ -3633,7 +3643,7 @@ where
                 signs: signs_all.clone(),
                 cues: translated_all.clone(),
             };
-            save_cached_subtitles(data_dir, &mut partial_bundle)?;
+            cache_checkpoint(data_dir, &mut partial_bundle);
         }
 
         // Ensure progress jumps >= 22% right after Segment 0 so Extension immediately renders live!
@@ -5358,8 +5368,11 @@ where
             signs,
             cues,
         };
-        save_cached_subtitles(data_dir, &mut bundle)?;
-        let _ = fs::remove_file(raw_cache_path(data_dir, video_id));
+        if let Err(err) = save_cached_subtitles(data_dir, &mut bundle) {
+            eprintln!("[cache] subtitle cache write failed (kept raw cache for resume): {err}");
+        } else {
+            let _ = fs::remove_file(raw_cache_path(data_dir, video_id));
+        }
         emit(TranslateEvent::milestone(
             100,
             "complete",
@@ -5453,7 +5466,7 @@ where
             signs: signs.clone(),
             cues: translated_all.clone(),
         };
-        save_cached_subtitles(data_dir, &mut partial_bundle)?;
+        cache_checkpoint(data_dir, &mut partial_bundle);
         emit(TranslateEvent::milestone(
             pct,
             "process",
@@ -5480,8 +5493,11 @@ where
         signs,
         cues: translated_all,
     };
-    save_cached_subtitles(data_dir, &mut bundle)?;
-    let _ = fs::remove_file(raw_cache_path(data_dir, video_id));
+    if let Err(err) = save_cached_subtitles(data_dir, &mut bundle) {
+        eprintln!("[cache] subtitle cache write failed (kept raw cache for resume): {err}");
+    } else {
+        let _ = fs::remove_file(raw_cache_path(data_dir, video_id));
+    }
     emit(TranslateEvent::milestone(
         100,
         "complete",
@@ -6645,7 +6661,11 @@ esac
         let raw_path = raw_cache_path(&dir, "fixture");
         let raw = fs::read(&raw_path).unwrap();
         fs::create_dir_all(cache_path(&dir, "fixture", "Japanese")).unwrap();
-        assert!(translate_video_subtitles(&dir, &dir, &config, "url", "fixture", "title", |_| {}).await.is_err());
+        let bundle = translate_video_subtitles(&dir, &dir, &config, "url", "fixture", "title", |_| {})
+            .await
+            .expect("cache write failure must not fail the job or drop the translation");
+        assert_eq!(bundle.video_id, "fixture");
+        assert_eq!(bundle.cues[0].translated, "translated");
         assert_eq!(fs::read(&raw_path).unwrap(), raw);
 
         let old_path = dir.join("subtitles").join("old.json");
