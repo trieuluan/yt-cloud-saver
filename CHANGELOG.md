@@ -2,6 +2,11 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.5] - 2026-12-08
+
+### Fixed
+- **Cloud downloads with Auto subtitles:** Avoid stalls on long videos with target-language hardsubs by skipping embedding, sampling local probe frames across the video, and reporting real translation progress.
+
 ## [1.4.4] - 2026-12-08
 
 ### Fixed
