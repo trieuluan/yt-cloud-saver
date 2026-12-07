@@ -2,6 +2,11 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.4] - 2026-12-08
+
+### Fixed
+- **HLS download size estimate:** Prevent the total from being smaller than downloaded, correcting it from actual progress when metadata is far off.
+
 ## [1.4.3] - 2026-12-07
 
 ### Fixed
