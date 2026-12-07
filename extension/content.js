@@ -464,6 +464,10 @@
           flex-shrink: 0;
           fill: currentColor;
         }
+        .save-menu,
+        .save-menu * {
+          box-sizing: border-box;
+        }
         .save-menu {
           position: absolute;
           top: calc(100% + 8px);
@@ -479,6 +483,7 @@
           display: none;
           flex-direction: column;
           gap: 3px;
+          white-space: normal;
           z-index: 9999;
           transform-origin: top left;
         }
@@ -507,6 +512,7 @@
           display: flex;
           flex-direction: column;
           gap: 3px;
+          min-width: 0;
         }
         .menu-head {
           padding: 4px 8px 6px;
@@ -516,6 +522,7 @@
           display: flex;
           align-items: center;
           justify-content: space-between;
+          gap: 8px;
         }
         :host(.light) .menu-head {
           color: #6b7280;
@@ -628,6 +635,8 @@
           color: #9aa3b2;
           margin-top: 2px;
           line-height: 1.35;
+          white-space: normal;
+          overflow-wrap: break-word;
         }
         :host(.light) .mode-opt-desc {
           color: #6b7280;
