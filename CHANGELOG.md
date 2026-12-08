@@ -2,6 +2,14 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.6] - 2026-12-08
+
+### Added
+- **Cloud job subtitle step:** Cloud job cards now show a dedicated Subtitle step (Download → Subtitle → Upload) with real progress, skipped state with reason, soft/hard error states and retry that reuses the downloaded file; 2 steps are kept when subtitles are skipped.
+
+### Fixed
+- **Upload retry label:** Upload cards no longer show a false "Retrying" state caused by rclone's retryError field.
+
 ## [1.4.5] - 2026-12-08
 
 ### Fixed
