@@ -951,6 +951,18 @@ fn map_translate_event_to_cloud_stage(event: &TranslateEvent) -> &'static str {
 mod retry_tests {
     use super::*;
 
+    #[test]
+    fn upload_retry_event_distinguishes_json_stats_and_real_retries() {
+        assert_eq!(upload_retry_event(r#"{"level":"info","msg":"Transferred","stats":{"retryError":false,"errors":0}}"#), None);
+        assert_eq!(upload_retry_event(r#"{"level":"info","msg":"Errors: 1 (retrying may help)","stats":{"retryError":true,"errors":1}}"#), Some("retry"));
+        assert_eq!(upload_retry_event(r#"{"level":"error","msg":"Failed to copy: Retrying"}"#), Some("retry"));
+        assert_eq!(upload_retry_event(r#"{"level":"info","msg":"retrying may help","stats":{"retryError":false}}"#), None);
+        assert_eq!(upload_retry_event("ERROR : file: Failed to copy: connection reset: Retrying"), Some("retry"));
+        assert_eq!(upload_retry_event("NOTICE: file: low level retry 1/10"), Some("retry"));
+        assert_eq!(upload_retry_event("upload restart"), Some("restart"));
+        assert_eq!(upload_retry_event(r#"{"level":"notice","msg":"upload restart"}"#), Some("restart"));
+    }
+
     fn fixture() -> Job {
         serde_json::from_value(serde_json::json!({"id":"test","url":"https://example.invalid","title":"test","channelName":"","timestamp":0,"quality":"720","remote":"test:","status":"queued","progress":0,"stageText":"","fileName":null,"error":null,"createdAt":"2026-01-01","updatedAt":"2026-01-01"})).unwrap()
     }
@@ -2242,6 +2254,20 @@ fn parse_size_text(text: &str) -> Option<u64> {
 }
 
 fn upload_retry_event(line: &str) -> Option<&'static str> {
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(line) {
+        let msg = json.get("msg").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        if msg.contains("restart") {
+            return Some("restart");
+        }
+        let level = json.get("level").and_then(|v| v.as_str()).unwrap_or("");
+        return if json.pointer("/stats/retryError").and_then(|v| v.as_bool()) == Some(true)
+            || (matches!(level.to_ascii_lowercase().as_str(), "warning" | "error") && msg.contains("retr"))
+        {
+            Some("retry")
+        } else {
+            None
+        };
+    }
     let lower = line.to_ascii_lowercase();
     if lower.contains("restart") {
         Some("restart")
