@@ -27,13 +27,15 @@ const factory = new Function(
   'TranslateQueue',
   'monotonicCloudPct',
   'renderCloudMoreMenu',
+  'retryErrors',
   `${escapeHtmlFn}\n${renderCardSlice}\nreturn { renderCloudJobCardHtml, formatAudioLangLabel };`
 );
 
 const { renderCloudJobCardHtml } = factory(
   TranslateQueue,
-  () => 100,
-  () => '<button type="button" class="icon-more-btn">⋯</button>'
+  (job, info) => info.pct,
+  () => '<button type="button" class="icon-more-btn">⋯</button>',
+  new Map()
 );
 
 test('cloud progress displays optional stats and warns only above 5 GB', () => {
@@ -49,10 +51,84 @@ test('cloud progress displays optional stats and warns only above 5 GB', () => {
   assert.match(renderCloudJobCardHtml({ ...job, etaText: '<script>' }), /ETA &lt;script&gt;/);
 });
 
-test('cloud subtitle processing shows actual progress', () => {
-  const job = { id: 'sub', status: 'downloading', phase: 'download', stageCode: 'embedding_subs', progress: 42, phaseProgress: 100 };
-  assert.match(renderCloudJobCardHtml(job), /Đang xử lý phụ đề · 42%/);
-  assert.doesNotMatch(renderCloudJobCardHtml({ ...job, stageCode: 'checking_sub_lang' }), /xử lý phụ đề · \d+%/);
+test('cloud subtitle processing shows dedicated Bước 2/3, sub-stage, and actual progress', () => {
+  const checkingJob = { id: 'sub-chk', status: 'downloading', phase: 'subtitle', subtitleMode: 'auto', stageCode: 'checking_sub_lang', progress: 0, phaseProgress: 0 };
+  const checkingHtml = renderCloudJobCardHtml(checkingJob);
+  assert.match(checkingHtml, /Phụ đề · Bước 2\/3/);
+  assert.match(checkingHtml, /cloud-steps steps-3/);
+  assert.match(checkingHtml, /Đang kiểm tra ngôn ngữ phụ đề/);
+  assert.doesNotMatch(checkingHtml, /Bước 2\/3 · .* · \d+%/);
+
+  const trJob = { id: 'sub-tr', status: 'downloading', phase: 'subtitle', subtitleMode: 'auto', stageCode: 'sub_translating', stageText: 'Translating batch 4/6 (68%)', progress: 68, phaseProgress: 68 };
+  const trHtml = renderCloudJobCardHtml(trJob);
+  assert.match(trHtml, /Phụ đề · Bước 2\/3/);
+  assert.match(trHtml, /đoạn 4\/6/);
+  assert.match(trHtml, /Bước 2\/3 · Dịch AI/);
+});
+
+test('cloud card renders 2 segments for skip mode and 3 segments with skipped/warn/error/cancelled states', () => {
+  const skipModeHtml = renderCloudJobCardHtml({
+    id: 'skip-mode',
+    status: 'downloading',
+    phase: 'download',
+    subtitleMode: 'skip',
+    progress: 54,
+    phaseProgress: 54,
+  });
+  assert.equal((skipModeHtml.match(/class="cloud-bar-seg"/g) || []).length, 2);
+  assert.match(skipModeHtml, /Đang tải · Bước 1\/2/);
+
+  const skippedUploadHtml = renderCloudJobCardHtml({
+    id: 'ul-skip',
+    status: 'uploading',
+    phase: 'upload',
+    subtitleMode: 'auto',
+    subtitleDecision: 'skipped_same_lang',
+    detectedAudioLang: 'vi',
+    progress: 58,
+    phaseProgress: 58,
+  });
+  assert.equal((skippedUploadHtml.match(/class="cloud-bar-seg"/g) || []).length, 3);
+  assert.match(skippedUploadHtml, /is-skipped/);
+  assert.match(skippedUploadHtml, /Bỏ qua phụ đề \(Tiếng Việt\)/);
+
+  const warnUploadHtml = renderCloudJobCardHtml({
+    id: 'ul-warn',
+    status: 'uploading',
+    phase: 'upload',
+    subtitleMode: 'auto',
+    subtitleDecision: 'embed_failed',
+    subtitleReason: 'Chưa gắn được sub (Gemini 429) · Đã lưu MP4 gốc',
+    progress: 34,
+    phaseProgress: 34,
+  });
+  assert.match(warnUploadHtml, /is-warn/);
+  assert.match(warnUploadHtml, /Đang upload MP4 gốc/);
+
+  const errSubHtml = renderCloudJobCardHtml({
+    id: 'err-sub',
+    status: 'error',
+    subtitleMode: 'auto',
+    phase: 'subtitle',
+    errorPhase: 'subtitle',
+    stageCode: 'sub_translating',
+    phaseProgress: 42,
+    error: 'App restarted while job was active',
+  });
+  assert.match(errSubHtml, /Lỗi phụ đề · Bước 2\/3/);
+  assert.match(errSubHtml, /Đã tải xong ✓/);
+  assert.match(errSubHtml, /is-err/);
+
+  const cancelSubHtml = renderCloudJobCardHtml({
+    id: 'cancel-sub',
+    status: 'cancelled',
+    subtitleMode: 'always',
+    phase: 'subtitle',
+    stageCode: 'sub_ocr',
+    phaseProgress: 65,
+  });
+  assert.match(cancelSubHtml, /Đã dừng ở Bước 2\/3 \(Phụ đề\)/);
+  assert.equal((cancelSubHtml.match(/class="cloud-bar-seg"/g) || []).length, 3);
 });
 
 test('STAGE_CODE_LABELS includes checking_sub_lang and sub_skipped_same_lang', () => {

@@ -142,22 +142,61 @@ const TranslateQueue = (() => {
     return { hasPct: false, pct: 0 };
   };
 
+  const SUBTITLE_STAGE_CODES = new Set([
+    'checking_sub_lang',
+    'sub_preparing',
+    'sub_ocr',
+    'sub_whisper',
+    'sub_translating',
+    'embedding_subs',
+    'sub_skipped_same_lang',
+  ]);
+
+  const SUBTITLE_PCT_CODES = new Set([
+    'sub_preparing',
+    'sub_ocr',
+    'sub_whisper',
+    'sub_translating',
+  ]);
+
   const cloudPhaseInfo = (job) => {
     const j = job || {};
     const status = String(j.status || '').toLowerCase();
     const rawPhase = String(j.phase || '').toLowerCase();
     const rawErrPhase = String(j.errorPhase || '').toLowerCase();
     const rawStep = String(j.step || '').trim();
+    const stageCode = String(j.stageCode || '').toLowerCase();
+    const decision = String(j.subtitleDecision || '').toLowerCase();
+    const rawMode = String(j.subtitleMode || j.configSnapshot?.subtitleMode || '').toLowerCase();
+
+    const hasSubtitleSignal =
+      rawPhase === 'subtitle'
+      || rawErrPhase === 'subtitle'
+      || SUBTITLE_STAGE_CODES.has(stageCode)
+      || (Boolean(decision) && decision !== 'skipped_by_mode');
+
+    const totalSteps = rawMode === 'skip'
+      ? 2
+      : (rawMode === 'auto' || rawMode === 'always')
+        ? 3
+        : (hasSubtitleSignal ? 3 : 2);
+    const hasSubtitleStep = totalSteps === 3;
+
     const isUpload = status === 'uploading'
       || rawErrPhase === 'upload'
       || rawPhase === 'upload'
-      || (status !== 'downloading' && rawStep === '2/2');
-    const stageCode = String(j.stageCode || '').toLowerCase();
-    const isSubtitle = status === 'downloading' && ['checking_sub_lang', 'embedding_subs'].includes(stageCode);
-    const isMerging = status === 'downloading' && stageCode === 'merging';
+      || (status !== 'downloading' && (rawStep === '3/3' || (totalSteps === 2 && rawStep === '2/2')));
+    const isSubtitle = !isUpload && (
+      (status === 'downloading' && (rawPhase === 'subtitle' || SUBTITLE_STAGE_CODES.has(stageCode)))
+      || (status !== 'downloading' && (rawErrPhase === 'subtitle' || rawPhase === 'subtitle' || SUBTITLE_STAGE_CODES.has(stageCode)))
+    );
+    const isMerging = !isUpload && !isSubtitle && status === 'downloading' && stageCode === 'merging';
     const phase = isUpload ? 'upload' : isSubtitle ? 'subtitle' : isMerging ? 'merging' : 'download';
-    const stepNum = isUpload ? 2 : 1;
-    const stepLabel = isUpload ? 'Bước 2/2' : 'Bước 1/2';
+
+    const stepNum = totalSteps === 2
+      ? (isUpload ? 2 : 1)
+      : (isUpload ? 3 : isSubtitle ? 2 : 1);
+    const stepLabel = `Bước ${stepNum}/${totalSteps}`;
 
     let pct = 0;
     if (status === 'done') {
@@ -168,12 +207,101 @@ const TranslateQueue = (() => {
       pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, Math.round(rawPct))) : 0;
     }
 
-    const retrying = Boolean(j.retrying) || String(j.stageCode || '').toLowerCase() === 'retrying';
-    const errorPhase = rawErrPhase === 'upload' || (rawErrPhase !== 'download' && phase === 'upload')
-      ? 'upload'
-      : 'download';
+    const retrying = Boolean(j.retrying) || stageCode === 'retrying';
+    const errorPhase = ['download', 'subtitle', 'upload'].includes(rawErrPhase)
+      ? rawErrPhase
+      : (phase === 'upload' ? 'upload' : phase === 'subtitle' ? 'subtitle' : 'download');
 
-    return { phase, stepNum, stepLabel, pct, retrying, errorPhase };
+    let subtitleSubStage = null;
+    if (stageCode === 'checking_sub_lang') subtitleSubStage = 'checking';
+    else if (stageCode === 'sub_preparing') subtitleSubStage = 'preparing';
+    else if (stageCode === 'sub_ocr') subtitleSubStage = 'ocr';
+    else if (stageCode === 'sub_whisper') subtitleSubStage = 'whisper';
+    else if (stageCode === 'sub_translating') subtitleSubStage = 'translating';
+    else if (stageCode === 'embedding_subs') subtitleSubStage = 'muxing';
+    else if (stageCode === 'sub_skipped_same_lang' || decision === 'skipped_same_lang') subtitleSubStage = 'skipped';
+
+    const subtitleHasPct = SUBTITLE_PCT_CODES.has(stageCode)
+      || (stageCode === 'embedding_subs' && pct > 0 && pct < 99);
+
+    const terminalErr = status === 'error';
+    const terminalCancel = status === 'cancelled';
+
+    const dlSeg = (() => {
+      if (stepNum > 1 || status === 'done') return { id: 'download', label: 'Tải', state: 'done', pct: 100, indeterminate: false, badge: '✓' };
+      if (terminalErr) return { id: 'download', label: 'Tải', state: 'error', pct: Math.max(12, pct), indeterminate: false, badge: `✕ ${pct}%` };
+      if (terminalCancel) return { id: 'download', label: 'Tải', state: 'cancelled', pct, indeterminate: false, badge: `Dừng ${pct}%` };
+      if (status === 'queued') return { id: 'download', label: 'Tải', state: 'pending', pct: 0, indeterminate: false, badge: '—' };
+      const activePct = isMerging ? 99 : pct;
+      return { id: 'download', label: 'Tải', state: retrying ? 'retrying' : 'active', pct: activePct, indeterminate: isMerging, badge: `${activePct}%` };
+    })();
+
+    const subSeg = (() => {
+      if (!hasSubtitleStep) return null;
+      if (status === 'done' || stepNum > 2) {
+        if (decision === 'skipped_same_lang' || stageCode === 'sub_skipped_same_lang') {
+          return { id: 'subtitle', label: 'Phụ đề', state: 'skipped', pct: 100, indeterminate: false, badge: '⏭ Bỏ qua' };
+        }
+        if (decision === 'embed_failed' || decision === 'failed_fallback') {
+          return { id: 'subtitle', label: 'Phụ đề', state: 'warn', pct: 100, indeterminate: false, badge: '⚠ Lỗi sub' };
+        }
+        return { id: 'subtitle', label: 'Phụ đề', state: 'done', pct: 100, indeterminate: false, badge: '✓' };
+      }
+      if (stepNum < 2 || status === 'queued') {
+        return { id: 'subtitle', label: 'Phụ đề', state: 'pending', pct: 0, indeterminate: false, badge: '—' };
+      }
+      if (terminalErr) {
+        const badge = subtitleHasPct && pct > 0 ? `✕ ${pct}%` : '✕ Lỗi';
+        return { id: 'subtitle', label: 'Phụ đề', state: 'error', pct: Math.max(12, pct), indeterminate: false, badge };
+      }
+      if (terminalCancel) {
+        const badge = subtitleHasPct && pct > 0 ? `Dừng ${pct}%` : 'Đã dừng';
+        return { id: 'subtitle', label: 'Phụ đề', state: 'cancelled', pct: subtitleHasPct ? pct : 30, indeterminate: false, badge };
+      }
+      if (subtitleSubStage === 'checking') {
+        return { id: 'subtitle', label: 'Phụ đề', state: 'active', pct: 100, indeterminate: true, badge: 'Kiểm tra' };
+      }
+      if (subtitleSubStage === 'muxing') {
+        return { id: 'subtitle', label: 'Phụ đề', state: 'active', pct: 99, indeterminate: true, badge: '99%' };
+      }
+      if (subtitleSubStage === 'skipped') {
+        return { id: 'subtitle', label: 'Phụ đề', state: 'skipped', pct: 100, indeterminate: false, badge: '⏭ Bỏ qua' };
+      }
+      const badge = subtitleHasPct ? `${pct}%` : 'Chuẩn bị';
+      return {
+        id: 'subtitle',
+        label: 'Phụ đề',
+        state: retrying ? 'retrying' : 'active',
+        pct: subtitleHasPct ? pct : 100,
+        indeterminate: !subtitleHasPct,
+        badge,
+      };
+    })();
+
+    const ulSeg = (() => {
+      const ulStep = totalSteps;
+      if (status === 'done') return { id: 'upload', label: 'Upload', state: 'done', pct: 100, indeterminate: false, badge: '✓' };
+      if (stepNum < ulStep || status === 'queued') return { id: 'upload', label: 'Upload', state: 'pending', pct: 0, indeterminate: false, badge: '—' };
+      if (terminalErr) return { id: 'upload', label: 'Upload', state: 'error', pct: Math.max(12, pct), indeterminate: false, badge: `✕ ${pct}%` };
+      if (terminalCancel) return { id: 'upload', label: 'Upload', state: 'cancelled', pct, indeterminate: false, badge: `Dừng ${pct}%` };
+      return { id: 'upload', label: 'Upload', state: retrying ? 'retrying' : 'active', pct, indeterminate: false, badge: `${pct}%` };
+    })();
+
+    const segments = subSeg ? [dlSeg, subSeg, ulSeg] : [dlSeg, ulSeg];
+
+    return {
+      phase,
+      stepNum,
+      totalSteps,
+      hasSubtitleStep,
+      stepLabel,
+      pct,
+      retrying,
+      errorPhase,
+      subtitleSubStage,
+      subtitleHasPct,
+      segments,
+    };
   };
 
   const STAGE_CODE_LABELS = {
@@ -182,6 +310,10 @@ const TranslateQueue = (() => {
     downloading: 'Đang tải video…',
     merging: 'Đang ghép video & âm thanh…',
     checking_sub_lang: 'Đang kiểm tra ngôn ngữ phụ đề…',
+    sub_preparing: 'Đang chuẩn bị phụ đề…',
+    sub_ocr: 'Đang nhận diện OCR…',
+    sub_whisper: 'Đang nhận diện giọng nói…',
+    sub_translating: 'Đang dịch phụ đề…',
     sub_skipped_same_lang: 'Đã bỏ qua phụ đề (cùng ngôn ngữ)',
     embedding_subs: 'Đang gắn phụ đề vào video…',
     uploading: 'Đang tải lên Drive…',

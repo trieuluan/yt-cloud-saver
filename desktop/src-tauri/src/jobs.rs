@@ -933,6 +933,20 @@ enum JobStage {
     Code(&'static str),
 }
 
+fn map_translate_event_to_cloud_stage(event: &TranslateEvent) -> &'static str {
+    if event.step == "ocr" || event.track == Some("ocr") {
+        "sub_ocr"
+    } else if event.step == "whisper" {
+        "sub_whisper"
+    } else if event.step == "translate" || event.stage_code == "translating" {
+        "sub_translating"
+    } else if event.phase == "prepare" || matches!(event.step, "prepare" | "download_audio" | "cache_loaded") {
+        "sub_preparing"
+    } else {
+        "sub_translating"
+    }
+}
+
 #[cfg(test)]
 mod retry_tests {
     use super::*;
@@ -1826,6 +1840,113 @@ mod retry_tests {
             Some((25 << 20, 100 << 20, Some("10.00 MiB/s · ETA 8s".into())))
         );
     }
+
+    #[tokio::test]
+    async fn cloud_error_phase_subtitle() {
+        let m = manager();
+        add(&m).await;
+        m.enter_cloud_phase("test", "subtitle", "2/3", JobStage::Code("checking_sub_lang")).await;
+        m.update_job("test", Some("error"), None, None, None, Some("sub error".into())).await;
+        let job = m.get("test").await.unwrap();
+        assert_eq!(job.error_phase.as_deref(), Some("subtitle"));
+        assert_eq!(job.step.as_deref(), Some("2/3"));
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cloud_subtitle_phase_resets_phase_progress() {
+        let m = manager();
+        add(&m).await;
+        phase(&m, "downloading", 100).await;
+        m.update_job_stats("test", Some("100 MB / 100 MB".into()), Some("10 MB/s".into()), None, None).await;
+        m.enter_cloud_phase("test", "subtitle", "2/3", JobStage::Code("checking_sub_lang")).await;
+        let mid = m.get("test").await.unwrap();
+        assert_eq!(mid.phase.as_deref(), Some("subtitle"));
+        assert_eq!(mid.phase_progress, 0);
+        assert_eq!(mid.progress, 0);
+        assert!(mid.size_text.is_none());
+        assert!(mid.speed_text.is_none());
+
+        let ev = TranslateEvent::stage(45, "process", "translating", "translate", "Translating batch 2/5 (45%)");
+        m.update_cloud_subtitle_progress("test", &ev).await;
+        let after = m.get("test").await.unwrap();
+        assert_eq!(after.phase.as_deref(), Some("subtitle"));
+        assert_eq!(after.phase_progress, 45);
+        assert_eq!(after.stage_code.as_deref(), Some("sub_translating"));
+        assert_eq!(after.stage_text, "Translating batch 2/5 (45%)");
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+
+    #[test]
+    fn load_history_preserves_subtitle_error_phase() {
+        let dir = std::env::temp_dir().join(format!("ytcs-hist-sub-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut job = fixture();
+        job.status = "downloading".into();
+        job.phase = Some("subtitle".into());
+        job.step = Some("2/3".into());
+        fs::write(JobManager::jobs_path(&dir), serde_json::to_string(&vec![job]).unwrap()).unwrap();
+        let loaded = JobManager::load_history(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].status, "error");
+        assert_eq!(loaded[0].error_phase.as_deref(), Some("subtitle"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_with_mode_resets_transient_phase_fields() {
+        let m = manager();
+        let temp_dir = m.data_dir.join("tmp");
+        let job_dir = temp_dir.join("test");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::write(job_dir.join("video.mp4"), b"mp4").unwrap();
+        fs::write(
+            m.data_dir.join("config.json"),
+            serde_json::to_string(&AppConfig { temp_dir: temp_dir.to_string_lossy().into(), ..AppConfig::default() }).unwrap(),
+        ).unwrap();
+
+        {
+            let mut state = m.inner.lock().await;
+            let mut j = fixture();
+            j.status = "error".into();
+            j.phase = Some("upload".into());
+            j.step = Some("3/3".into());
+            j.phase_progress = 61;
+            j.phase_total_bytes = Some(1024);
+            j.retrying = true;
+            j.error_phase = Some("upload".into());
+            j.file_name = Some("video.mp4".into());
+            j.size_text = Some("600 B / 1 KB".into());
+            j.speed_text = Some("10 KB/s".into());
+            j.stage_text = "stale".into();
+            state.jobs.push(j);
+        }
+
+        let retried = m.retry_with_mode("test", None, Some(SubtitleEmbedMode::Always)).await.unwrap().unwrap();
+        assert_eq!(retried.subtitle_mode, Some(SubtitleEmbedMode::Always));
+        assert!(retried.phase.is_none());
+        assert!(retried.step.is_none());
+        assert_eq!(retried.phase_progress, 0);
+        assert!(retried.phase_total_bytes.is_none());
+        assert!(!retried.retrying);
+        assert!(retried.error_phase.is_none());
+        assert!(retried.size_text.is_none());
+        assert!(retried.speed_text.is_none());
+        assert!(retried.stage_text.is_empty());
+        fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+
+    #[test]
+    fn translate_event_maps_to_cloud_subtitle_stage_code() {
+        let ocr = TranslateEvent::stage(20, "process", "recognizing", "ocr", "");
+        let whisper = TranslateEvent::stage(30, "process", "recognizing", "whisper", "");
+        let tr = TranslateEvent::stage(60, "process", "translating", "translate", "");
+        let prep = TranslateEvent::stage(5, "prepare", "preparing", "prepare", "");
+        assert_eq!(map_translate_event_to_cloud_stage(&ocr), "sub_ocr");
+        assert_eq!(map_translate_event_to_cloud_stage(&whisper), "sub_whisper");
+        assert_eq!(map_translate_event_to_cloud_stage(&tr), "sub_translating");
+        assert_eq!(map_translate_event_to_cloud_stage(&prep), "sub_preparing");
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2360,6 +2481,7 @@ impl JobManager {
         for job in &mut list {
             if is_active(&job.status) {
                 job.status = "error".to_string();
+                job.error_phase = job.error_phase.clone().or_else(|| job.phase.clone());
                 job.error = Some("App restarted while job was active".to_string());
                 job.updated_at = now.clone();
             }
@@ -2870,6 +2992,8 @@ impl JobManager {
         if old.file_name.as_ref().is_some_and(|f| PathBuf::from(&load_config(&self.data_dir).temp_dir).join(&old.id).join(f).is_file()) {
             let job = &mut state.jobs[index];
             job.status = "queued".into(); job.progress = 0; job.stage_code = Some("queued".into());
+            job.phase = None; job.step = None; job.phase_progress = 0; job.phase_total_bytes = None;
+            job.retrying = false; job.error_phase = None; job.size_text = None; job.speed_text = None; job.stage_text.clear();
             job.subtitle_mode = mode.or(job.subtitle_mode); job.subtitle_decision = None; job.subtitle_source = None; job.subtitle_reason = None;
             if let (Some(snapshot), Some(mode)) = (&mut job.config_snapshot, mode) { snapshot.subtitle_mode = Some(mode); }
             job.detected_audio_lang = None; job.has_foreign_hardsub = None; job.error = None;
@@ -2927,6 +3051,45 @@ impl JobManager {
             };
             job.stage_code = Some(stage_code.into());
             job.stage_text = event.stage_text.clone();
+            job.updated_at = Utc::now().to_rfc3339();
+            self.persist_locked(&state.jobs);
+        }
+    }
+
+    async fn enter_cloud_phase(&self, id: &str, phase: &str, step: &str, stage: JobStage) {
+        let mut state = self.inner.lock().await;
+        if let Some(job) = state.jobs.iter_mut().find(|j| j.id == id) {
+            if job.status == "cancelled" { return; }
+            job.phase = Some(phase.into());
+            job.step = Some(step.into());
+            job.phase_progress = 0;
+            job.progress = 0;
+            job.phase_total_bytes = None;
+            job.size_text = None;
+            job.speed_text = None;
+            job.retrying = false;
+            job.stage_text.clear();
+            match stage {
+                JobStage::Code(code) => job.stage_code = Some(code.to_string()),
+            }
+            job.updated_at = Utc::now().to_rfc3339();
+            self.persist_locked(&state.jobs);
+        }
+    }
+
+    async fn update_cloud_subtitle_progress(&self, id: &str, event: &TranslateEvent) {
+        let mut state = self.inner.lock().await;
+        if let Some(job) = state.jobs.iter_mut().find(|j| j.id == id) {
+            if job.status == "cancelled" { return; }
+            let p = event.progress.min(99);
+            job.phase = Some("subtitle".into());
+            job.step = Some("2/3".into());
+            job.progress = p;
+            job.phase_progress = job.phase_progress.max(p);
+            job.stage_code = Some(map_translate_event_to_cloud_stage(event).into());
+            if !event.stage_text.trim().is_empty() {
+                job.stage_text = event.stage_text.clone();
+            }
             job.updated_at = Utc::now().to_rfc3339();
             self.persist_locked(&state.jobs);
         }
@@ -3114,15 +3277,15 @@ impl JobManager {
                 if err == "Cancelled" {
                     // ponytail: name comes from state; a job removed mid-run loses it and its
                     // dest `.partial` may stay — sweep by local file name if that ever leaks.
-                    let uploaded = self
+                    let upload_name = self
                         .inner
                         .lock()
                         .await
                         .jobs
                         .iter()
-                        .find(|j| j.id == job.id)
+                        .find(|j| j.id == job.id && j.phase.as_deref() == Some("upload"))
                         .and_then(|j| j.file_name.clone());
-                    if let Some(name) = uploaded {
+                    if let Some(name) = upload_name {
                         self.cleanup_remote_partials(&job.remote, &name).await;
                     }
                     cleanup_cancelled_job_dir(&job_dir, config.keep_local);
@@ -3154,6 +3317,17 @@ impl JobManager {
         verify_remote_ready(&self.bin_dir, &job.remote).await?;
         let retained = job.file_name.as_ref().map(|name| job_dir.join(name)).filter(|p| p.is_file());
         let file_path = match retained { Some(path) => path, None => self.download_video(job, job_dir, &config.cookies_browser).await? };
+        let early_file_name = file_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "video.mp4".to_string());
+        if job.file_name.is_none() {
+            let mut state = self.inner.lock().await;
+            if let Some(entry) = state.jobs.iter_mut().find(|j| j.id == job.id && j.status != "cancelled") {
+                entry.file_name = Some(early_file_name.clone());
+            }
+            self.persist_locked(&state.jobs);
+        }
         let info = take_download_info(job_dir);
         let video_id = resolved_video_id(job, info.as_ref());
         if job.video_id.is_none() && video_id.is_some() {
@@ -3169,7 +3343,7 @@ impl JobManager {
         let mut reason = None;
         let mut source = None;
         if mode != SubtitleEmbedMode::Skip {
-            self.update_job(&job.id, None, None, Some(JobStage::Code("checking_sub_lang")), None, None).await;
+            self.enter_cloud_phase(&job.id, "subtitle", "2/3", JobStage::Code("checking_sub_lang")).await;
             let ffmpeg = find_binary("ffmpeg", &self.bin_dir);
             let cached_bundle = video_id
                 .as_deref()
@@ -3252,7 +3426,7 @@ impl JobManager {
                     }.to_string());
                     self.update_job(&job.id, None, None, Some(JobStage::Code("sub_skipped_same_lang")), None, None).await;
                 } else {
-                    self.update_job(&job.id, None, Some(0), Some(JobStage::Code("embedding_subs")), None, None).await;
+                    self.update_job(&job.id, None, Some(0), Some(JobStage::Code("sub_preparing")), None, None).await;
                     let mux_res = match &video_id {
                         Some(vid) => {
                             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TranslateEvent>();
@@ -3261,13 +3435,16 @@ impl JobManager {
                             let result = loop {
                                 tokio::select! {
                                     Some(event) = rx.recv() => {
-                                        self.update_job(&job.id, None, Some(event.progress.min(99)), None, None, None).await;
+                                        self.update_cloud_subtitle_progress(&job.id, &event).await;
                                     }
                                     result = &mut pipeline => break result,
                                 }
                             };
                             match result {
-                                Ok(bundle) => write_and_mux_bundle(ffmpeg.as_deref(), job_dir, &file_path, &bundle).await,
+                                Ok(bundle) => {
+                                    self.update_job(&job.id, None, Some(99), Some(JobStage::Code("embedding_subs")), None, None).await;
+                                    write_and_mux_bundle(ffmpeg.as_deref(), job_dir, &file_path, &bundle).await
+                                }
                                 Err(err) => Err(err),
                             }
                         }
@@ -3290,17 +3467,14 @@ impl JobManager {
             self.persist_locked(&state.jobs);
         }
 
-        let file_name = file_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "video.mp4".to_string());
-
+        let upload_step = if mode == SubtitleEmbedMode::Skip { "2/2" } else { "3/3" };
+        self.enter_cloud_phase(&job.id, "upload", upload_step, JobStage::Code("uploading")).await;
         self.update_job(
             &job.id,
             Some("uploading"),
             Some(0),
             Some(JobStage::Code("uploading")),
-            Some(file_name),
+            Some(early_file_name),
             None,
         )
         .await;

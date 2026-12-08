@@ -228,8 +228,8 @@ function monotonicCloudPct(job, info) {
     return info.pct;
   }
   const prev = cloudPhaseHighWater.get(job.id);
-  const pct = prev && prev.phase === info.phase ? Math.max(prev.pct, info.pct) : info.pct;
-  cloudPhaseHighWater.set(job.id, { phase: info.phase, pct });
+  const pct = prev && prev.stepNum === info.stepNum ? Math.max(prev.pct, info.pct) : info.pct;
+  cloudPhaseHighWater.set(job.id, { stepNum: info.stepNum, pct });
   return pct;
 }
 
@@ -1190,10 +1190,78 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
     `;
   }
 
+  const renderCloudStepsHtml = (segments = [], totalSteps = 2) => {
+    const stateClsMap = {
+      active: 'is-active',
+      retrying: 'is-active',
+      done: 'is-done',
+      skipped: 'is-skipped',
+      warn: 'is-warn',
+      error: 'is-err',
+    };
+    const phaseFillMap = {
+      download: 'phase-dl',
+      subtitle: 'phase-sub',
+      upload: 'phase-ul',
+    };
+    const cols = segments.map((seg) => {
+      const colStateCls = stateClsMap[seg.state] || '';
+      let fillCls = '';
+      if (seg.state === 'done') fillCls = 'phase-done';
+      else if (seg.state === 'skipped') fillCls = 'phase-skipped';
+      else if (seg.state === 'warn') fillCls = 'phase-warn';
+      else if (seg.state === 'error') fillCls = 'phase-err';
+      else if (seg.state === 'cancelled') fillCls = 'phase-cancel';
+      else if (seg.state === 'active' || seg.state === 'retrying') {
+        fillCls = `${phaseFillMap[seg.id] || 'phase-dl'} active`;
+      }
+      const widthPct = seg.state === 'pending' ? 0 : Math.max(0, Math.min(100, Number(seg.pct) || 0));
+      return `
+        <div class="cloud-step-col ${colStateCls}">
+          <div class="cloud-step-label">
+            <span class="cloud-step-name">${escapeHtml(seg.label)}</span>
+            <span class="cloud-step-badge">${escapeHtml(seg.badge)}</span>
+          </div>
+          <div class="cloud-bar-seg"><div class="cloud-bar-fill ${fillCls}" style="width:${widthPct}%"></div></div>
+        </div>
+      `;
+    });
+    return `<div class="cloud-steps${totalSteps === 3 ? ' steps-3' : ''}">${cols.join('')}</div>`;
+  };
+
+  const renderCloudDotsHtml = (segments = []) => {
+    const dots = segments.map((seg) => {
+      if (seg.state === 'done') return '<span class="cloud-dot dot-done"></span>';
+      if (seg.state === 'skipped') return '<span class="cloud-dot dot-skip"></span>';
+      if (seg.state === 'warn') return '<span class="cloud-dot dot-warn"></span>';
+      if (seg.state === 'error') return '<span class="cloud-dot dot-err"></span>';
+      if (seg.state === 'active' || seg.state === 'retrying') {
+        const activeCls = seg.id === 'upload' ? 'dot-ul' : seg.id === 'subtitle' ? 'dot-sub' : 'dot-dl';
+        return `<span class="cloud-dot ${activeCls} active"></span>`;
+      }
+      return '<span class="cloud-dot dot-idle"></span>';
+    });
+    return `<span class="cloud-dots">${dots.join('')}</span>`;
+  };
+
   if (isError) {
     const isUploadErr = info.errorPhase === 'upload';
-    const errPill = isUploadErr ? 'Lỗi upload · Bước 2/2' : 'Lỗi tải · Bước 1/2';
-    const errPrefix = isUploadErr ? 'Đã tải xong ✓ · ' : '';
+    const isSubErr = info.errorPhase === 'subtitle';
+    const errPill = isUploadErr
+      ? `Lỗi upload · ${info.stepLabel}`
+      : isSubErr
+        ? `Lỗi phụ đề · ${info.stepLabel}`
+        : `Lỗi tải · ${info.stepLabel}`;
+    const decision = String(job.subtitleDecision || '').toLowerCase();
+    let errPrefix = '';
+    if (isSubErr) {
+      errPrefix = 'Đã tải xong ✓ · ';
+    } else if (isUploadErr) {
+      if (info.totalSteps === 2) errPrefix = 'Đã tải xong ✓ · ';
+      else if (decision === 'skipped_same_lang') errPrefix = 'Tải ✓ · Bỏ qua sub · ';
+      else if (decision === 'embed_failed' || decision === 'failed_fallback') errPrefix = 'Tải ✓ · Lỗi gắn sub (MP4 gốc) · ';
+      else errPrefix = 'Tải ✓ · Phụ đề ✓ · ';
+    }
     const errDetail = escapeHtml(retryErrors.get(job.id) || job.error || 'Thất bại');
     const timeSuffix = relTime ? ` · ${escapeHtml(relTime)}` : '';
     return `
@@ -1208,6 +1276,7 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
             ${renderCloudMoreMenu(job, isMoreOpen)}
           </div>
         </div>
+        ${renderCloudStepsHtml(info.segments, info.totalSteps)}
         <div class="cloud-meta cloud-meta-err">${errPrefix}${errDetail}${timeSuffix}</div>
       </div>
     `;
@@ -1215,6 +1284,9 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
 
   if (isCancelled) {
     const timeSuffix = relTime ? ` · ${escapeHtml(relTime)}` : '';
+    const phaseName = info.phase === 'upload' ? 'Upload' : info.phase === 'subtitle' ? 'Phụ đề' : 'Tải';
+    const showPct = info.phase !== 'subtitle' || info.subtitleHasPct;
+    const pctSuffix = showPct ? ` · ${pct}%` : '';
     return `
       <div class="job-item cloud-card cloud-cancelled">
         <div class="job-top">
@@ -1227,7 +1299,8 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
             ${renderCloudMoreMenu(job, isMoreOpen)}
           </div>
         </div>
-        <div class="cloud-meta">Đã dừng ở ${info.stepLabel} · ${pct}%${timeSuffix}</div>
+        ${renderCloudStepsHtml(info.segments, info.totalSteps)}
+        <div class="cloud-meta">Đã dừng ở ${info.stepLabel} (${phaseName})${pctSuffix}${timeSuffix}</div>
       </div>
     `;
   }
@@ -1247,30 +1320,37 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
     `;
   }
 
-  // Active 2-phase card (downloading | uploading | retrying)
+  // Active 2- or 3-phase card (download | merging | subtitle | upload | retrying)
   const isUpload = info.phase === 'upload';
+  const isSubtitle = info.phase === 'subtitle';
+  const isMerging = info.phase === 'merging';
   const cardCls = info.retrying
     ? 'cloud-retrying'
     : isUpload
       ? 'cloud-phase-upload'
-      : 'cloud-phase-download';
+      : isSubtitle
+        ? 'cloud-phase-subtitle'
+        : 'cloud-phase-download';
   const pillCls = info.retrying
     ? 'cloud-pill-retry'
     : isUpload
       ? 'cloud-pill-ul'
-      : 'cloud-pill-dl';
-  const pillText = info.phase === 'subtitle' || info.phase === 'merging'
-    ? TranslateQueue.translateStageText(job)
-    : info.retrying
+      : isSubtitle
+        ? 'cloud-pill-sub'
+        : 'cloud-pill-dl';
+  const pillText = info.retrying
     ? `Đang thử lại… · ${info.stepLabel}`
     : isUpload
-      ? 'Đang upload · Bước 2/2'
-      : 'Đang tải · Bước 1/2';
+      ? `Đang upload · ${info.stepLabel}`
+      : isSubtitle
+        ? `Phụ đề · ${info.stepLabel}`
+        : isMerging
+          ? `Đang ghép · ${info.stepLabel}`
+          : `Đang tải · ${info.stepLabel}`;
 
-  const dotsHtml = isUpload
-    ? '<span class="cloud-dots"><span class="cloud-dot dot-done"></span><span class="cloud-dot dot-ul active"></span></span>'
-    : '<span class="cloud-dots"><span class="cloud-dot dot-dl active"></span><span class="cloud-dot dot-idle"></span></span>';
+  const dotsHtml = renderCloudDotsHtml(info.segments);
 
+  let metaCls = '';
   let metaText = '';
   if (info.retrying) {
     const rawStage = String(job.stageText || '').trim();
@@ -1279,22 +1359,62 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
       ? `Kết nối tạm ngắt, đang nối lại (giữ ${pct}%, không lùi %)`
       : `${escapeHtml(rawStage)} (giữ ${pct}%, không lùi %)`;
   } else if (isUpload) {
-    metaText = `Đã tải xong ✓ → Đang đẩy lên Drive${job.remote ? ` · ${escapeHtml(job.remote)}` : ''}`;
+    const decision = String(job.subtitleDecision || '').toLowerCase();
+    const remoteSuffix = job.remote ? ` · ${escapeHtml(job.remote)}` : '';
+    if (info.totalSteps === 2) {
+      metaText = `Đã tải xong ✓ → Đang đẩy lên Drive${remoteSuffix}`;
+    } else if (decision === 'skipped_same_lang') {
+      const langTxt = job.detectedAudioLang ? ` (${escapeHtml(formatAudioLangLabel(job.detectedAudioLang))})` : '';
+      metaText = `Tải ✓ · Bỏ qua phụ đề${langTxt} → Đang đẩy lên Drive${remoteSuffix}`;
+    } else if (decision === 'embed_failed' || decision === 'failed_fallback') {
+      metaCls = 'cloud-meta-warn';
+      const cleanReason = sanitizeSubtitleReason(job.subtitleReason || '');
+      const shortErr = cleanReason.match(/\(([^)]+)\)/)?.[1];
+      metaText = `⚠ Chưa gắn được sub${shortErr ? ` (${escapeHtml(shortErr)})` : ''} → Đang upload MP4 gốc`;
+    } else {
+      metaText = `Tải ✓ · Phụ đề ✓ → Đang đẩy lên Drive${remoteSuffix}`;
+    }
+  } else if (isSubtitle) {
+    const remoteSuffix = job.remote ? ` · ${escapeHtml(job.remote)}` : '';
+    const batchMatch = String(job.stageText || '').match(/(?:batch|chunk|đoạn|segment|cue|bước)\s*(\d+)\s*\/\s*(\d+)/i);
+    if (info.subtitleSubStage === 'checking') {
+      metaText = 'Đã tải xong ✓ → Đang kiểm tra softsub, hardsub & âm thanh…';
+    } else if (info.subtitleSubStage === 'ocr') {
+      metaText = `Đã tải xong ✓ → Đang quét OCR chữ trên khung hình…${remoteSuffix}`;
+    } else if (info.subtitleSubStage === 'whisper') {
+      metaText = `Đã tải xong ✓ → Đang nhận diện giọng nói (Whisper)…${remoteSuffix}`;
+    } else if (info.subtitleSubStage === 'translating') {
+      const batchNote = batchMatch ? ` (đoạn ${batchMatch[1]}/${batchMatch[2]})` : '';
+      metaText = `Đã tải xong ✓ → Đang dịch phụ đề${batchNote}…${remoteSuffix}`;
+    } else if (info.subtitleSubStage === 'muxing') {
+      metaText = 'Đã tải xong ✓ → Đang gắn track phụ đề vào file MP4…';
+    } else {
+      metaText = `Đã tải xong ✓ → Đang chuẩn bị phụ đề…${remoteSuffix}`;
+    }
   } else {
     metaText = [job.quality, job.remote].filter(Boolean).map(escapeHtml).join(' · ') || 'Đang tải video…';
   }
 
-  const seg1Html = isUpload
-    ? '<div class="cloud-bar-seg"><div class="cloud-bar-fill phase-done" style="width:100%"></div></div>'
-    : `<div class="cloud-bar-seg"><div class="cloud-bar-fill phase-dl active" style="width:${pct}%"></div></div>`;
-  const seg2Html = isUpload
-    ? `<div class="cloud-bar-seg"><div class="cloud-bar-fill phase-ul active" style="width:${pct}%"></div></div>`
-    : '<div class="cloud-bar-seg"><div class="cloud-bar-fill" style="width:0%"></div></div>';
-
-  const leftStat = info.phase === 'merging' ? 'Đã tải xong · Đang ghép video và âm thanh' : info.phase === 'subtitle' ? `Đã tải video · Đang xử lý phụ đề${job.stageCode === 'embedding_subs' ? ` · ${Math.min(99, Math.max(0, Number(job.progress) || 0))}%` : ''}` : job.sizeText
-    ? `${info.stepLabel} · ${escapeHtml(job.sizeText)} · ${/\/\s*~/.test(job.sizeText) ? '~' : ''}${pct}%`
-    : `${info.stepLabel} · ${pct}%`;
-  const rightStat = !['subtitle', 'merging'].includes(info.phase)
+  let leftStat = '';
+  if (isMerging) {
+    leftStat = `${info.stepLabel} · Đang ghép video & âm thanh…`;
+  } else if (isSubtitle) {
+    const subLabels = {
+      checking: 'Đang kiểm tra ngôn ngữ phụ đề…',
+      preparing: 'Chuẩn bị phụ đề',
+      ocr: 'Nhận diện OCR',
+      whisper: 'Nhận diện giọng nói',
+      translating: 'Dịch AI',
+      muxing: 'Đang gắn phụ đề vào video…',
+    };
+    const subLbl = subLabels[info.subtitleSubStage] || 'Đang xử lý phụ đề';
+    leftStat = info.subtitleHasPct ? `${info.stepLabel} · ${subLbl} · ${pct}%` : `${info.stepLabel} · ${subLbl}`;
+  } else {
+    leftStat = job.sizeText
+      ? `${info.stepLabel} · ${escapeHtml(job.sizeText)} · ${/\/\s*~/.test(job.sizeText) ? '~' : ''}${pct}%`
+      : `${info.stepLabel} · ${pct}%`;
+  }
+  const rightStat = !isSubtitle && !isMerging
     ? [job.speedText, job.etaText && `ETA ${job.etaText}`].filter(Boolean).map(escapeHtml).join(' · ')
     : '';
   const sizeWarning = (job.isEstimatedSize === true || /\/\s*~/.test(job.sizeText || '')) && Number.isFinite(job.phaseTotalBytes) && job.phaseTotalBytes > 5_000_000_000
@@ -1310,9 +1430,9 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
         </div>
         <button class="btn-ghost btn-xs" type="button" data-cancel="${escapeHtml(job.id)}">Huỷ</button>
       </div>
-      <div class="cloud-meta">${dotsHtml}<span>${metaText}</span></div>
+      <div class="cloud-meta${metaCls ? ` ${metaCls}` : ''}">${dotsHtml}<span>${metaText}</span></div>
       ${sizeWarning}
-      <div class="cloud-bars">${seg1Html}${seg2Html}</div>
+      ${renderCloudStepsHtml(info.segments, info.totalSteps)}
       <div class="job-stats">
         <span class="cloud-stat-left">${leftStat}</span>
         <span>${rightStat}</span>

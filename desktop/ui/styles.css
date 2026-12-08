@@ -3731,6 +3731,11 @@ body {
   border-color: rgba(59, 130, 246, 0.48);
 }
 
+.cloud-card.cloud-phase-subtitle {
+  border-color: rgba(168, 85, 247, 0.52);
+  box-shadow: inset 0 0 0 1px rgba(168, 85, 247, 0.08);
+}
+
 .cloud-card.cloud-phase-upload {
   border-color: rgba(245, 158, 11, 0.48);
 }
@@ -3790,6 +3795,12 @@ body {
   background: rgba(59, 130, 246, 0.16);
   color: #60a5fa;
   border: 1px solid rgba(59, 130, 246, 0.35);
+}
+
+.cloud-pill-sub {
+  background: rgba(168, 85, 247, 0.18);
+  color: #c084fc;
+  border: 1px solid rgba(168, 85, 247, 0.4);
 }
 
 .cloud-pill-ul {
@@ -3861,6 +3872,10 @@ body {
   color: #fca5a5;
 }
 
+.cloud-meta-warn {
+  color: #fcd34d;
+}
+
 .cloud-dots {
   display: inline-flex;
   align-items: center;
@@ -3880,6 +3895,11 @@ body {
   box-shadow: 0 0 6px rgba(59, 130, 246, 0.7);
 }
 
+.cloud-dot.dot-sub.active {
+  background: #a855f7;
+  box-shadow: 0 0 6px rgba(168, 85, 247, 0.75);
+}
+
 .cloud-dot.dot-ul.active {
   background: #f59e0b;
   box-shadow: 0 0 6px rgba(245, 158, 11, 0.7);
@@ -3887,6 +3907,109 @@ body {
 
 .cloud-dot.dot-done {
   background: #22c55e;
+}
+
+.cloud-dot.dot-skip {
+  background: #64748b;
+}
+
+.cloud-dot.dot-warn {
+  background: #f59e0b;
+}
+
+.cloud-dot.dot-err {
+  background: #ef4444;
+}
+
+.cloud-steps {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.cloud-steps.steps-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.cloud-step-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px 7px 5px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.024);
+  border: 1px solid rgba(255, 255, 255, 0.045);
+}
+
+.cloud-step-col.is-active {
+  background: rgba(255, 255, 255, 0.045);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.cloud-step-col.is-done {
+  border-color: rgba(34, 197, 94, 0.18);
+}
+
+.cloud-step-col.is-skipped {
+  background: rgba(148, 163, 184, 0.04);
+  border-color: rgba(148, 163, 184, 0.16);
+}
+
+.cloud-step-col.is-warn {
+  background: rgba(245, 158, 11, 0.05);
+  border-color: rgba(239, 68, 68, 0.24);
+}
+
+.cloud-step-col.is-err {
+  background: rgba(239, 68, 68, 0.06);
+  border-color: rgba(239, 68, 68, 0.28);
+}
+
+.cloud-step-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 10px;
+  line-height: 1.25;
+  color: #7c8596;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.cloud-step-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cloud-step-badge {
+  flex-shrink: 0;
+  font-weight: 600;
+}
+
+.cloud-step-col.is-active .cloud-step-label {
+  color: #e6e8ec;
+  font-weight: 600;
+}
+
+.cloud-step-col.is-done .cloud-step-label {
+  color: #86efac;
+}
+
+.cloud-step-col.is-skipped .cloud-step-label {
+  color: #94a3b8;
+}
+
+.cloud-step-col.is-warn .cloud-step-label {
+  color: #fca5a5;
+}
+
+.cloud-step-col.is-err .cloud-step-label {
+  color: #fca5a5;
+  font-weight: 600;
 }
 
 .cloud-bars {
@@ -3913,12 +4036,54 @@ body {
   background: #3b82f6;
 }
 
+.cloud-bar-fill.phase-dl.active {
+  background: linear-gradient(90deg, #2563eb 0%, #60a5fa 45%, #93c5fd 50%, #60a5fa 55%, #2563eb 100%);
+  background-size: 200% 100%;
+  animation: barFlow 1.2s linear infinite;
+}
+
+.cloud-bar-fill.phase-sub {
+  background: #a855f7;
+}
+
+.cloud-bar-fill.phase-sub.active {
+  background: linear-gradient(90deg, #7e22ce 0%, #c084fc 45%, #f3e8ff 50%, #c084fc 55%, #7e22ce 100%);
+  background-size: 200% 100%;
+  animation: barFlow 1.2s linear infinite;
+}
+
 .cloud-bar-fill.phase-ul {
   background: #f59e0b;
 }
 
+.cloud-bar-fill.phase-ul.active {
+  background: linear-gradient(90deg, #d97706 0%, #fbbf24 45%, #fef3c7 50%, #fbbf24 55%, #d97706 100%);
+  background-size: 200% 100%;
+  animation: barFlow 1.2s linear infinite;
+}
+
 .cloud-bar-fill.phase-done {
   background: #22c55e;
+}
+
+.cloud-bar-fill.phase-skipped {
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(148, 163, 184, 0.32) 0 5px,
+    rgba(148, 163, 184, 0.12) 5px 10px
+  );
+}
+
+.cloud-bar-fill.phase-warn {
+  background: linear-gradient(90deg, #ef4444, #f59e0b);
+}
+
+.cloud-bar-fill.phase-err {
+  background: #ef4444;
+}
+
+.cloud-bar-fill.phase-cancel {
+  background: #64748b;
 }
 
 .cloud-card .job-stats {
@@ -5733,6 +5898,31 @@ body {
   .cloud-done-row > .export-dropdown,
   .cloud-done-row > .icon-more-btn {
     margin-left: auto;
+  }
+  .cloud-head-main {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .cloud-head-main .job-title-text {
+    flex: 1 1 100%;
+  }
+  .cloud-card .cloud-meta {
+    white-space: normal;
+    line-height: 1.38;
+    align-items: flex-start;
+  }
+  .cloud-card .cloud-dots {
+    margin-top: 4px;
+  }
+  .cloud-steps.steps-3 {
+    gap: 5px;
+  }
+  .cloud-step-col {
+    padding: 4px 5px;
+  }
+  .cloud-step-label {
+    font-size: 9.5px;
+    gap: 3px;
   }
 }
 
