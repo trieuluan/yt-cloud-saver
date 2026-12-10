@@ -2,10 +2,14 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
-## [Unreleased]
+## [1.4.7] - 2026-12-11
 
 ### Changed
 - **Subtitle mode:** Removed Auto mode (hardsub/audio probe). Save to Cloud now asks "Tải + dịch tạo sub" or "Chỉ tải mp4", with an opt-out ("Không hỏi lại") that remembers the last choice. Old `auto` configs and jobs migrate to "Chỉ tải mp4".
+- **Collab channel folders:** Collab videos no longer land in the Drive root. Channel name is read from yt-dlp (fallback "Unknown channel"), mapped by `channel_id` to a folder in `channel_folders.json`, and the extension sends `channelId`.
+
+### Fixed
+- **Drive upload stuck at 99%:** Uploads get a watchdog; when rclone stalls it is killed and retried once, with a clear error if it still fails. Logged as `stall-killed`.
 
 ## [1.4.6] - 2026-12-08
 
