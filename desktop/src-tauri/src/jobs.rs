@@ -1105,6 +1105,112 @@ mod retry_tests {
         assert_eq!(m.get("test").await.unwrap().error_phase.as_deref(), Some(expected));
         fs::remove_dir_all(&m.data_dir).unwrap();
     }
+    // ---- YTCL-129: upload stall watchdog e2e with a fake rclone (unix only) ----
+    #[cfg(unix)]
+    struct Upload { m: Arc<JobManager>, job: Job, file: PathBuf, dest: PathBuf, fake_dir: PathBuf }
+    #[cfg(unix)]
+    impl Upload {
+        fn calls(&self) -> String { fs::read_to_string(self.fake_dir.join("calls.log")).unwrap_or_default() }
+        fn count(&self, prefix: &str) -> usize { self.calls().lines().filter(|l| l.starts_with(prefix)).count() }
+        fn pid_alive(&self, n: usize) -> bool {
+            let pid = fs::read_to_string(self.fake_dir.join(format!("pid.{n}"))).unwrap();
+            std::process::Command::new("kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap().success()
+        }
+    }
+    #[cfg(unix)]
+    async fn upload_setup(mode: &str, stall_ms: u64) -> Upload {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ytcs-up-{}", Uuid::new_v4()));
+        let bin = dir.join("bin");
+        let dest = dir.join("remote");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let fake = bin.join("rclone");
+        fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/src/test_fixtures/fake_rclone.sh"), &fake).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(bin.join("mode"), mode).unwrap();
+        let file = dir.join("video.mp4");
+        fs::write(&file, vec![7u8; 100]).unwrap();
+        let mut m = JobManager::new(dir.clone(), bin.clone());
+        {
+            let mm = Arc::get_mut(&mut m).unwrap();
+            mm.stall_limit = std::time::Duration::from_millis(stall_ms);
+            mm.exit_grace = std::time::Duration::from_secs(2);
+        }
+        let mut job = fixture();
+        job.remote = dest.to_string_lossy().into_owned();
+        m.inner.lock().await.jobs.push(job.clone());
+        phase(&m, "uploading", 0).await;
+        Upload { m, job, file, dest, fake_dir: bin }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_e2e_normal_completes_without_watchdog() {
+        let u = upload_setup("ok", 5000).await;
+        u.m.upload_to_cloud(&u.job, &u.file).await.unwrap();
+        assert_eq!(u.count("copy "), 1);
+        assert_eq!(u.count("uploaded "), 1);
+        assert!(u.dest.join("video.mp4").is_file());
+        assert!(!u.pid_alive(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_e2e_slow_with_progress_is_not_killed() {
+        // ~2.1s total, 1s idle limit: gaps are 0.3s so the watchdog must stay quiet.
+        let u = upload_setup("slow", 1500).await;
+        let t = std::time::Instant::now();
+        u.m.upload_to_cloud(&u.job, &u.file).await.unwrap();
+        assert!(t.elapsed() > std::time::Duration::from_millis(1500));
+        assert_eq!(u.count("copy "), 1, "no retry expected");
+        assert_eq!(u.count("uploaded "), 1);
+        assert!(!u.calls().contains("delete"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_e2e_hang_at_99_kills_retries_once_without_duplicate() {
+        let u = upload_setup("hang_first", 1500).await;
+        let t = std::time::Instant::now();
+        u.m.upload_to_cloud(&u.job, &u.file).await.unwrap();
+        let elapsed = t.elapsed();
+        // (1) watchdog fired at ~limit, not earlier, not much later
+        assert!(elapsed >= std::time::Duration::from_millis(1500), "fired early: {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(8), "fired late: {elapsed:?}");
+        // (2) hung process killed, no orphan
+        assert!(!u.pid_alive(1), "hung rclone still alive");
+        // (4) exactly one retry, stale .partial swept, single final file, one real upload
+        assert_eq!(u.count("copy "), 2);
+        assert_eq!(u.count("uploaded "), 1);
+        assert!(u.calls().contains("delete") && u.calls().contains(".partial"));
+        let names: Vec<_> = fs::read_dir(&u.dest).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["video.mp4".to_string()]);
+        // both calls targeted the same destination
+        let dests: HashSet<_> = u.calls().lines().filter(|l| l.starts_with("copy ")).map(|l| l.split(' ').nth(2).unwrap().to_string()).collect();
+        assert_eq!(dests.len(), 1);
+        // retry was logged for next-time diagnosis
+        let log = fs::read_to_string(u.m.data_dir.join("rclone-retry.log")).unwrap();
+        assert!(log.contains("stall-killed") && log.contains("stall-auto-retry"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_e2e_persistent_hang_errors_with_clear_message() {
+        let u = upload_setup("hang_always", 1500).await;
+        let err = u.m.upload_to_cloud(&u.job, &u.file).await.unwrap_err();
+        assert!(err.starts_with(UPLOAD_STALL_PREFIX), "{err}");
+        assert!(err.contains("no progress") && err.contains("killed"), "{err}");
+        assert_eq!(u.count("copy "), 2, "exactly one retry, then give up; calls={:?} err={err}", u.calls());
+        assert!(!u.pid_alive(1) && !u.pid_alive(2), "orphan rclone");
+        // job surfaces the error (same call run_job makes on Err)
+        u.m.update_job("test", Some("error"), None, Some(JobStage::Code("failed")), None, Some(err.clone())).await;
+        let job = u.m.get("test").await.unwrap();
+        assert_eq!(job.status, "error");
+        assert_eq!(job.error_phase.as_deref(), Some("upload"));
+        assert_eq!(job.error.as_deref(), Some(err.as_str()));
+    }
+
     #[tokio::test] async fn cloud_error_phase_download() { failure("downloading", "download").await; }
     #[tokio::test] async fn cloud_error_phase_upload() { failure("uploading", "upload").await; }
     #[tokio::test] async fn cloud_retry_keeps_percent() {
@@ -1846,6 +1952,20 @@ mod retry_tests {
     }
 
     #[test]
+    fn stall_watch_tracks_byte_advance_only() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let lim = Duration::from_secs(600);
+        let mut w = StallWatch::new(t0);
+        w.observe(100, t0 + Duration::from_secs(300));
+        assert!(!w.stalled(t0 + Duration::from_secs(800), lim));
+        w.observe(100, t0 + Duration::from_secs(850)); // same bytes: no reset
+        assert!(w.stalled(t0 + Duration::from_secs(900), lim));
+        w.observe(101, t0 + Duration::from_secs(900));
+        assert!(!w.stalled(t0 + Duration::from_secs(901), lim));
+    }
+
+    #[test]
     fn rclone_text_stats_are_supported_as_fallback() {
         assert_eq!(
             parse_rclone_progress("INFO: Transferred: 25.00 MiB / 100.00 MiB, 25%, 10.00 MiB/s, ETA 8s"),
@@ -2211,6 +2331,31 @@ impl UploadProgress {
     }
 }
 
+/// Detects an rclone upload that stopped advancing (stuck at 99%: Drive finalize/hash, dead socket).
+/// Idle = no new bytes transferred; stats lines with unchanged bytes do not count as progress.
+pub(crate) struct StallWatch {
+    last_bytes: u64,
+    since: std::time::Instant,
+}
+
+pub(crate) const UPLOAD_STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+pub(crate) const UPLOAD_STALL_PREFIX: &str = "Upload stalled";
+
+impl StallWatch {
+    pub(crate) fn new(now: std::time::Instant) -> Self {
+        Self { last_bytes: 0, since: now }
+    }
+    pub(crate) fn observe(&mut self, bytes: u64, now: std::time::Instant) {
+        if bytes > self.last_bytes {
+            self.last_bytes = bytes;
+            self.since = now;
+        }
+    }
+    pub(crate) fn stalled(&self, now: std::time::Instant, limit: std::time::Duration) -> bool {
+        now.saturating_duration_since(self.since) >= limit
+    }
+}
+
 fn parse_rclone_progress(line: &str) -> Option<(u64, u64, Option<String>)> {
     if let Some(stats) = parse_rclone_json_stats(line) {
         return Some(stats);
@@ -2350,6 +2495,10 @@ pub struct JobManager {
     data_dir: PathBuf,
     bin_dir: PathBuf,
     inner: Mutex<InnerState>,
+    /// Idle limit for rclone upload; overridable in tests.
+    stall_limit: std::time::Duration,
+    /// Max wait for rclone to exit after stderr closes.
+    exit_grace: std::time::Duration,
 }
 
 impl JobManager {
@@ -2359,6 +2508,8 @@ impl JobManager {
         Arc::new(Self {
             data_dir,
             bin_dir,
+            stall_limit: UPLOAD_STALL_LIMIT,
+            exit_grace: std::time::Duration::from_secs(120),
             inner: Mutex::new(InnerState {
                 jobs,
                 cancels: HashMap::new(),
@@ -3692,7 +3843,22 @@ impl JobManager {
         }
     }
 
+    /// One automatic retry on stall. `rclone copy` skips a destination file that already matches
+    /// (size+modtime), and stale `.partial` files are swept first, so a retry cannot duplicate.
     async fn upload_to_cloud(&self, job: &Job, file_path: &Path) -> Result<(), String> {
+        match self.upload_once(job, file_path).await {
+            Err(e) if e.starts_with(UPLOAD_STALL_PREFIX) => {
+                self.append_upload_retry_log(job, "stall-auto-retry").await;
+                if let Some(name) = file_path.file_name().and_then(|n| n.to_str()) {
+                    self.cleanup_remote_partials(&job.remote, name).await;
+                }
+                self.upload_once(job, file_path).await
+            }
+            r => r,
+        }
+    }
+
+    async fn upload_once(&self, job: &Job, file_path: &Path) -> Result<(), String> {
         let rclone = find_binary("rclone", &self.bin_dir)
             .ok_or_else(|| "rclone is not installed".to_string())?;
         let total_bytes = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
@@ -3730,18 +3896,42 @@ impl JobManager {
             .map_err(|e| format!("Failed to start rclone: {e}"))?;
 
         let mut stderr_tail = String::new();
+        let mut stalled = false;
         if let Some(stderr) = child.stderr.take() {
             let mut lines = BufReader::new(stderr).lines();
             let mut progress = UploadProgress::new(total_bytes);
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut watch = StallWatch::new(std::time::Instant::now());
+            let tick = (self.stall_limit / 4).clamp(std::time::Duration::from_millis(50), std::time::Duration::from_secs(5));
+            loop {
+                let line = match tokio::time::timeout(tick, lines.next_line()).await {
+                    Ok(Ok(Some(line))) => line,
+                    Ok(_) => break,
+                    Err(_) => {
+                        if watch.stalled(std::time::Instant::now(), self.stall_limit) {
+                            stalled = true;
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 stderr_tail.push_str(&line);
                 stderr_tail.push('\n');
                 if let Some(event) = self.mark_upload_retry(&job.id, &line).await {
                     self.append_upload_retry_log(job, event).await;
                 }
                 if stderr_tail.len() > 2000 {
-                    let start = stderr_tail.len() - 1500;
+                    let mut start = stderr_tail.len() - 1500;
+                    while !stderr_tail.is_char_boundary(start) {
+                        start += 1;
+                    }
                     stderr_tail = stderr_tail[start..].to_string();
+                }
+                if let Some((transferred, _, _)) = parse_rclone_progress(&line) {
+                    watch.observe(transferred, std::time::Instant::now());
+                }
+                if watch.stalled(std::time::Instant::now(), self.stall_limit) {
+                    stalled = true;
+                    break;
                 }
                 if let Some((pct, size_part, speed_part)) = progress.observe(&line) {
                     self.update_job(
@@ -3765,10 +3955,24 @@ impl JobManager {
             }
         }
 
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| format!("rclone failed: {e}"))?;
+        if stalled {
+            let _ = child.kill().await;
+            self.append_upload_retry_log(job, &format!("stall-killed bytes_total={total_bytes} tail={}", stderr_tail.trim().replace('\n', " | "))).await;
+            return Err(format!(
+                "{UPLOAD_STALL_PREFIX}: no progress for {:.1}s (rclone killed). Retry the job.",
+                self.stall_limit.as_secs_f32()
+            ));
+        }
+
+        // stderr closed but process may linger (finalize hang): bounded wait, then kill.
+        let status = match tokio::time::timeout(self.exit_grace, child.wait()).await {
+            Ok(r) => r.map_err(|e| format!("rclone failed: {e}"))?,
+            Err(_) => {
+                let _ = child.kill().await;
+                self.append_upload_retry_log(job, "exit-hang-killed").await;
+                return Err(format!("{UPLOAD_STALL_PREFIX}: rclone did not exit after output closed (killed)."));
+            }
+        };
 
         if !status.success() {
             return Err(if stderr_tail.trim().is_empty() {
