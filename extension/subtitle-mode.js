@@ -1,48 +1,45 @@
 (() => {
-  const VALID_MODES = ['auto', 'always', 'skip'];
+  const VALID_MODES = ['always', 'skip'];
 
   const MODE_META = {
-    auto: {
-      value: 'auto',
-      label: 'Tự động',
-      actionLabel: 'Lưu + Tự động dịch sub',
-      icon: '✨',
-      desc: 'Bỏ qua nếu video đã trùng ngôn ngữ đích (không có hardsub ngoại ngữ).',
-    },
     always: {
       value: 'always',
-      label: 'Luôn gắn',
-      actionLabel: 'Lưu + Luôn dịch & gắn sub',
+      label: 'Tải + dịch tạo sub',
+      actionLabel: 'Tải + dịch tạo sub',
       icon: '📝',
       desc: 'Luôn dịch/OCR và gắn track phụ đề .srt vào MP4.',
     },
     skip: {
       value: 'skip',
-      label: 'Chỉ MP4',
-      actionLabel: 'Chỉ lưu MP4 gốc (Nhanh)',
+      label: 'Chỉ tải mp4',
+      actionLabel: 'Chỉ tải mp4',
       icon: '⏭',
       desc: 'Tải & lưu thẳng MP4 gốc, không kiểm tra hay dịch phụ đề.',
     },
   };
 
-  function normalizeSubtitleMode(mode, fallback = 'auto') {
+  function normalizeSubtitleMode(mode, fallback = 'skip') {
     const m = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
     return VALID_MODES.includes(m) ? m : fallback;
   }
 
+  // Legacy 'auto' (old configs) normalizes to 'skip'.
   function resolveDefaultModeFromConfig(configResponse) {
     const cfg = configResponse?.config || configResponse || {};
     if (typeof cfg.subtitleMode === 'string') {
-      return normalizeSubtitleMode(cfg.subtitleMode, 'auto');
+      return normalizeSubtitleMode(cfg.subtitleMode, 'skip');
     }
-    if (typeof cfg.embedSubtitles === 'boolean') {
-      return cfg.embedSubtitles ? 'auto' : 'skip';
-    }
-    return 'auto';
+    return 'skip';
   }
 
-  function createModeController(initialDefault = 'auto') {
-    let defaultMode = normalizeSubtitleMode(initialDefault, 'auto');
+  // Ask chooser on Save unless user opted out. Default true.
+  function resolveAskFromConfig(configResponse) {
+    const cfg = configResponse?.config || configResponse || {};
+    return cfg.askSubtitleMode !== false;
+  }
+
+  function createModeController(initialDefault = 'skip') {
+    let defaultMode = normalizeSubtitleMode(initialDefault, 'skip');
     let overrideMode = null;
     let currentVideoId = null;
 
@@ -51,7 +48,7 @@
         return defaultMode;
       },
       setDefaultMode(mode) {
-        defaultMode = normalizeSubtitleMode(mode, 'auto');
+        defaultMode = normalizeSubtitleMode(mode, 'skip');
         return defaultMode;
       },
       getActiveMode() {
@@ -102,15 +99,6 @@
         buttonText: 'Gắn sub anyway',
       };
     }
-    if (job.subtitleDecision === 'uncertain_embedded') {
-      return {
-        kind: 'uncertain',
-        tagText: 'Đã gắn sub',
-        message: job.subtitleReason || 'Không chắc ngôn ngữ → Đã dịch & gắn sub',
-        showAttachAnyway: false,
-        buttonText: '',
-      };
-    }
     if (job.subtitleDecision === 'embed_failed' || job.subtitleDecision === 'failed_fallback') {
       return {
         kind: 'error-warn',
@@ -128,6 +116,7 @@
     MODE_META,
     normalizeSubtitleMode,
     resolveDefaultModeFromConfig,
+    resolveAskFromConfig,
     createModeController,
     getDecisionChipInfo,
   };

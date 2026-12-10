@@ -158,7 +158,7 @@ const vieneuMsg = document.getElementById('vieneuMsg');
 const quickSubtitleModeSelect = document.getElementById('quickSubtitleModeSelect');
 const aiSettingsMsg = document.getElementById('aiSettingsMsg');
 
-let defaultSubtitleMode = 'auto';
+let defaultSubtitleMode = 'skip';
 let quickSubOverridden = false;
 
 let latestServerHost = '127.0.0.1';
@@ -1129,9 +1129,6 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
     const reasonText = sanitizeSubtitleReason(job.subtitleReason);
     const isSkippedSameLang = decision === 'skipped_same_lang';
     const isEmbedFailed = decision === 'embed_failed' || decision === 'failed_fallback';
-    const isUncertainFallback =
-      decision === 'uncertain_embedded' ||
-      (decision === 'embedded' && /không chắc|tin cậy.*thấp|low confidence/i.test(reasonText));
 
     let decisionPillHtml = '';
     let decisionRowHtml = '';
@@ -1155,16 +1152,6 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
         <div class="cloud-sub-decision">
           <span class="cloud-sub-reason">${escapeHtml(displayReason)}</span>
           <button type="button" class="btn-ghost-xs" data-override-sub="${escapeHtml(job.id)}">↻ Thử gắn lại sub</button>
-        </div>
-      `;
-    } else if (isUncertainFallback) {
-      const displayReason =
-        reasonText || 'Độ tin cậy nhận diện thấp · Đã dịch & gắn sub an toàn';
-      decisionPillHtml = '<span class="cloud-pill cloud-pill-warn">⚠ Không chắc → vẫn gắn</span>';
-      decisionRowHtml = `
-        <div class="cloud-sub-decision">
-          <span class="cloud-sub-reason">${escapeHtml(displayReason)}</span>
-          <span class="cloud-sub-track-ok">Track: AI Sub</span>
         </div>
       `;
     }
@@ -1476,7 +1463,7 @@ async function confirmOverrideSubtitles(job) {
     <div class="subtitle-delete-body">
       <p class="subtitle-delete-video" title="${escapeHtml(videoTitle)}">${escapeHtml(videoTitle)}</p>
       <div class="subtitle-delete-info">
-        Hệ thống sẽ chạy lại job ở chế độ <strong>Luôn gắn</strong> (dùng lại file video local nếu còn, không thì tải lại) và <strong>sẽ tốn Gemini</strong> để dịch/OCR phụ đề.
+        Hệ thống sẽ chạy lại job ở chế độ <strong>Tải + dịch tạo sub</strong> (dùng lại file video local nếu còn, không thì tải lại) và <strong>sẽ tốn Gemini</strong> để dịch/OCR phụ đề.
       </div>
     </div>
     <div class="subtitle-delete-actions">
@@ -2632,7 +2619,7 @@ async function loadState() {
       latestServerPort = Number(data.config.port) || 47392;
       latestMaxSubtitleBackups = Number(data.config.maxSubtitleBackups ?? 3) || 3;
       syncBackupLimitSegment(latestMaxSubtitleBackups);
-      defaultSubtitleMode = data.config.subtitleMode || 'auto';
+      defaultSubtitleMode = data.config.subtitleMode === 'always' ? 'always' : 'skip';
       if (quickSubtitleModeSelect && !quickSubOverridden && document.activeElement !== quickSubtitleModeSelect) {
         quickSubtitleModeSelect.value = defaultSubtitleMode;
       }

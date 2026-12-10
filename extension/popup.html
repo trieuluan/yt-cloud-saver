@@ -256,12 +256,15 @@
           <label class="field grow">
             <span>MP4 Subtitles</span>
             <select id="popupSubtitleModeSelect">
-              <option value="auto">✨ Auto (Smart)</option>
-              <option value="always">📝 Always embed</option>
-              <option value="skip">⏭ Off (MP4 only)</option>
+              <option value="always">📝 Tải + dịch tạo sub</option>
+              <option value="skip">⏭ Chỉ tải mp4</option>
             </select>
           </label>
         </div>
+        <label class="checkbox-row">
+          <input id="popupAskSubtitleMode" type="checkbox" checked />
+          <span>Hỏi mỗi lần bấm Save to Cloud</span>
+        </label>
         <label class="field">
           <span>Local Server</span>
           <input id="serverUrlInput" type="text" placeholder="http://127.0.0.1:4873" />

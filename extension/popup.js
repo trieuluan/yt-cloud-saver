@@ -72,6 +72,7 @@ const groupByChannelInput = document.getElementById('groupByChannelInput');
 const pathPreview = document.getElementById('pathPreview');
 const qualitySelect = document.getElementById('qualitySelect');
 const popupSubtitleModeSelect = document.getElementById('popupSubtitleModeSelect');
+const popupAskSubtitleMode = document.getElementById('popupAskSubtitleMode');
 const serverUrlInput = document.getElementById('serverUrlInput');
 const settingsMsg = document.getElementById('settingsMsg');
 const jobsList = document.getElementById('jobsList');
@@ -528,6 +529,7 @@ async function persistCloudSettings() {
         groupByChannel: groupByChannelInput.checked,
         quality: qualitySelect.value,
         ...(popupSubtitleModeSelect ? { subtitleMode: popupSubtitleModeSelect.value } : {}),
+        ...(popupAskSubtitleMode ? { askSubtitleMode: popupAskSubtitleMode.checked } : {}),
       },
     });
     settingsMsg.textContent = '✓ Auto-saved';
@@ -554,7 +556,10 @@ async function loadState() {
 
     if (health.config) {
       const srvSubMode =
-        health.config.subtitleMode || (health.config.embedSubtitles === false ? 'skip' : 'auto');
+        health.config.subtitleMode === 'always' ? 'always' : 'skip';
+      if (popupAskSubtitleMode && document.activeElement !== popupAskSubtitleMode) {
+        popupAskSubtitleMode.checked = health.config.askSubtitleMode !== false;
+      }
       if (popupSubtitleModeSelect && document.activeElement !== popupSubtitleModeSelect) {
         popupSubtitleModeSelect.value = srvSubMode;
       }
@@ -815,6 +820,7 @@ groupByChannelInput.addEventListener('change', () => {
 });
 qualitySelect.addEventListener('change', persistCloudSettings);
 popupSubtitleModeSelect?.addEventListener('change', persistCloudSettings);
+popupAskSubtitleMode?.addEventListener('change', persistCloudSettings);
 serverUrlInput.addEventListener('change', persistCloudSettings);
 
 jobsList.addEventListener('click', async (e) => {

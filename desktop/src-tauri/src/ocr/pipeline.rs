@@ -17,7 +17,6 @@ pub struct OcrVideoSession {
     /// `(start_sec, len_sec)` — Segment 0 is a fast 180s (3-min) opening chunk on long videos!
     pub segments: Vec<(f64, f64)>,
     pub duration_ms: Option<u64>,
-    pub probe_has_foreign_text: bool,
     pub probe_has_target_hardsub: bool,
 }
 
@@ -1100,9 +1099,9 @@ where
 
     let _ = fs::remove_dir_all(&probe_dir);
 
-    let (locked_roi, engine_name, probe_has_foreign_text, probe_has_target_hardsub) =
+    let (locked_roi, engine_name, probe_has_target_hardsub) =
         match probe_res {
-            (Some(roi), eng, foreign, target_hard) => (roi, eng, foreign, target_hard),
+            (Some(roi), eng, _foreign, target_hard) => (roi, eng, target_hard),
             (None, eng, _, _) => {
                 if !force_ocr && config.ocr_mode != "ocr_only" {
                     if local_video.is_none() {
@@ -1128,7 +1127,6 @@ where
                     },
                     eng,
                     false,
-                    false,
                 )
             }
         };
@@ -1140,60 +1138,8 @@ where
         locked_roi,
         segments: build_segment_plan(dur_sec),
         duration_ms: (duration_ms > 0).then_some(duration_ms),
-        probe_has_foreign_text,
         probe_has_target_hardsub,
     }))
-}
-
-/// Probe a local video. Returns (foreign, target); errors indicate uncertainty.
-pub async fn probe_hardsub<F>(
-    data_dir: &Path,
-    bin_dir: &Path,
-    config: &AppConfig,
-    video_path: &Path,
-    tmp_dir: &Path,
-    on_event: &F,
-) -> Result<(bool, bool), String>
-where
-    F: Fn(crate::translate::TranslateEvent),
-{
-    if config.ocr_mode == "off" {
-        return Err("OCR probe disabled by ocr_mode".to_string());
-    }
-    let mut probe_config = config.clone();
-    probe_config.ocr_mode = "auto".to_string();
-    let session = prepare_video_ocr_session_inner(
-        data_dir,
-        bin_dir,
-        &probe_config,
-        "",
-        "",
-        tmp_dir,
-        false,
-        on_event,
-        Some(video_path),
-    )
-    .await?;
-    Ok(session.map_or((false, false), |s| {
-        (s.probe_has_foreign_text, s.probe_has_target_hardsub)
-    }))
-}
-
-#[cfg(test)]
-pub async fn has_foreign_hardsub<F>(
-    data_dir: &Path,
-    bin_dir: &Path,
-    config: &AppConfig,
-    video_path: &Path,
-    tmp_dir: &Path,
-    on_event: &F,
-) -> Result<bool, String>
-where
-    F: Fn(crate::translate::TranslateEvent),
-{
-    let (foreign, target) =
-        probe_hardsub(data_dir, bin_dir, config, video_path, tmp_dir, on_event).await?;
-    Ok(foreign && !target)
 }
 
 /// Scans a single `(seg_start_sec, seg_len_sec)` slice using a SINGLE-PASS `ffmpeg` decode
@@ -1512,21 +1458,6 @@ mod tests {
                 assert!((pair[1] - pair[0] - step).abs() < duration * 1e-12);
             }
         }
-    }
-
-    #[tokio::test]
-    async fn foreign_hardsub_probe_respects_ocr_off() {
-        let config = AppConfig {
-            ocr_mode: "off".into(),
-            ..Default::default()
-        };
-        let missing = Path::new("/nonexistent/ocr-probe-test");
-        let result = has_foreign_hardsub(missing, missing, &config, missing, missing, &|_| {
-            panic!("disabled OCR must not emit probe events");
-        })
-        .await;
-        assert_eq!(result, Err("OCR probe disabled by ocr_mode".to_string()));
-        assert_eq!(config.ocr_mode, "off");
     }
 
     #[test]

@@ -2,6 +2,11 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Subtitle mode:** Removed Auto mode (hardsub/audio probe). Save to Cloud now asks "Tải + dịch tạo sub" or "Chỉ tải mp4", with an opt-out ("Không hỏi lại") that remembers the last choice. Old `auto` configs and jobs migrate to "Chỉ tải mp4".
+
 ## [1.4.6] - 2026-12-08
 
 ### Added

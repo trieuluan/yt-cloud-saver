@@ -116,15 +116,15 @@ assert.equal(TranslateQueue.cloudPhaseInfo({ ...mergingJob, stageCode: 'download
 assert.equal(TranslateQueue.translateStageText(mergingJob), 'Đang ghép video & âm thanh…');
 assert.equal(TranslateQueue.cloudPhaseInfo({ ...mergingJob, status: 'uploading' }).phase, 'upload');
 
-// merging stays in Step 1/3 under auto/always subtitle mode
-const autoMerging = job({ kind: 'cloud', subtitleMode: 'auto', status: 'downloading', phase: 'download', step: '1/3', phaseProgress: 99, stageCode: 'merging', stageText: '' });
-assert.equal(TranslateQueue.cloudPhaseInfo(autoMerging).phase, 'merging');
-assert.equal(TranslateQueue.cloudPhaseInfo(autoMerging).stepNum, 1);
-assert.equal(TranslateQueue.cloudPhaseInfo(autoMerging).stepLabel, 'Bước 1/3');
+// merging stays in Step 1/3 under always subtitle mode
+const alwaysMerging = job({ kind: 'cloud', subtitleMode: 'always', status: 'downloading', phase: 'download', step: '1/3', phaseProgress: 99, stageCode: 'merging', stageText: '' });
+assert.equal(TranslateQueue.cloudPhaseInfo(alwaysMerging).phase, 'merging');
+assert.equal(TranslateQueue.cloudPhaseInfo(alwaysMerging).stepNum, 1);
+assert.equal(TranslateQueue.cloudPhaseInfo(alwaysMerging).stepLabel, 'Bước 1/3');
 
 // Subtitle processing happens after download (Bước 2/3) and before upload (Bước 3/3).
 for (const stageCode of ['checking_sub_lang', 'sub_preparing', 'sub_ocr', 'sub_whisper', 'sub_translating', 'embedding_subs']) {
-  const cloudJob = job({ kind: 'cloud', subtitleMode: 'auto', status: 'downloading', phase: 'subtitle', step: '2/3', phaseProgress: 42, stageCode, stageText: '' });
+  const cloudJob = job({ kind: 'cloud', subtitleMode: 'always', status: 'downloading', phase: 'subtitle', step: '2/3', phaseProgress: 42, stageCode, stageText: '' });
   const info = TranslateQueue.cloudPhaseInfo(cloudJob);
   assert.equal(info.phase, 'subtitle');
   assert.equal(info.stepNum, 2);
@@ -133,7 +133,7 @@ for (const stageCode of ['checking_sub_lang', 'sub_preparing', 'sub_ocr', 'sub_w
   assert.ok(TranslateQueue.translateStageText(cloudJob));
 }
 
-// U2: cloudPhaseInfo — legacy (no subtitleMode) & skip (2-phase) vs auto/always (3-phase)
+// U2: cloudPhaseInfo — legacy (no subtitleMode) & skip (2-phase) vs always (3-phase)
 const assertCorePhase = (actual, expected) => {
   for (const [k, v] of Object.entries(expected)) assert.equal(actual[k], v);
 };
@@ -171,9 +171,9 @@ assertCorePhase(
   { phase: 'download', stepNum: 1, totalSteps: 2, stepLabel: 'Bước 1/2', pct: 100, retrying: false, errorPhase: 'download' },
 );
 
-// 3-step auto/always: skipped_same_lang and embed_failed segments during upload, errorPhase: 'subtitle', cancelled
+// 3-step always: skipped_same_lang and embed_failed segments during upload, errorPhase: 'subtitle', cancelled
 const ulSkipped = TranslateQueue.cloudPhaseInfo(
-  job({ kind: 'cloud', subtitleMode: 'auto', status: 'uploading', phase: 'upload', step: '3/3', phaseProgress: 58, subtitleDecision: 'skipped_same_lang' }),
+  job({ kind: 'cloud', subtitleMode: 'always', status: 'uploading', phase: 'upload', step: '3/3', phaseProgress: 58, subtitleDecision: 'skipped_same_lang' }),
 );
 assert.equal(ulSkipped.stepNum, 3);
 assert.equal(ulSkipped.stepLabel, 'Bước 3/3');
@@ -183,12 +183,12 @@ assert.equal(ulSkipped.segments[1].state, 'skipped');
 assert.equal(ulSkipped.segments[2].state, 'active');
 
 const ulWarn = TranslateQueue.cloudPhaseInfo(
-  job({ kind: 'cloud', subtitleMode: 'auto', status: 'uploading', phase: 'upload', step: '3/3', phaseProgress: 34, subtitleDecision: 'embed_failed' }),
+  job({ kind: 'cloud', subtitleMode: 'always', status: 'uploading', phase: 'upload', step: '3/3', phaseProgress: 34, subtitleDecision: 'embed_failed' }),
 );
 assert.equal(ulWarn.segments[1].state, 'warn');
 
 const subErr = TranslateQueue.cloudPhaseInfo(
-  job({ kind: 'cloud', subtitleMode: 'auto', status: 'error', phase: 'subtitle', errorPhase: 'subtitle', stageCode: 'sub_translating', phaseProgress: 42 }),
+  job({ kind: 'cloud', subtitleMode: 'always', status: 'error', phase: 'subtitle', errorPhase: 'subtitle', stageCode: 'sub_translating', phaseProgress: 42 }),
 );
 assertCorePhase(subErr, { phase: 'subtitle', stepNum: 2, totalSteps: 3, stepLabel: 'Bước 2/3', pct: 42, errorPhase: 'subtitle' });
 assert.equal(subErr.segments[0].state, 'done');
@@ -221,3 +221,6 @@ assert.deepEqual(
   TranslateQueue.tierJobs(fifoJobs, 'oldest').queuedAndError.map((j) => j.id),
   ['e1', 'q3', 'q4', 'q5'],
 );
+
+// Legacy persisted 'auto' jobs: infer steps from subtitle signal (no crash, no forced mode)
+assert.equal(TranslateQueue.cloudPhaseInfo(job({ kind: 'cloud', subtitleMode: 'auto', status: 'uploading', phase: 'upload', step: '2/2', phaseProgress: 10 })).stepLabel, 'Bước 2/2');

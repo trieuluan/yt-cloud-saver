@@ -4025,7 +4025,7 @@ where
                 return Ok(bundle_out);
             }
             Ok(None) => {
-                // Auto mode found no hardsub -> proceed to Auto CC (if !prefer_whisper) or Whisper
+                // OCR found no hardsub -> proceed to Auto CC (if !prefer_whisper) or Whisper
             }
             Err(err) => {
                 if !should_fallback_after_ocr_error(&err, translation_failed, force_ocr, config) {

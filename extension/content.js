@@ -6,37 +6,30 @@
   const ACTIVE_STATUSES = new Set(['queued', 'downloading', 'uploading']);
   const SUBTITLE_API = globalThis.YTCS_SUBTITLE_MODE || {};
   const modeCtrl = SUBTITLE_API.createModeController
-    ? SUBTITLE_API.createModeController('auto')
+    ? SUBTITLE_API.createModeController('skip')
     : {
-        getDefaultMode: () => 'auto',
-        setDefaultMode: () => 'auto',
-        getActiveMode: () => 'auto',
+        getDefaultMode: () => 'skip',
+        setDefaultMode: () => 'skip',
+        getActiveMode: () => 'skip',
         hasUserOverride: () => false,
-        selectMode: () => 'auto',
+        selectMode: () => 'skip',
         resetOverride: () => {},
-        onVideoChange: () => 'auto',
+        onVideoChange: () => 'skip',
         buildSavePayload: (p) => ({ ...p }),
         consumeForSave: (p) => ({ ...p }),
       };
   const MODE_META = SUBTITLE_API.MODE_META || {
-    auto: {
-      value: 'auto',
-      label: 'Tự động',
-      actionLabel: 'Lưu + Tự động dịch sub',
-      icon: '✨',
-      desc: 'Bỏ qua nếu video đã trùng ngôn ngữ đích (không có hardsub ngoại ngữ).',
-    },
     always: {
       value: 'always',
-      label: 'Luôn gắn',
-      actionLabel: 'Lưu + Luôn dịch & gắn sub',
+      label: 'Tải + dịch tạo sub',
+      actionLabel: 'Tải + dịch tạo sub',
       icon: '📝',
       desc: 'Luôn dịch/OCR và gắn track phụ đề .srt vào MP4.',
     },
     skip: {
       value: 'skip',
-      label: 'Chỉ MP4',
-      actionLabel: 'Chỉ lưu MP4 gốc (Nhanh)',
+      label: 'Chỉ tải mp4',
+      actionLabel: 'Chỉ tải mp4',
       icon: '⏭',
       desc: 'Tải & lưu thẳng MP4 gốc, không kiểm tra hay dịch phụ đề.',
     },
@@ -216,6 +209,7 @@
   const PLAYER_BAR_HOST_ID = 'ytcs-player-bar-host';
   let saveMenuEl = null;
   let menuModeSectionEl = null;
+  let askMode = true;
   let menuDoneSectionEl = null;
   let menuCacheBannerEl = null;
   let menuAttachAnywayEl = null;
@@ -308,6 +302,8 @@
         d === 'embed_failed' || d === 'failed_fallback' ? '↻ Thử gắn lại sub' : '↻ Gắn sub anyway';
     }
     renderModeMenuOptions();
+    const askOffEl = saveMenuEl.querySelector('[data-ask-off]');
+    if (askOffEl) askOffEl.checked = !askMode;
     saveMenuEl.classList.add('open');
     if (caretEl) caretEl.setAttribute('aria-expanded', 'true');
     positionSaveMenu();
@@ -334,15 +330,16 @@
       }
       const nextDefault = SUBTITLE_API.resolveDefaultModeFromConfig
         ? SUBTITLE_API.resolveDefaultModeFromConfig(res)
-        : 'auto';
+        : 'skip';
       modeCtrl.setDefaultMode(nextDefault);
+      askMode = SUBTITLE_API.resolveAskFromConfig ? SUBTITLE_API.resolveAskFromConfig(res) : true;
       renderModeMenuOptions();
       updateSubButtons();
       if (!currentJob || (!ACTIVE_STATUSES.has(currentJob.status) && currentJob.status !== 'done')) {
         renderJobState(currentJob);
       }
     } catch {
-      // Desktop offline or unreachable — keep fallback "auto"
+      // Desktop offline or unreachable — keep fallback "skip"
     }
   }
 
@@ -664,6 +661,10 @@
           background: rgba(22, 163, 74, 0.12);
           color: #15803d;
         }
+        .menu-ask-off {
+          display: flex; align-items: center; gap: 6px;
+          padding: 8px 10px 4px; font-size: 12px; cursor: pointer;
+        }
         .menu-foot-note {
           margin-top: 2px;
           padding: 5px 8px 2px;
@@ -738,11 +739,6 @@
         .ext-decision-chip.visible {
           display: inline-flex;
         }
-        .ext-decision-chip[data-kind="uncertain"] {
-          background: rgba(245, 158, 11, 0.12);
-          border-color: rgba(245, 158, 11, 0.32);
-          color: #fde68a;
-        }
         .ext-decision-chip[data-kind="error-warn"] {
           background: rgba(239, 68, 68, 0.14);
           border-color: rgba(239, 68, 68, 0.38);
@@ -752,11 +748,6 @@
           background: #f3f4f6;
           border-color: #d1d5db;
           color: #374151;
-        }
-        :host(.light) .ext-decision-chip[data-kind="uncertain"] {
-          background: rgba(245, 158, 11, 0.12);
-          border-color: rgba(245, 158, 11, 0.4);
-          color: #92400e;
         }
         :host(.light) .ext-decision-chip[data-kind="error-warn"] {
           background: rgba(220, 38, 38, 0.1);
@@ -792,7 +783,7 @@
               <path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/>
             </svg>
             <span class="label">Save to Cloud</span>
-            <span class="mode-tag">Tự động</span>
+            <span class="mode-tag">Chỉ tải mp4</span>
           </button>
           <button type="button" class="split-caret" aria-label="Chọn chế độ gắn phụ đề" aria-expanded="false" aria-haspopup="menu">▾</button>
           <span class="progress"></span>
@@ -801,40 +792,22 @@
           <div class="menu-section menu-mode-section">
             <div class="menu-head">
               <span>Phụ đề khi lưu MP4</span>
-              <span>Bấm là lưu ngay ⚡</span>
+              <span>Chọn là tải ngay ⚡</span>
             </div>
             <div class="menu-cache-banner" hidden>⚡ Đã có sẵn bản dịch AI CC — gắn thẳng vào MP4 (0s)</div>
-            <div class="mode-opt-row selected" data-mode-row="auto">
-              <button type="button" class="mode-opt" data-mode="auto" role="menuitemradio" aria-checked="true">
-                <div class="mode-opt-title">${MODE_META.auto.icon} ${MODE_META.auto.actionLabel || MODE_META.auto.label}</div>
-                <div class="mode-opt-desc">${MODE_META.auto.desc}</div>
-              </button>
-              <div class="mode-opt-side">
-                <span class="badge-default">Mặc định ✓</span>
-                <button type="button" class="btn-pin-default" data-set-default="auto" hidden>Đặt mặc định</button>
-              </div>
-            </div>
             <div class="mode-opt-row" data-mode-row="always">
               <button type="button" class="mode-opt" data-mode="always" role="menuitemradio" aria-checked="false">
                 <div class="mode-opt-title">${MODE_META.always.icon} ${MODE_META.always.actionLabel || MODE_META.always.label}</div>
                 <div class="mode-opt-desc">${MODE_META.always.desc}</div>
               </button>
-              <div class="mode-opt-side">
-                <span class="badge-default" hidden>Mặc định ✓</span>
-                <button type="button" class="btn-pin-default" data-set-default="always">Đặt mặc định</button>
-              </div>
             </div>
             <div class="mode-opt-row" data-mode-row="skip">
               <button type="button" class="mode-opt" data-mode="skip" role="menuitemradio" aria-checked="false">
                 <div class="mode-opt-title">${MODE_META.skip.icon} ${MODE_META.skip.actionLabel || MODE_META.skip.label}</div>
                 <div class="mode-opt-desc">${MODE_META.skip.desc}</div>
               </button>
-              <div class="mode-opt-side">
-                <span class="badge-default" hidden>Mặc định ✓</span>
-                <button type="button" class="btn-pin-default" data-set-default="skip">Đặt mặc định</button>
-              </div>
             </div>
-            <div class="menu-foot-note">Chọn dòng = lưu ngay video này · Bấm "Đặt mặc định" để nhớ cho các video sau.</div>
+            <label class="menu-ask-off"><input type="checkbox" data-ask-off /> Không hỏi lại (nhớ lựa chọn cuối)</label>
           </div>
           <div class="menu-section menu-done-section" hidden>
             <button type="button" class="menu-item" data-act="play" role="menuitem">▶ Play from Cloud</button>
@@ -886,29 +859,16 @@
     });
     saveMenuEl.addEventListener('click', async (e) => {
       e.stopPropagation();
-      const pinBtn = e.target.closest('[data-set-default]');
-      if (pinBtn) {
-        const nextDefault = pinBtn.dataset.setDefault;
-        if (!nextDefault) return;
-        pinBtn.disabled = true;
-        try {
-          await sendBg('SAVE_CONFIG', { payload: { subtitleMode: nextDefault } });
-          modeCtrl.setDefaultMode(nextDefault);
-          modeCtrl.resetOverride();
-          renderModeMenuOptions();
-          renderJobState(currentJob);
-        } catch {
-          // Server offline — keep current default
-        } finally {
-          pinBtn.disabled = false;
-        }
-        return;
-      }
       const modeOpt = e.target.closest('.mode-opt');
       if (modeOpt) {
         const chosenMode = modeOpt.dataset.mode;
         const videoId = getVideoId();
         if (videoId && chosenMode) {
+          const askOff = Boolean(saveMenuEl.querySelector('[data-ask-off]')?.checked);
+          askMode = !askOff;
+          modeCtrl.setDefaultMode(chosenMode);
+          // Remember last choice (+ opt-out of asking); best-effort.
+          sendBg('SAVE_CONFIG', { payload: { subtitleMode: chosenMode, askSubtitleMode: askMode } }).catch(() => {});
           await triggerSaveVideo(videoId, chosenMode);
         }
         return;
@@ -1082,7 +1042,7 @@
   function renderJobState(job) {
     if (!splitEl || !buttonEl || !labelEl || !progressEl) return;
     const activeMode = modeCtrl.getActiveMode();
-    const activeModeLabel = MODE_META[activeMode]?.label || 'Tự động';
+    const activeModeLabel = MODE_META[activeMode]?.label || 'Chỉ tải mp4';
 
     if (!job) {
       splitEl.dataset.state = 'idle';
@@ -1320,6 +1280,13 @@
         closeSaveMenu();
         if (willOpen) openSaveMenu(false);
       }
+      return;
+    }
+
+    if (askMode && saveMenuEl) {
+      const willOpen = !saveMenuEl.classList.contains('open');
+      closeSaveMenu();
+      if (willOpen) openSaveMenu(true);
       return;
     }
 

@@ -177,7 +177,7 @@ const TranslateQueue = (() => {
 
     const totalSteps = rawMode === 'skip'
       ? 2
-      : (rawMode === 'auto' || rawMode === 'always')
+      : rawMode === 'always'
         ? 3
         : (hasSubtitleSignal ? 3 : 2);
     const hasSubtitleStep = totalSteps === 3;

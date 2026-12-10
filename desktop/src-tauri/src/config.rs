@@ -64,9 +64,10 @@ fn default_ai_profiles() -> HashMap<String, AiProfile> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SubtitleEmbedMode {
-    #[default]
-    Auto,
     Always,
+    // ponytail: "auto" removed; old configs/jobs.json values map to Skip via alias.
+    #[default]
+    #[serde(alias = "auto")]
     Skip,
 }
 
@@ -142,6 +143,8 @@ pub struct AppConfig {
     pub embed_subtitles: bool,
     #[serde(default)]
     pub subtitle_mode: SubtitleEmbedMode,
+    #[serde(default = "default_true")]
+    pub ask_subtitle_mode: bool,
     #[serde(default = "default_tts_mode")]
     pub tts_mode: String,
     #[serde(default = "default_vieneu_model")]
@@ -268,8 +271,9 @@ impl Default for AppConfig {
             skip_music_whisper: true,
             yamnet_sensitivity: default_yamnet_sensitivity(),
             use_speaker_diarization: false,
-            embed_subtitles: true,
-            subtitle_mode: SubtitleEmbedMode::Auto,
+            embed_subtitles: false,
+            subtitle_mode: SubtitleEmbedMode::Skip,
+            ask_subtitle_mode: true,
             tts_mode: default_tts_mode(),
             vieneu_model: default_vieneu_model(),
             vieneu_voice: default_vieneu_voice(),
@@ -319,6 +323,7 @@ pub struct ConfigPatch {
     pub use_speaker_diarization: Option<bool>,
     pub embed_subtitles: Option<bool>,
     pub subtitle_mode: Option<SubtitleEmbedMode>,
+    pub ask_subtitle_mode: Option<bool>,
     pub tts_mode: Option<String>,
     pub vieneu_model: Option<String>,
     pub vieneu_voice: Option<String>,
@@ -387,19 +392,7 @@ fn hydrate_secrets(data_dir: &Path, cfg: &mut AppConfig) {
 pub fn load_config(data_dir: &Path) -> AppConfig {
     let path = config_path(data_dir);
     let mut cfg = if let Ok(raw) = fs::read_to_string(&path) {
-        let parsed = serde_json::from_str::<serde_json::Value>(&raw).and_then(|mut value| {
-            if let Some(obj) = value.as_object_mut() {
-                if !obj.contains_key("subtitleMode") {
-                    let mode = if obj.get("embedSubtitles") == Some(&serde_json::Value::Bool(false)) {
-                        "skip"
-                    } else {
-                        "auto"
-                    };
-                    obj.insert("subtitleMode".into(), mode.into());
-                }
-            }
-            serde_json::from_value::<AppConfig>(value)
-        });
+        let parsed = serde_json::from_str::<AppConfig>(&raw);
         parsed.unwrap_or_default()
     } else {
         AppConfig::default()
@@ -728,9 +721,12 @@ pub fn save_config(data_dir: &Path, patch: ConfigPatch) -> Result<AppConfig, Str
     if let Some(mode) = patch.subtitle_mode {
         cfg.subtitle_mode = mode;
     } else if let Some(embed) = patch.embed_subtitles {
-        cfg.subtitle_mode = if embed { SubtitleEmbedMode::Auto } else { SubtitleEmbedMode::Skip };
+        cfg.subtitle_mode = if embed { SubtitleEmbedMode::Always } else { SubtitleEmbedMode::Skip };
     }
     cfg.embed_subtitles = cfg.subtitle_mode != SubtitleEmbedMode::Skip;
+    if let Some(ask) = patch.ask_subtitle_mode {
+        cfg.ask_subtitle_mode = ask;
+    }
     if let Some(max_c) = patch.max_concurrent {
         cfg.max_concurrent = max_c.clamp(1, 4);
     }
@@ -757,8 +753,9 @@ mod subtitle_mode_tests {
         let path = config_path(&dir);
         let base = serde_json::to_value(AppConfig::default()).unwrap();
         for (legacy, mode, expected) in [
-            (None, None, SubtitleEmbedMode::Auto),
-            (Some(true), None, SubtitleEmbedMode::Auto),
+            (None, None, SubtitleEmbedMode::Skip),
+            (Some(true), None, SubtitleEmbedMode::Skip),
+            (None, Some("auto"), SubtitleEmbedMode::Skip),
             (Some(false), None, SubtitleEmbedMode::Skip),
             (Some(false), Some("always"), SubtitleEmbedMode::Always),
         ] {
@@ -772,11 +769,11 @@ mod subtitle_mode_tests {
             assert_eq!(load_config(&dir).subtitle_mode, expected);
         }
         for (patch, expected, embed) in [
-            (json!({"embedSubtitles": true}), SubtitleEmbedMode::Auto, true),
+            (json!({"embedSubtitles": true}), SubtitleEmbedMode::Always, true),
             (json!({"embedSubtitles": false}), SubtitleEmbedMode::Skip, false),
             (json!({"subtitleMode": "always", "embedSubtitles": false}), SubtitleEmbedMode::Always, true),
             (json!({"subtitleMode": "skip", "embedSubtitles": true}), SubtitleEmbedMode::Skip, false),
-            (json!({"subtitleMode": "auto"}), SubtitleEmbedMode::Auto, true),
+            (json!({"subtitleMode": "auto"}), SubtitleEmbedMode::Skip, false),
         ] {
             let cfg = save_config(&dir, serde_json::from_value(patch).unwrap()).unwrap();
             assert_eq!(cfg.subtitle_mode, expected);

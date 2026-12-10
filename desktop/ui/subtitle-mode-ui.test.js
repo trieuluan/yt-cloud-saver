@@ -52,14 +52,14 @@ test('cloud progress displays optional stats and warns only above 5 GB', () => {
 });
 
 test('cloud subtitle processing shows dedicated Bước 2/3, sub-stage, and actual progress', () => {
-  const checkingJob = { id: 'sub-chk', status: 'downloading', phase: 'subtitle', subtitleMode: 'auto', stageCode: 'checking_sub_lang', progress: 0, phaseProgress: 0 };
+  const checkingJob = { id: 'sub-chk', status: 'downloading', phase: 'subtitle', subtitleMode: 'always', stageCode: 'checking_sub_lang', progress: 0, phaseProgress: 0 };
   const checkingHtml = renderCloudJobCardHtml(checkingJob);
   assert.match(checkingHtml, /Phụ đề · Bước 2\/3/);
   assert.match(checkingHtml, /cloud-steps steps-3/);
   assert.match(checkingHtml, /Đang kiểm tra ngôn ngữ phụ đề/);
   assert.doesNotMatch(checkingHtml, /Bước 2\/3 · .* · \d+%/);
 
-  const trJob = { id: 'sub-tr', status: 'downloading', phase: 'subtitle', subtitleMode: 'auto', stageCode: 'sub_translating', stageText: 'Translating batch 4/6 (68%)', progress: 68, phaseProgress: 68 };
+  const trJob = { id: 'sub-tr', status: 'downloading', phase: 'subtitle', subtitleMode: 'always', stageCode: 'sub_translating', stageText: 'Translating batch 4/6 (68%)', progress: 68, phaseProgress: 68 };
   const trHtml = renderCloudJobCardHtml(trJob);
   assert.match(trHtml, /Phụ đề · Bước 2\/3/);
   assert.match(trHtml, /đoạn 4\/6/);
@@ -82,7 +82,7 @@ test('cloud card renders 2 segments for skip mode and 3 segments with skipped/wa
     id: 'ul-skip',
     status: 'uploading',
     phase: 'upload',
-    subtitleMode: 'auto',
+    subtitleMode: 'always',
     subtitleDecision: 'skipped_same_lang',
     detectedAudioLang: 'vi',
     progress: 58,
@@ -96,7 +96,7 @@ test('cloud card renders 2 segments for skip mode and 3 segments with skipped/wa
     id: 'ul-warn',
     status: 'uploading',
     phase: 'upload',
-    subtitleMode: 'auto',
+    subtitleMode: 'always',
     subtitleDecision: 'embed_failed',
     subtitleReason: 'Chưa gắn được sub (Gemini 429) · Đã lưu MP4 gốc',
     progress: 34,
@@ -108,7 +108,7 @@ test('cloud card renders 2 segments for skip mode and 3 segments with skipped/wa
   const errSubHtml = renderCloudJobCardHtml({
     id: 'err-sub',
     status: 'error',
-    subtitleMode: 'auto',
+    subtitleMode: 'always',
     phase: 'subtitle',
     errorPhase: 'subtitle',
     stageCode: 'sub_translating',
@@ -169,22 +169,6 @@ test('renderCloudJobCardHtml renders skipped_same_lang badge, dynamic audio lang
   assert.match(jaHtml, /Bỏ qua sub · Tiếng Nhật/);
 });
 
-test('renderCloudJobCardHtml renders uncertain_embedded warning badge without retry button', () => {
-  const html = renderCloudJobCardHtml({
-    id: 'job-warn-1',
-    status: 'done',
-    title: 'Vlog song ngữ',
-    subtitleDecision: 'uncertain_embedded',
-    subtitleReason: 'Độ tin cậy nhận diện thấp (58%) · Đã dịch & gắn sub an toàn',
-  });
-
-  assert.match(html, /cloud-pill-warn/);
-  assert.match(html, /Không chắc → vẫn gắn/);
-  assert.match(html, /Độ tin cậy nhận diện thấp \(58%\)/);
-  assert.match(html, /Track: AI Sub/);
-  assert.doesNotMatch(html, /data-override-sub/);
-});
-
 test('renderCloudJobCardHtml renders embed_failed error badge and retry button', () => {
   const html = renderCloudJobCardHtml({
     id: 'job-err-1',
@@ -236,7 +220,7 @@ test('Desktop HTML moves subtitle selector into quickSaveForm and removes card f
 
   const quickSaveSlice = sliceBetween(indexHtml, '<form id="quickSaveForm"', '</form>');
   assert.match(quickSaveSlice, /<select[^>]*id="quickSubtitleModeSelect"/);
-  assert.match(quickSaveSlice, /<option value="auto"/);
+  assert.doesNotMatch(quickSaveSlice, /<option value="auto"/);
   assert.match(quickSaveSlice, /<option value="always"/);
   assert.match(quickSaveSlice, /<option value="skip"/);
 });
@@ -248,4 +232,10 @@ test('Desktop persistSettings does not overwrite subtitleMode and quickSaveForm 
   const quickSubmitSlice = sliceBetween(appJs, "quickSaveForm.addEventListener('submit'", '\nbrowseBtn.addEventListener');
   assert.match(quickSubmitSlice, /subtitleMode:\s*chosenMode/);
   assert.match(quickSubmitSlice, /quickSubOverridden\s*=\s*false/);
+});
+
+test('app.js uses the new mode name (no legacy "Luôn gắn" / "Chỉ MP4" labels)', () => {
+  const src = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.doesNotMatch(src, /Luôn gắn|Chỉ MP4/);
+  assert.match(src, /Tải \+ dịch tạo sub/);
 });
