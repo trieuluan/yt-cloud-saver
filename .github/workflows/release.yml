@@ -48,8 +48,11 @@ jobs:
         run: |
           mkdir -p dist
           (cd extension && zip -r ../dist/yt-cloud-saver-extension.zip .)
-          gh release upload "${{ github.ref_name }}" dist/yt-cloud-saver-extension.zip --clobber
-          gh release edit "${{ github.ref_name }}" --draft=false
+          # ponytail: bash retry for transient GitHub API 5xx (v1.4.7 got HTTP 500 after write landed);
+          # widen to prepare-release only if that job ever flakes the same way
+          retry() { for i in 1 2 3 4 5; do "$@" && return 0; echo "retry $i: $*" >&2; sleep $((i * 5)); done; return 1; }
+          retry gh release upload "${{ github.ref_name }}" dist/yt-cloud-saver-extension.zip --clobber
+          retry gh release edit "${{ github.ref_name }}" --draft=false
 
   build-desktop:
     needs: prepare-release
