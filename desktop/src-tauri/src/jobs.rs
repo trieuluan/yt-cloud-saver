@@ -465,6 +465,8 @@ pub struct Job {
     pub video_id: Option<String>,
     pub title: String,
     pub channel_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
     pub timestamp: u64,
     pub quality: String,
     pub remote: String,
@@ -543,6 +545,9 @@ fn execution_config(job: &Job, current: &AppConfig) -> AppConfig {
 #[derive(Default, Deserialize)]
 struct DownloadInfo {
     id: Option<String>,
+    channel_id: Option<String>,
+    channel: Option<String>,
+    uploader: Option<String>,
     #[serde(default)]
     subtitles: Option<HashMap<String, serde_json::Value>>,
     duration: Option<f64>,
@@ -2088,6 +2093,9 @@ pub struct EnqueueRequest {
     pub video_id: Option<String>,
     pub title: Option<String>,
     pub channel_name: Option<String>,
+    /// YouTube channel ID (`UC...`): stable folder key. Absent in old clients.
+    #[serde(default)]
+    pub channel_id: Option<String>,
     pub timestamp: Option<u64>,
     pub quality: Option<String>,
     #[serde(default)]
@@ -2096,6 +2104,186 @@ pub struct EnqueueRequest {
 
 fn is_active(status: &str) -> bool {
     matches!(status, "queued" | "downloading" | "uploading")
+}
+
+const UNKNOWN_CHANNEL_FOLDER: &str = "Unknown channel";
+
+fn channel_map_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("channel_folders.json")
+}
+
+fn load_channel_map(data_dir: &Path) -> HashMap<String, String> {
+    fs::read(channel_map_path(data_dir))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Pick folder. Known `channel_id` -> remembered folder (survives renames). Else first usable
+/// candidate name (collab suffix stripped), remembered under `channel_id`. Else `Unknown channel`.
+/// Returns (folder, display name, map changed); folder `None` = nothing usable.
+fn pick_channel_folder(
+    map: &mut HashMap<String, String>,
+    channel_id: Option<&str>,
+    candidates: &[Option<&str>],
+) -> (Option<String>, Option<String>, bool) {
+    if let Some(folder) = channel_id.and_then(|i| map.get(i)).filter(|f| !f.is_empty()) {
+        return (Some(folder.clone()), None, false);
+    }
+    for c in candidates.iter().flatten() {
+        let name = normalize_channel_name(c);
+        let folder = sanitize_folder_name(&name);
+        if folder.is_empty() {
+            continue;
+        }
+        let dirty = channel_id.is_some_and(|i| map.insert(i.to_string(), folder.clone()).as_deref() != Some(&folder));
+        return (Some(folder), Some(name), dirty);
+    }
+    (None, None, false)
+}
+
+struct ChannelResolution {
+    remote: String,
+    /// Name to store on the job (None = keep as is).
+    name: Option<String>,
+    channel_id: Option<String>,
+    /// false => fell back to "Unknown channel".
+    known: bool,
+}
+
+/// Upload target. Grouping on => always a channel subfolder, never the root.
+/// Name sources: yt-dlp `channel` -> `uploader` -> extension name.
+fn resolve_job_channel(
+    data_dir: &Path,
+    base: &str,
+    group_by_channel: bool,
+    job_name: &str,
+    job_channel_id: Option<&str>,
+    info: Option<&DownloadInfo>,
+) -> ChannelResolution {
+    let channel_id = job_channel_id
+        .or_else(|| info.and_then(|i| i.channel_id.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if !group_by_channel {
+        return ChannelResolution { remote: join_remote(base, ""), name: None, channel_id, known: true };
+    }
+    let mut map = load_channel_map(data_dir);
+    let (folder, name, dirty) = pick_channel_folder(
+        &mut map,
+        channel_id.as_deref(),
+        &[
+            info.and_then(|i| i.channel.as_deref()),
+            info.and_then(|i| i.uploader.as_deref()),
+            Some(job_name),
+        ],
+    );
+    if dirty {
+        if let Ok(b) = serde_json::to_vec_pretty(&map) {
+            let _ = fs::write(channel_map_path(data_dir), b);
+        }
+    }
+    let known = folder.is_some();
+    let folder = folder.unwrap_or_else(|| UNKNOWN_CHANNEL_FOLDER.to_string());
+    ChannelResolution { remote: join_remote(base, &folder), name, channel_id, known }
+}
+
+/// Collab videos show "X và 5 người khác" / "X and 5 more": keep primary channel "X".
+/// ponytail: suffix match only (VN/EN); upgrade path = resolve via yt-dlp `channel_id`.
+fn normalize_channel_name(name: &str) -> String {
+    let t: Vec<&str> = name.split_whitespace().collect();
+    let low: Vec<String> = t.iter().map(|w| w.to_lowercase()).collect();
+    let is_n = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let n = t.len();
+    let mut keep = n;
+    if n >= 4
+        && low[n - 4] == "và"
+        && is_n(&low[n - 3])
+        && matches!(low[n - 2].as_str(), "người" | "kênh")
+        && low[n - 1] == "khác"
+    {
+        keep = n - 4;
+    } else if n >= 3
+        && matches!(low[n - 3].as_str(), "and" | "&")
+        && is_n(&low[n - 2])
+        && matches!(low[n - 1].as_str(), "more" | "others" | "other")
+    {
+        keep = n - 3;
+    }
+    if keep == 0 {
+        return name.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    t[..keep].join(" ")
+}
+
+#[cfg(test)]
+mod channel_name_tests {
+    use super::*;
+    use super::normalize_channel_name as nc;
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ytcs-chan-{}", Uuid::new_v4()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn info(j: &str) -> DownloadInfo { serde_json::from_str(j).unwrap() }
+    const BASE: &str = "gdrive:v/M";
+
+    #[test]
+    fn fallback_order_channel_uploader_ext_unknown() {
+        let d = tmp();
+        let r = |n: &str, i: Option<&DownloadInfo>| resolve_job_channel(&d, BASE, true, n, None, i).remote;
+        assert_eq!(r("Ext", Some(&info(r#"{"channel":"Ch","uploader":"Up"}"#))), "gdrive:v/M/Ch");
+        assert_eq!(r("Ext", Some(&info(r#"{"channel":"","uploader":"Up"}"#))), "gdrive:v/M/Up");
+        assert_eq!(r("Ext và 5 người khác", Some(&info("{}"))), "gdrive:v/M/Ext");
+        assert_eq!(r("Ext and 5 more", None), "gdrive:v/M/Ext");
+        assert_eq!(r("", None), "gdrive:v/M/Unknown channel");
+        assert_eq!(r("", Some(&info("{}"))), "gdrive:v/M/Unknown channel");
+        assert_eq!(resolve_job_channel(&d, BASE, false, "Ext", None, None).remote, BASE);
+        assert_eq!(resolve_job_channel(&d, "gdrive:", true, "", None, None).remote, "gdrive:Unknown channel");
+        assert!(!resolve_job_channel(&d, BASE, true, "", None, None).known);
+    }
+
+    #[test]
+    fn channel_id_pins_folder_across_renames_and_empty_names() {
+        let d = tmp();
+        let go = |n: &str, id: Option<&str>| resolve_job_channel(&d, BASE, true, n, id, None).remote;
+        assert_eq!(go("Old Name", Some("UC1")), "gdrive:v/M/Old Name");
+        assert_eq!(go("New Name", Some("UC1")), "gdrive:v/M/Old Name");
+        assert_eq!(go("", Some("UC1")), "gdrive:v/M/Old Name");
+        assert_eq!(go("Other", Some("UC2")), "gdrive:v/M/Other");
+        assert_eq!(load_channel_map(&d).get("UC1").map(String::as_str), Some("Old Name"));
+        // unknown name never poisons the map
+        assert_eq!(go("", Some("UC3")), "gdrive:v/M/Unknown channel");
+        assert!(!load_channel_map(&d).contains_key("UC3"));
+        assert_eq!(go("Real", Some("UC3")), "gdrive:v/M/Real");
+        // yt-dlp channel_id used when the job has none
+        let i = info(r#"{"channel":"Renamed","channel_id":"UC1"}"#);
+        let r = resolve_job_channel(&d, BASE, true, "", None, Some(&i));
+        assert_eq!(r.remote, "gdrive:v/M/Old Name");
+        assert_eq!(r.channel_id.as_deref(), Some("UC1"));
+    }
+
+    #[test]
+    fn real_collab_info_json_resolves_to_primary_channel() {
+        let d = tmp();
+        let i = info(r#"{"channel":"BẢO BẢO REVIEW","uploader":"BẢO BẢO REVIEW","channel_id":"UC9wTlUepcyQE_g4P6TYek6A"}"#);
+        let r = resolve_job_channel(&d, BASE, true, "", None, Some(&i));
+        assert_eq!(r.remote, "gdrive:v/M/BẢO BẢO REVIEW");
+        assert_eq!(r.name.as_deref(), Some("BẢO BẢO REVIEW"));
+        assert!(r.known);
+    }
+
+    #[test]
+    fn collab_suffix() {
+        assert_eq!(nc("BẢO BẢO REVIEW và 5 người khác"), "BẢO BẢO REVIEW");
+        assert_eq!(nc("X and 5 more"), "X");
+        assert_eq!(nc("X & 2 others"), "X");
+        assert_eq!(nc("Tom and 3 More"), "Tom");
+        assert_eq!(nc("  Plain  Name "), "Plain Name");
+        assert_eq!(nc("Rock and 5 Roll"), "Rock and 5 Roll");
+        assert_eq!(nc(""), "");
+    }
 }
 
 fn sanitize_folder_name(name: &str) -> String {
@@ -2736,13 +2924,12 @@ impl JobManager {
             }
         }
 
-        let channel_name = req.channel_name.unwrap_or_default();
-        let channel_folder = if config.group_by_channel {
-            sanitize_folder_name(&channel_name)
-        } else {
-            String::new()
-        };
-        let target_remote = join_remote(&config.rclone_remote, &channel_folder);
+        let channel_name = normalize_channel_name(&req.channel_name.unwrap_or_default());
+        let resolved = resolve_job_channel(
+            &self.data_dir, &config.rclone_remote, config.group_by_channel,
+            &channel_name, req.channel_id.as_deref(), None,
+        );
+        let target_remote = resolved.remote;
         let now = Utc::now().to_rfc3339();
 
         let job = Job {
@@ -2752,6 +2939,7 @@ impl JobManager {
             video_id: req.video_id,
             title: req.title.unwrap_or(req.url),
             channel_name,
+            channel_id: resolved.channel_id,
             timestamp: req.timestamp.unwrap_or(0),
             quality: req.quality.unwrap_or_else(|| config.quality.clone()),
             remote: target_remote,
@@ -2823,6 +3011,7 @@ impl JobManager {
             video_id: Some(video_id.clone()),
             title: if title.is_empty() { url.clone() } else { title.clone() },
             channel_name: String::new(),
+            channel_id: None,
             timestamp: 0,
             quality: config.target_lang.clone(),
             remote: config.ai_provider.clone(),
@@ -3188,6 +3377,7 @@ impl JobManager {
                 } else {
                     Some(old.channel_name)
                 },
+                channel_id: old.channel_id,
                 timestamp: Some(old.timestamp),
                 quality: Some(old.quality),
                 subtitle_mode: mode.or(old.subtitle_mode),
@@ -3454,16 +3644,17 @@ impl JobManager {
                 if err == "Cancelled" {
                     // ponytail: name comes from state; a job removed mid-run loses it and its
                     // dest `.partial` may stay — sweep by local file name if that ever leaks.
-                    let upload_name = self
+                    let upload = self
                         .inner
                         .lock()
                         .await
                         .jobs
                         .iter()
                         .find(|j| j.id == job.id && j.phase.as_deref() == Some("upload"))
-                        .and_then(|j| j.file_name.clone());
-                    if let Some(name) = upload_name {
-                        self.cleanup_remote_partials(&job.remote, &name).await;
+                        .and_then(|j| Some((j.file_name.clone()?, j.remote.clone())));
+                    // remote from state: pipeline may have resolved the channel folder
+                    if let Some((name, remote)) = upload {
+                        self.cleanup_remote_partials(&remote, &name).await;
                     }
                     cleanup_cancelled_job_dir(&job_dir, config.keep_local);
                 } else {
@@ -3506,6 +3697,26 @@ impl JobManager {
             self.persist_locked(&state.jobs);
         }
         let info = take_download_info(job_dir);
+        let mut job_resolved = job.clone();
+        if config.group_by_channel && job.channel_name.trim().is_empty() {
+            let r = resolve_job_channel(
+                &self.data_dir, &config.rclone_remote, true,
+                &job.channel_name, job.channel_id.as_deref(), info.as_ref(),
+            );
+            if !r.known {
+                eprintln!("[jobs] {}: channel name unknown (extension + yt-dlp); using \"{UNKNOWN_CHANNEL_FOLDER}\"", job.id);
+            }
+            job_resolved.remote = r.remote.clone();
+            let mut state = self.inner.lock().await;
+            if let Some(entry) = state.jobs.iter_mut().find(|j| j.id == job.id && j.status != "cancelled") {
+                if let Some(n) = r.name { job_resolved.channel_name = n.clone(); entry.channel_name = n; }
+                job_resolved.channel_id = r.channel_id.clone();
+                entry.channel_id = r.channel_id;
+                entry.remote = r.remote;
+            }
+            self.persist_locked(&state.jobs);
+        }
+        let job = &job_resolved;
         let video_id = resolved_video_id(job, info.as_ref());
         if job.video_id.is_none() && video_id.is_some() {
             let mut state = self.inner.lock().await;
@@ -4100,6 +4311,7 @@ mod library_tests {
             video_id: Some(video_id.to_string()),
             title: title.to_string(),
             channel_name: String::new(),
+            channel_id: None,
             timestamp: 0,
             quality: "1080p".to_string(),
             remote: "gdrive:Saved".to_string(),

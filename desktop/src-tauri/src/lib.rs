@@ -815,6 +815,7 @@ async fn save_url(
             video_id: None,
             title: None,
             channel_name: None,
+            channel_id: None,
             timestamp: None,
             quality: None,
             subtitle_mode,

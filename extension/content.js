@@ -200,6 +200,14 @@
     return el?.textContent?.trim() || '';
   }
 
+  // Owner channel link first; collab pop-up links come after. '' when only handles exist.
+  function getChannelId() {
+    const links = document.querySelectorAll(
+      'ytd-watch-metadata ytd-channel-name a, #owner #channel-name a, ytd-reel-video-renderer[is-active] ytd-channel-name a, #owner a[href*="/channel/"]'
+    );
+    return globalThis.YTCS_CHANNEL?.pickChannelId(Array.from(links, (a) => a.getAttribute('href'))) || '';
+  }
+
   function getCurrentTimestamp() {
     const video = document.querySelector('video.html5-main-video') || document.querySelector('video');
     return video ? Math.floor(video.currentTime || 0) : 0;
@@ -1195,6 +1203,7 @@
         videoId,
         title: getVideoTitle(),
         channelName: getChannelName(),
+        channelId: getChannelId(),
         timestamp: getCurrentTimestamp(),
       };
       const payload = explicitMode
@@ -1238,6 +1247,7 @@
             videoId,
             title: getVideoTitle(),
             channelName: getChannelName(),
+            channelId: getChannelId(),
             timestamp: getCurrentTimestamp(),
             subtitleMode: 'always',
           },

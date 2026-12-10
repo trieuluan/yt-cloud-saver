@@ -30,6 +30,7 @@
       ],
       "js": [
         "subtitle-mode.js",
+        "channel.js",
         "content.js"
       ],
       "run_at": "document_idle"
