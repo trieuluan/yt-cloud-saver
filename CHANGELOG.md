@@ -2,6 +2,14 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.8] - 2026-12-11
+
+### Fixed
+- **Upload progress:** Progress no longer runs past the file size — it is driven by rclone rc `core/stats` and deduplicated per attempt. The watchdog now follows real progress (600s send / 900s finalize, kill + one retry).
+- **Upload logs:** Every job writes `upload-logs/<job_id>.log` (secrets redacted, log tail attached on error).
+- **Drive token exposure:** Closed the token leak through rclone `config/dump`.
+- **Job cancel deadlock:** Cancelling a running translation job no longer freezes the app (macOS keychain deadlock: `KEYRING_LOCK` added in `secrets.rs`, `load_config` moved out of the `JobManager` lock).
+
 ## [1.4.7] - 2026-12-11
 
 ### Changed
