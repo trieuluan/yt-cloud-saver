@@ -1018,7 +1018,7 @@ mod retry_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn upload_e2e_normal_completes_without_watchdog() {
-        let u = upload_setup("ok", 5000).await;
+        let u = upload_setup("ok", 15000).await;
         u.m.upload_to_cloud(&u.job, &u.file).await.unwrap();
         assert_eq!(u.count("copy "), 1);
         assert_eq!(u.count("uploaded "), 1);
@@ -1029,8 +1029,8 @@ mod retry_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn upload_e2e_slow_with_progress_is_not_killed() {
-        // ~2.1s total, 1s idle limit: gaps are 0.3s so the watchdog must stay quiet.
-        let u = upload_setup("slow", 1500).await;
+        // ~2.1s of 0.3s gaps vs a 5s idle limit: the watchdog must stay quiet.
+        let u = upload_setup("slow", 5000).await;
         let t = std::time::Instant::now();
         u.m.upload_to_cloud(&u.job, &u.file).await.unwrap();
         assert!(t.elapsed() > std::time::Duration::from_millis(1500));
@@ -1042,13 +1042,13 @@ mod retry_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn upload_e2e_hang_at_99_kills_retries_once_without_duplicate() {
-        let u = upload_setup("hang_first", 1500).await;
+        let u = upload_setup("hang_first", 3000).await;
         let t = std::time::Instant::now();
         u.m.upload_to_cloud(&u.job, &u.file).await.unwrap();
         let elapsed = t.elapsed();
         // (1) watchdog fired at ~limit, not earlier, not much later
-        assert!(elapsed >= std::time::Duration::from_millis(1500), "fired early: {elapsed:?}");
-        assert!(elapsed < std::time::Duration::from_secs(8), "fired late: {elapsed:?}");
+        assert!(elapsed >= std::time::Duration::from_millis(2900), "fired early: {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(30), "fired late: {elapsed:?}");
         // (2) hung process killed, no orphan
         assert!(!u.pid_alive(1), "hung rclone still alive");
         // (4) exactly one retry, stale .partial swept, single final file, one real upload
@@ -1065,13 +1065,316 @@ mod retry_tests {
         assert!(log.contains("stall-killed") && log.contains("stall-auto-retry"), "{log}");
     }
 
+    // ---- YTCL-135: rc `core/stats` progress + watchdog (fake rclone + in-test mock rc server) ----
+    /// Mock rclone rc: answers POST core/stats with `profile(elapsed)`. Counts requests, remembers auth.
+    #[cfg(unix)]
+    struct MockRc { port: u16, hits: Arc<std::sync::atomic::AtomicUsize>, authed: Arc<std::sync::atomic::AtomicBool>, task: tokio::task::JoinHandle<()> }
+    #[cfg(unix)]
+    impl Drop for MockRc { fn drop(&mut self) { self.task.abort(); } }
+    #[cfg(unix)]
+    async fn mock_rc(profile: impl Fn(std::time::Duration) -> serde_json::Value + Send + Sync + 'static) -> MockRc {
+        use std::sync::atomic::Ordering::SeqCst;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let authed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (h, a) = (hits.clone(), authed.clone());
+        let t0 = std::time::Instant::now();
+        let profile = Arc::new(profile);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let (h, a, profile) = (h.clone(), a.clone(), profile.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut chunk).await { Ok(0) | Err(_) => return, Ok(n) => buf.extend_from_slice(&chunk[..n]) }
+                    }
+                    let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                    if head.contains("authorization: basic ") { a.store(true, SeqCst); }
+                    h.fetch_add(1, SeqCst);
+                    let body = profile(t0.elapsed()).to_string();
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        MockRc { port, hits, authed, task }
+    }
+    /// rc stats: raw `bytes` always grows (retransmits); unique = transferring[].bytes of the 100-byte file.
+    #[cfg(unix)]
+    fn rc_stats(raw: u64, unique: u64) -> serde_json::Value {
+        serde_json::json!({"bytes": raw, "totalBytes": 100, "checks": 0, "errors": 0, "retryError": false, "elapsedTime": 1.0,
+            "transferring": [{"name": "video.mp4", "bytes": unique, "size": 100, "percentage": unique, "speed": 10.0}]})
+    }
+    #[cfg(unix)]
+    async fn upload_rc(mode: &str, send_ms: u64, finalize_ms: u64, port: u16) -> Upload {
+        let mut u = upload_setup(mode, send_ms).await;
+        fs::write(u.fake_dir.join("rc_port"), port.to_string()).unwrap();
+        let mm = Arc::get_mut(&mut u.m).unwrap();
+        mm.finalize_limit = std::time::Duration::from_millis(finalize_ms);
+        mm.rc_poll = std::time::Duration::from_millis(100);
+        u
+    }
+    #[cfg(unix)]
+    fn args_log(u: &Upload) -> String { fs::read_to_string(u.fake_dir.join("args.log")).unwrap_or_default() }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_e2e_rc_normal_uses_loopback_rc_with_auth_and_unique_progress() {
+        let rc = mock_rc(|t| { let u = (t.as_millis() as u64 / 20).min(99); rc_stats(u * 3, u) }).await;
+        let u = upload_rc("rc_ok", 8000, 15000, rc.port).await;
+        u.m.upload_to_cloud(&u.job, &u.file).await.unwrap();
+        assert_eq!(u.count("copy "), 1);
+        assert_eq!(u.count("uploaded "), 1);
+        assert!(rc.hits.load(std::sync::atomic::Ordering::SeqCst) >= 2, "rc never polled");
+        assert!(rc.authed.load(std::sync::atomic::Ordering::SeqCst), "rc polled without credentials");
+        let args = args_log(&u);
+        assert!(args.contains("--rc ") && args.contains("--rc-addr=127.0.0.1:0"), "{args}");
+        assert!(!args.contains("--rc-no-auth"), "{args}");
+        assert!(args.contains("pass_len=36") && args.contains("user=ytcs"), "{args}");
+        assert!(!u.calls().contains("rc-pass") && !args.lines().any(|l| l.starts_with("args ") && l.contains("pass")), "secret leaked in argv");
+        assert!(!u.pid_alive(1));
+        let blog = fs::read_to_string(u.m.data_dir.join("upload-logs").join("test.log")).unwrap();
+        assert!(blog.contains("attempt=1 rc=yes") && blog.contains("rc listening on http://127.0.0.1:"), "{blog}");
+        assert!(!blog.contains("FAKESECRET"), "secret leaked into job log: {blog}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_e2e_rc_retransmit_unique_stuck_is_killed_even_though_raw_bytes_grow() {
+        // raw bytes grow without bound (and stderr stats too) while the file's unique bytes sit at 50;
+        // rc reports an error so the job log must capture a stats sample + rc-error event
+        let rc = mock_rc(|t| {
+            let mut v = rc_stats(1000 + t.as_millis() as u64 * 5, 50);
+            v["errors"] = serde_json::json!(1);
+            v["lastError"] = serde_json::json!("quota exceeded");
+            v
+        })
+        .await;
+        let u = upload_rc("rc_retransmit", 4000, 20000, rc.port).await;
+        let t = std::time::Instant::now();
+        let err = u.m.upload_to_cloud(&u.job, &u.file).await.unwrap_err();
+        let elapsed = t.elapsed();
+        assert!(err.starts_with(UPLOAD_STALL_PREFIX) && err.contains("killed"), "{err}");
+        assert!(err.contains("4.0s"), "send limit did not govern: {err}");
+        assert!(elapsed >= std::time::Duration::from_millis(7800), "fired before the send limit x2 attempts: {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(40), "too slow: {elapsed:?}");
+        assert_eq!(u.count("copy "), 2, "one retry then give up");
+        assert!(!u.pid_alive(1) && !u.pid_alive(2), "orphan rclone");
+        let log = fs::read_to_string(u.m.data_dir.join("rclone-retry.log")).unwrap();
+        assert!(log.contains("stall-killed") && log.contains("stall-auto-retry") && log.contains("unique=Some((50, 100))"), "{log}");
+        assert!(u.m.get("test").await.unwrap().phase_total_bytes.is_some());
+        let blog = fs::read_to_string(u.m.data_dir.join("upload-logs").join("test.log")).unwrap();
+        assert!(blog.contains("stats:") && blog.contains("quota exceeded"), "{blog}");
+        assert!(blog.contains("event=rc-error"), "{blog}");
+        assert!(!blog.contains("FAKESECRET"), "secret leaked into job log: {blog}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_e2e_rc_finalize_at_100_survives_send_limit() {
+        // unique = size from the start (finalizing): raw stderr bytes grow but the watchdog must not fire.
+        // The send-limit-bypass itself is proven by upload_e2e_rc_finalize_hang (error names the finalize limit).
+        let rc = mock_rc(|t| rc_stats(100 + t.as_millis() as u64, 100)).await;
+        let u = upload_rc("rc_finalize_ok", 8000, 20000, rc.port).await;
+        let t = std::time::Instant::now();
+        u.m.upload_to_cloud(&u.job, &u.file).await.unwrap();
+        assert!(t.elapsed() > std::time::Duration::from_millis(1600), "test ended too fast: {:?}", t.elapsed());
+        assert_eq!(u.count("copy "), 1, "must not retry while finalizing");
+        assert_eq!(u.count("uploaded "), 1);
+        assert!(!u.calls().contains("delete"));
+        let job = u.m.get("test").await.unwrap();
+        assert_eq!(job.size_text.as_deref(), Some("100 B"), "size text must not exceed the file size");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_e2e_rc_finalize_hang_is_killed_at_finalize_limit() {
+        let rc = mock_rc(|t| rc_stats(100 + t.as_millis() as u64, 100)).await;
+        let u = upload_rc("rc_finalize_hang", 8000, 2500, rc.port).await;
+        let t = std::time::Instant::now();
+        let err = u.m.upload_to_cloud(&u.job, &u.file).await.unwrap_err();
+        let elapsed = t.elapsed();
+        assert!(err.starts_with(UPLOAD_STALL_PREFIX), "{err}");
+        // 2 attempts x 2.5s finalize limit (never the 5s send limit)
+        assert!(elapsed >= std::time::Duration::from_millis(4800), "killed before the finalize limit: {elapsed:?} err={err} log={}", fs::read_to_string(u.m.data_dir.join("rclone-retry.log")).unwrap_or_default());
+        assert!(elapsed < std::time::Duration::from_secs(40), "too slow: {elapsed:?}");
+        assert_eq!(u.count("copy "), 2);
+        assert!(!u.pid_alive(1) && !u.pid_alive(2), "orphan rclone");
+        assert!(err.contains("2.5s"), "finalize limit did not govern: {err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_e2e_rc_bind_failure_falls_back_to_stderr_path() {
+        let u = upload_rc("rc_bindfail", 15000, 30000, 1).await;
+        u.m.upload_to_cloud(&u.job, &u.file).await.unwrap();
+        assert_eq!(u.count("copy "), 2, "rc run failed to bind, then one run without rc");
+        assert_eq!(u.count("uploaded "), 1);
+        let args = args_log(&u);
+        assert!(args.contains("rc=1") && args.contains("rc=0"), "{args}");
+        let log = fs::read_to_string(u.m.data_dir.join("rclone-retry.log")).unwrap();
+        assert!(log.contains("rc-fallback bind-failed"), "{log}");
+        assert!(!log.contains("stall-killed"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_e2e_rc_unreachable_falls_back_and_still_completes() {
+        // rclone announces an rc address nobody listens on: 3 failed polls -> stderr-only progress.
+        let dead = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
+        let u = upload_rc("rc_deadserver", 15000, 30000, dead).await;
+        u.m.upload_to_cloud(&u.job, &u.file).await.unwrap();
+        assert_eq!(u.count("copy "), 1, "no restart needed: upload keeps going");
+        assert_eq!(u.count("uploaded "), 1);
+        let log = fs::read_to_string(u.m.data_dir.join("rclone-retry.log")).unwrap();
+        assert!(log.contains("rc-fallback poll-failed"), "{log}");
+        assert!(!log.contains("stall-killed"));
+    }
+
+    #[test]
+    fn rc_watch_uses_finalize_limit_only_at_full_size() {
+        use std::time::{Duration, Instant};
+        let (send, fin) = (Duration::from_secs(600), Duration::from_secs(900));
+        let t0 = Instant::now();
+        let mut w = RcWatch::new(t0);
+        w.observe(50, 100, t0);
+        assert!(!w.stalled(t0 + Duration::from_secs(599), send, fin));
+        assert!(w.stalled(t0 + Duration::from_secs(600), send, fin));
+        w.observe(100, 100, t0 + Duration::from_secs(601)); // reached size: finalizing, timer restarts
+        assert!(!w.stalled(t0 + Duration::from_secs(601 + 899), send, fin));
+        assert!(w.stalled(t0 + Duration::from_secs(601 + 900), send, fin));
+        w.observe(10, 100, t0 + Duration::from_secs(2000)); // new attempt: bytes dropped, back to send limit
+        assert!(!w.stalled(t0 + Duration::from_secs(2599), send, fin));
+        assert!(w.stalled(t0 + Duration::from_secs(2600), send, fin));
+    }
+
+    #[test]
+    fn rc_stats_parse_and_loopback_only() {
+        let s: RcStats = serde_json::from_str(r#"{"bytes":900,"totalBytes":100,"checks":1,"errors":2,"lastError":"boom","retryError":true,"elapsedTime":3.5,"extra":1,
+            "transferring":[{"name":"a.mp4","bytes":40,"size":100,"percentage":40,"speed":1.5,"group":"g"}]}"#).unwrap();
+        assert_eq!((s.bytes, s.errors, s.retry_error), (900, 2, true));
+        assert_eq!(s.current("a.mp4").map(|t| t.bytes), Some(40));
+        assert_eq!(s.current("other.mp4").map(|t| t.bytes), Some(40)); // sole transfer
+        assert!(RcStats::default().current("x").is_none());
+        let line = r#"{"level":"notice","msg":"Serving remote control on http://127.0.0.1:50631/","source":"rcserver/rcserver.go:124"}"#;
+        assert_eq!(parse_rc_url(line).as_deref(), Some("http://127.0.0.1:50631/"));
+        assert_eq!(parse_rc_url(&line.replace("127.0.0.1", "0.0.0.0")), None);
+        assert_eq!(parse_rc_url("INFO: nothing"), None);
+    }
+
+    #[test]
+    fn upload_progress_unique_never_exceeds_size_and_resets_with_attempt() {
+        let mut p = UploadProgress::new(1000);
+        assert_eq!(p.observe_unique(500), (50, Some("500 B / 1000 B".into())));
+        assert_eq!(p.observe_unique(5000), (100, Some("1000 B / 1000 B".into())));
+        // new attempt: text follows the attempt, percent never goes back
+        assert_eq!(p.observe_unique(100), (100, Some("100 B / 1000 B".into())));
+    }
+
+    #[test]
+    fn redact_masks_secret_values() {
+        assert_eq!(redact("token=abc123 rest"), "token=*** rest");
+        assert_eq!(redact("RCLONE_RC_PASS=sup3r"), "RCLONE_RC_PASS=***");
+        assert_eq!(redact("authorization: Basic Zm9vOmJhcg=="), "authorization: ***");
+        assert_eq!(redact("access_token=ya29.x"), "access_token=***");
+        assert_eq!(redact(r#"{"token": "ya29.x", "a": 1}"#), r#"{"token": "***", "a": 1}"#);
+        // non-secrets pass through
+        assert_eq!(redact("Attempt 1/10 failed"), "Attempt 1/10 failed");
+        assert_eq!(redact("passed the file"), "passed the file");
+        assert_eq!(redact("secrets: none here"), "secrets: *** here");
+    }
+
+    #[test]
+    fn important_stderr_filters_stats_spam() {
+        assert!(!important_stderr(r#"{"level":"info","msg":"stats","stats":{"bytes":1}}"#));
+        assert!(important_stderr("ERROR: Failed to copy: timeout"));
+        assert!(important_stderr("Attempt 2/10 failed with 1 errors"));
+        assert!(important_stderr("NOTICE: low level retry 1/10"));
+        assert!(!important_stderr("INFO: Copied (new)"));
+    }
+
+    #[test]
+    fn upload_log_rolls_keeping_recent_tail() {
+        let dir = std::env::temp_dir().join(format!("ytcs-roll-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("j.log");
+        let mut content = String::new();
+        for i in 0..100 {
+            content.push_str(&format!("line-{i:04} {}\n", "x".repeat(90)));
+        }
+        fs::write(&path, &content).unwrap();
+        roll_log_file(&path, 2000, 1000);
+        let rolled = fs::read_to_string(&path).unwrap();
+        assert!(rolled.len() <= 1000 + 104, "rolled to {}", rolled.len());
+        assert!(rolled.contains("line-0099"), "tail must survive");
+        assert!(!rolled.contains("line-0000"), "head must be dropped");
+        assert!(rolled.starts_with("line-"), "cut at a line boundary");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn upload_log_cleanup_keeps_newest_files() {
+        let dir = std::env::temp_dir().join(format!("ytcs-clean-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..25 {
+            fs::write(dir.join(format!("job-{i:02}.log")), "x").unwrap();
+        }
+        cleanup_upload_logs(&dir);
+        let names: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names.len(), UPLOAD_LOG_MAX_FILES, "{names:?}");
+        assert!(!names.contains(&"job-00.log".to_string()), "oldest dropped: {names:?}");
+        assert!(names.contains(&"job-24.log".to_string()), "newest kept: {names:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_e2e_upload_log_records_attempts_events_and_redacts_secrets() {
+        let u = upload_setup("hang_always", 3000).await;
+        let err = u.m.upload_to_cloud(&u.job, &u.file).await.unwrap_err();
+        let log = fs::read_to_string(u.m.data_dir.join("upload-logs").join("test.log")).unwrap();
+        assert!(log.contains("=== upload start job=test"), "{log}");
+        assert!(log.contains("attempt=1") && log.contains("attempt=2"), "{log}");
+        assert!(log.contains("event=stall-auto-retry") && log.contains("stall-killed"), "{log}");
+        assert!(log.contains("token=***") && log.contains("RCLONE_RC_PASS=***"), "{log}");
+        assert!(!log.contains("FAKESECRET"), "secret leaked into job log: {log}");
+        assert!(err.contains("--- upload log:") && err.contains("upload-logs/test.log"), "{err}");
+        assert!(err.contains("stall-killed"), "log tail must be attached: {err}");
+        assert!(!err.contains("FAKESECRET"), "secret leaked into job error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_e2e_churn_at_100_percent_is_stall_killed() {
+        // YTCL-135: rclone stats keep flowing with growing wire bytes (retransfers past
+        // the file size) while the upload never finishes. The watchdog must fire on the
+        // clamped byte counter instead of being kept alive by the inflating raw count.
+        let u = upload_setup("churn100", 3000).await;
+        let t = std::time::Instant::now();
+        let err = u.m.upload_to_cloud(&u.job, &u.file).await.unwrap_err();
+        assert!(err.starts_with(UPLOAD_STALL_PREFIX), "{err}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(30), "watchdog too slow: {:?}", t.elapsed());
+        assert_eq!(u.count("copy "), 2, "exactly one retry, then give up; calls={:?}", u.calls());
+        assert!(!u.pid_alive(1) && !u.pid_alive(2), "orphan rclone");
+        let log = fs::read_to_string(u.m.data_dir.join("rclone-retry.log")).unwrap();
+        assert!(log.contains("stall-killed"), "{log}");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn upload_e2e_persistent_hang_errors_with_clear_message() {
-        let u = upload_setup("hang_always", 1500).await;
+        let u = upload_setup("hang_always", 3000).await;
+        let t = std::time::Instant::now();
         let err = u.m.upload_to_cloud(&u.job, &u.file).await.unwrap_err();
         assert!(err.starts_with(UPLOAD_STALL_PREFIX), "{err}");
         assert!(err.contains("no progress") && err.contains("killed"), "{err}");
+        // 2 attempts x 3s stall limit; generous ceiling so slow process spawn cannot flake
+        assert!(t.elapsed() >= std::time::Duration::from_millis(5800), "fired early: {:?}", t.elapsed());
+        assert!(t.elapsed() < std::time::Duration::from_secs(30), "fired late: {:?}", t.elapsed());
         assert_eq!(u.count("copy "), 2, "exactly one retry, then give up; calls={:?} err={err}", u.calls());
         assert!(!u.pid_alive(1) && !u.pid_alive(2), "orphan rclone");
         // job surfaces the error (same call run_job makes on Err)
@@ -1823,6 +2126,21 @@ mod retry_tests {
     }
 
     #[test]
+    fn upload_progress_clamps_retransfer_bytes_to_total() {
+        let mut progress = UploadProgress::new(1024);
+        let line = |bytes: u64| {
+            serde_json::json!({"msg":"Transferred","stats":{"bytes":bytes,"totalBytes":1024,"bytesPerSecond":10}}).to_string()
+        };
+        let (pct, size, _) = progress.observe(&line(512)).unwrap();
+        assert_eq!((pct, size.unwrap().as_str()), (50, "512 B / 1.00 KiB"));
+        // wire bytes past the file size (retransfers): transferred must not exceed total
+        let (pct, size, _) = progress.observe(&line(2048)).unwrap();
+        assert_eq!((pct, size.unwrap().as_str()), (100, "1.00 KiB / 1.00 KiB"));
+        let (pct, size, _) = progress.observe(&line(4096)).unwrap();
+        assert_eq!((pct, size.unwrap().as_str()), (100, "1.00 KiB / 1.00 KiB"));
+    }
+
+    #[test]
     fn stall_watch_tracks_byte_advance_only() {
         use std::time::{Duration, Instant};
         let t0 = Instant::now();
@@ -2363,6 +2681,18 @@ impl UploadProgress {
         }
     }
 
+    /// Progress from rc `transferring[].bytes` of the current attempt: unique bytes, never above the
+    /// file size. The size text follows the attempt (drops on a new attempt); percent stays monotonic.
+    pub(crate) fn observe_unique(&mut self, bytes: u64) -> (u8, Option<String>) {
+        self.transferred_bytes = if self.local_total_bytes > 0 { bytes.min(self.local_total_bytes) } else { bytes };
+        if self.local_total_bytes == 0 {
+            return (self.overall.unwrap_or(0), Some(format_bytes(self.transferred_bytes)));
+        }
+        let pct = ((self.transferred_bytes as f64 / self.local_total_bytes as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
+        self.overall = Some(self.overall.unwrap_or(0).max(pct));
+        (self.overall.unwrap(), Some(format!("{} / {}", format_bytes(self.transferred_bytes), format_bytes(self.local_total_bytes))))
+    }
+
     pub(crate) fn observe(&mut self, line: &str) -> Option<(u8, Option<String>, Option<String>)> {
         let (transferred, total, speed_part) = parse_rclone_progress(line)?;
         self.transferred_bytes = transferred;
@@ -2372,7 +2702,12 @@ impl UploadProgress {
         if self.local_total_bytes == 0 {
             return Some((self.overall.unwrap_or(0), Some(format!("{transferred} / {total} bytes")), speed_part));
         }
-        let pct = ((transferred as f64 / self.local_total_bytes as f64) * 100.0)
+        // rclone's stats `bytes` is cumulative wire bytes and re-counts every retry
+        // (a session restart resends from byte 0), so it can far exceed the file size.
+        // ponytail: min() is a ceiling, not exact unique progress; exact per-attempt
+        // accounting needs rclone --rc core/stats transferring[].bytes.
+        self.transferred_bytes = transferred.min(self.local_total_bytes);
+        let pct = ((self.transferred_bytes as f64 / self.local_total_bytes as f64) * 100.0)
             .round()
             .clamp(0.0, 100.0) as u8;
         self.overall = Some(self.overall.unwrap_or(0).max(pct));
@@ -2385,8 +2720,9 @@ impl UploadProgress {
     }
 }
 
-/// Detects an rclone upload that stopped advancing (stuck at 99%: Drive finalize/hash, dead socket).
-/// Idle = no new bytes transferred; stats lines with unchanged bytes do not count as progress.
+/// Detects an rclone upload that stopped advancing (stuck at 99%/100%: Drive finalize/hash,
+/// dead socket, retransfer loop). Idle = no new bytes on the clamped transferred counter;
+/// stats lines with unchanged bytes do not count as progress.
 pub(crate) struct StallWatch {
     last_bytes: u64,
     since: std::time::Instant,
@@ -2407,6 +2743,274 @@ impl StallWatch {
     }
     pub(crate) fn stalled(&self, now: std::time::Instant, limit: std::time::Duration) -> bool {
         now.saturating_duration_since(self.since) >= limit
+    }
+}
+
+/// Finalize (bytes == size, waiting for Drive checksum/confirmation) gets a longer, finite limit.
+pub(crate) const UPLOAD_FINALIZE_LIMIT: std::time::Duration = std::time::Duration::from_secs(900);
+const RC_POLL: std::time::Duration = std::time::Duration::from_secs(3);
+const RC_MAX_FAILS: u8 = 3;
+const RC_BIND_FAIL: &str = "Failed to start remote control";
+
+/// Watchdog on the *unique* bytes of the file rclone is sending right now (rc `transferring[].bytes`).
+/// Raw `stats.bytes` re-counts every retransmit and is deliberately not used here.
+/// A change in bytes (advance, or a drop = new attempt) or in phase (sending -> finalizing) is activity.
+pub(crate) struct RcWatch {
+    last: u64,
+    finalizing: bool,
+    since: std::time::Instant,
+}
+
+impl RcWatch {
+    pub(crate) fn new(now: std::time::Instant) -> Self {
+        Self { last: 0, finalizing: false, since: now }
+    }
+    pub(crate) fn observe(&mut self, bytes: u64, size: u64, now: std::time::Instant) {
+        let finalizing = size > 0 && bytes >= size;
+        if bytes != self.last || finalizing != self.finalizing {
+            self.last = bytes;
+            self.finalizing = finalizing;
+            self.since = now;
+        }
+    }
+    pub(crate) fn limit(&self, send: std::time::Duration, finalize: std::time::Duration) -> std::time::Duration {
+        if self.finalizing { finalize } else { send }
+    }
+    pub(crate) fn stalled(&self, now: std::time::Instant, send: std::time::Duration, finalize: std::time::Duration) -> bool {
+        now.saturating_duration_since(self.since) >= self.limit(send, finalize)
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct RcTransfer {
+    name: String,
+    bytes: u64,
+    size: u64,
+    speed: f64,
+}
+
+/// Subset of rclone `core/stats`.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct RcStats {
+    bytes: u64,
+    total_bytes: u64,
+    checks: u64,
+    errors: u64,
+    last_error: Option<String>,
+    retry_error: bool,
+    elapsed_time: f64,
+    transferring: Vec<RcTransfer>,
+}
+
+impl RcStats {
+    /// The file being sent: by name, else the only/first one.
+    fn current(&self, name: &str) -> Option<&RcTransfer> {
+        self.transferring.iter().find(|t| t.name == name).or_else(|| self.transferring.first())
+    }
+    fn summary(&self, cur: Option<(u64, u64)>) -> String {
+        format!(
+            "bytes_raw={} total={} checks={} errors={} retry_error={} elapsed={:.0}s unique={:?} last_error={:?}",
+            self.bytes, self.total_bytes, self.checks, self.errors, self.retry_error, self.elapsed_time, cur, self.last_error
+        )
+    }
+}
+
+/// Loopback-only rc endpoint, announced by rclone on stderr; never trusts a non-loopback address.
+// ---- persistent per-job upload log (YTCL-135): evidence survives a lost stderr pipe ----
+pub(crate) const UPLOAD_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024; // roll over at 2 MB ...
+pub(crate) const UPLOAD_LOG_KEEP_BYTES: u64 = 1024 * 1024; // ... keeping the tail
+pub(crate) const UPLOAD_LOG_TAIL_LINES: usize = 200;
+pub(crate) const UPLOAD_LOG_MAX_FILES: usize = 20;
+pub(crate) const UPLOAD_LOG_MAX_AGE_DAYS: u64 = 14;
+
+/// Masks secret-looking values (`token=...`, `authorization: Basic ...`, `RCLONE_RC_PASS=...`).
+/// ponytail: keyword scan, not a full secret scanner; new auth schemes may need new keys.
+pub(crate) fn redact(text: &str) -> String {
+    const KEYS: [&str; 13] = [
+        "rclone_rc_pass", "rc_pass", "access_token", "refresh_token", "client_secret",
+        "api_key", "apikey", "authorization", "password", "passwd", "secret", "token", "pass",
+    ];
+    let lower = text.to_ascii_lowercase(); // ASCII-only mapping: same byte offsets
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < text.len() {
+        let word_start = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+        let mut masked = false;
+        if word_start {
+            for key in KEYS {
+                if !lower[i..].starts_with(key) {
+                    continue;
+                }
+                let mut j = i + key.len();
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                    j += 1; // absorb word suffix ("secrets", "pass_len")
+                }
+                while j < b.len() && matches!(b[j], b'\\' | b'"' | b' ') {
+                    j += 1;
+                }
+                if j < b.len() && matches!(b[j], b'=' | b':') {
+                    j += 1;
+                    while j < b.len() && matches!(b[j], b' ' | b'"' | b'\\') {
+                        j += 1;
+                    }
+                    out.push_str(&text[i..j]);
+                    out.push_str("***");
+                    let vstart = j;
+                    while j < b.len()
+                        && !matches!(b[j], b' ' | b'\t' | b'"' | b'\'' | b',' | b'&' | b';' | b'}' | b']' | b'\n' | b'\r' | b')')
+                    {
+                        j += 1;
+                    }
+                    // "Basic <b64>": the secret lives in the second token
+                    if lower.get(vstart..j) == Some("basic") {
+                        while j < b.len() && matches!(b[j], b' ' | b'\t') {
+                            j += 1;
+                        }
+                        while j < b.len()
+                            && !matches!(b[j], b' ' | b'\t' | b'"' | b'\'' | b',' | b'&' | b';' | b'}' | b']' | b'\n' | b'\r' | b')')
+                        {
+                            j += 1;
+                        }
+                    }
+                    i = j;
+                    masked = true;
+                }
+                break;
+            }
+        }
+        if !masked {
+            let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            out.push_str(&text[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
+/// Interesting stderr lines only; periodic `--stats` JSON stays out of the log.
+fn important_stderr(line: &str) -> bool {
+    if line.contains("\"stats\"") {
+        return false;
+    }
+    let l = line.to_ascii_lowercase();
+    ["error", "notice", "warning", "retry", "failed to", "attempt"].iter().any(|k| l.contains(k))
+}
+
+/// Keeps the newest `keep` bytes at a line boundary once the file passes `max`.
+fn roll_log_file(path: &Path, max: u64, keep: u64) {
+    let Ok(data) = fs::read(path) else { return };
+    if data.len() as u64 <= max {
+        return;
+    }
+    let cut = data.len().saturating_sub(keep as usize);
+    let cut = data[cut..].iter().position(|b| *b == b'\n').map(|p| cut + p + 1).unwrap_or(cut);
+    let _ = fs::write(path, &data[cut..]);
+}
+
+/// Retention: newest 20 job logs, nothing older than 14 days.
+fn cleanup_upload_logs(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let mut logs: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
+        .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok().map(|t| (t, e.path())))
+        .collect();
+    logs.sort_by(|a, b| b.0.cmp(&a.0)); // newest first
+    let now = std::time::SystemTime::now();
+    for (i, (mtime, path)) in logs.iter().enumerate() {
+        let too_old = now
+            .duration_since(*mtime)
+            .map(|d| d.as_secs() > UPLOAD_LOG_MAX_AGE_DAYS * 86400)
+            .unwrap_or(false);
+        if i >= UPLOAD_LOG_MAX_FILES || too_old {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+struct UploadLog {
+    path: PathBuf,
+    written: u64,
+}
+
+impl UploadLog {
+    fn open(data_dir: &Path, job_id: &str, remote: &str, file: &str, size: u64) -> Self {
+        let dir = data_dir.join("upload-logs");
+        let _ = fs::create_dir_all(&dir);
+        cleanup_upload_logs(&dir);
+        let path = dir.join(format!("{job_id}.log"));
+        let written = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let mut log = Self { path, written };
+        log.line(&format!("=== upload start job={job_id} remote={remote} file={file} size={size} ==="));
+        log
+    }
+
+    fn line(&mut self, text: &str) {
+        let entry = format!("[{}] {}\n", Utc::now().to_rfc3339(), redact(text));
+        let _ = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .and_then(|mut f| {
+                use std::io::Write;
+                f.write_all(entry.as_bytes())
+            });
+        self.written += entry.len() as u64;
+        if self.written > UPLOAD_LOG_MAX_BYTES {
+            roll_log_file(&self.path, UPLOAD_LOG_MAX_BYTES, UPLOAD_LOG_KEEP_BYTES);
+            self.written = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(self.written);
+        }
+    }
+
+    fn tail(&self) -> String {
+        let Ok(data) = fs::read(&self.path) else { return String::new() };
+        let text = String::from_utf8_lossy(&data);
+        let start = text
+            .rmatch_indices('\n')
+            .nth(UPLOAD_LOG_TAIL_LINES)
+            .map(|(i, _)| i + 1)
+            .unwrap_or(0);
+        text[start..].to_string()
+    }
+}
+
+fn parse_rc_url(line: &str) -> Option<String> {
+    const KEY: &str = "Serving remote control on ";
+    let rest = &line[line.find(KEY)? + KEY.len()..];
+    let url: String = rest.chars().take_while(|c| !c.is_whitespace() && *c != '"').collect();
+    url.starts_with("http://127.0.0.1:").then_some(url)
+}
+
+struct RcClient {
+    http: reqwest::Client,
+    url: String,
+    pass: String,
+}
+
+impl RcClient {
+    fn new(url: String, pass: String) -> Option<Self> {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .ok()?;
+        Some(Self { http, url, pass })
+    }
+    async fn stats(&self) -> Result<RcStats, String> {
+        self.http
+            .post(format!("{}core/stats", self.url))
+            .basic_auth("ytcs", Some(&self.pass))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| e.to_string())?
+            .json::<RcStats>()
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -2551,6 +3155,10 @@ pub struct JobManager {
     inner: Mutex<InnerState>,
     /// Idle limit for rclone upload; overridable in tests.
     stall_limit: std::time::Duration,
+    /// Idle limit while finalizing (bytes == size, awaiting Drive); overridable in tests.
+    finalize_limit: std::time::Duration,
+    /// rc `core/stats` poll interval; overridable in tests.
+    rc_poll: std::time::Duration,
     /// Max wait for rclone to exit after stderr closes.
     exit_grace: std::time::Duration,
 }
@@ -2563,6 +3171,8 @@ impl JobManager {
             data_dir,
             bin_dir,
             stall_limit: UPLOAD_STALL_LIMIT,
+            finalize_limit: UPLOAD_FINALIZE_LIMIT,
+            rc_poll: RC_POLL,
             exit_grace: std::time::Duration::from_secs(120),
             inner: Mutex::new(InnerState {
                 jobs,
@@ -3668,9 +4278,10 @@ impl JobManager {
     async fn append_upload_retry_log(&self, job: &Job, event: &str) {
         let path = self.data_dir.join("rclone-retry.log");
         let entry = format!(
-            "{} job={} phase=upload event={event}",
+            "{} job={} phase=upload event={}",
             Utc::now().to_rfc3339(),
             job.id,
+            redact(event),
         );
         let _ = fs::OpenOptions::new()
             .create(true)
@@ -3812,6 +4423,19 @@ impl JobManager {
         self.persist_locked(&state.jobs);
     }
 
+    async fn mark_retrying(&self, id: &str) {
+        let mut state = self.inner.lock().await;
+        if let Some(job) = state.jobs.iter_mut().find(|j| j.id == id && j.status != "cancelled") {
+            job.retrying = true;
+        }
+        self.persist_locked(&state.jobs);
+    }
+
+    async fn push_upload_progress(&self, id: &str, pct: u8, size_part: Option<String>, speed_part: Option<String>) {
+        self.update_job(id, None, Some(pct), Some(JobStage::Code("uploading")), None, None).await;
+        self.update_job_stats(id, size_part, speed_part, Some("upload".into()), Some("1/1".into())).await;
+    }
+
     async fn mark_upload_retry(&self, id: &str, line: &str) -> Option<&'static str> {
         let event = upload_retry_event(line)?;
         let mut state = self.inner.lock().await;
@@ -3852,19 +4476,44 @@ impl JobManager {
     /// One automatic retry on stall. `rclone copy` skips a destination file that already matches
     /// (size+modtime), and stale `.partial` files are swept first, so a retry cannot duplicate.
     async fn upload_to_cloud(&self, job: &Job, file_path: &Path) -> Result<(), String> {
-        match self.upload_once(job, file_path).await {
+        let name = file_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut log = UploadLog::open(
+            &self.data_dir,
+            &job.id,
+            &job.remote,
+            &name,
+            fs::metadata(file_path).map(|m| m.len()).unwrap_or(0),
+        );
+        let result = match self.upload_once(job, file_path, &mut log, 1).await {
             Err(e) if e.starts_with(UPLOAD_STALL_PREFIX) => {
+                log.line("event=stall-auto-retry");
                 self.append_upload_retry_log(job, "stall-auto-retry").await;
-                if let Some(name) = file_path.file_name().and_then(|n| n.to_str()) {
-                    self.cleanup_remote_partials(&job.remote, name).await;
+                if !name.is_empty() {
+                    self.cleanup_remote_partials(&job.remote, &name).await;
                 }
-                self.upload_once(job, file_path).await
+                self.upload_once(job, file_path, &mut log, 2).await
+            }
+            r => r,
+        };
+        result.map_err(|e| {
+            let tail = log.tail();
+            format!("{e}\n--- upload log: {} ---\n{tail}", log.path.display())
+        })
+    }
+
+    /// rc server could not bind (rclone exits at once): rerun once on the stderr-only path.
+    async fn upload_once(&self, job: &Job, file_path: &Path, log: &mut UploadLog, attempt: u32) -> Result<(), String> {
+        match self.upload_attempt(job, file_path, true, log, attempt).await {
+            Err(e) if e.contains(RC_BIND_FAIL) => {
+                log.line(&format!("attempt={attempt} event=rc-fallback bind-failed; rerunning without rc"));
+                self.append_upload_retry_log(job, "rc-fallback bind-failed").await;
+                self.upload_attempt(job, file_path, false, log, attempt).await
             }
             r => r,
         }
     }
 
-    async fn upload_once(&self, job: &Job, file_path: &Path) -> Result<(), String> {
+    async fn upload_attempt(&self, job: &Job, file_path: &Path, use_rc: bool, log: &mut UploadLog, attempt: u32) -> Result<(), String> {
         let rclone = find_binary("rclone", &self.bin_dir)
             .ok_or_else(|| "rclone is not installed".to_string())?;
         let total_bytes = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
@@ -3880,20 +4529,41 @@ impl JobManager {
             .await;
         }
 
-        let mut child = Command::new(rclone)
-            .args([
-                "copy",
-                &file_path.to_string_lossy(),
-                &job.remote,
-                "--drive-chunk-size=64M",
-                "--low-level-retries=10",
-                "--retries=1",
-                "--timeout=5m",
-                "--stats=1s",
-                "--stats-one-line",
-                "--use-json-log",
-                "-v",
-            ])
+        // rc: loopback only, port chosen by rclone (:0, announced on stderr), random per-run credentials
+        // via env (not argv). --rc-no-auth is avoided: unauthenticated `config/dump` returns the Drive token.
+        let rc_pass = Uuid::new_v4().to_string();
+        let args: Vec<String> = [
+            "copy",
+            &file_path.to_string_lossy(),
+            &job.remote,
+            "--drive-chunk-size=64M",
+            "--low-level-retries=10",
+            "--retries=1",
+            "--timeout=5m",
+            "--stats=1s",
+            "--stats-one-line",
+            "--use-json-log",
+            "-v",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // argv carries no secret (credentials travel via env): safe to log verbatim
+        log.line(&format!(
+            "attempt={attempt} rc={} cmd=\"rclone {}{}\"",
+            if use_rc { "yes" } else { "no" },
+            args.join(" "),
+            if use_rc { " --rc --rc-addr=127.0.0.1:0" } else { "" }
+        ));
+        let mut cmd = Command::new(rclone);
+        cmd.args(&args);
+        if use_rc {
+            cmd.args(["--rc", "--rc-addr=127.0.0.1:0"])
+                .env("RCLONE_RC_USER", "ytcs")
+                .env("RCLONE_RC_PASS", &rc_pass);
+        }
+        // kill_on_drop + child.kill() end the process, and its rc server with it.
+        let mut child = cmd
             .env("PATH", build_env_path(&self.bin_dir))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -3903,70 +4573,143 @@ impl JobManager {
 
         let mut stderr_tail = String::new();
         let mut stalled = false;
+        let mut stall_limit = self.stall_limit;
+        let mut rc_summary = String::new();
         if let Some(stderr) = child.stderr.take() {
             let mut lines = BufReader::new(stderr).lines();
             let mut progress = UploadProgress::new(total_bytes);
-            let mut watch = StallWatch::new(std::time::Instant::now());
-            let tick = (self.stall_limit / 4).clamp(std::time::Duration::from_millis(50), std::time::Duration::from_secs(5));
+            let started = std::time::Instant::now();
+            // stderr-only watchdog: used when rc is off/unavailable (clamped, see StallWatch)
+            let mut watch = StallWatch::new(started);
+            let mut rc_watch = RcWatch::new(started);
+            let mut rc: Option<RcClient> = None;
+            let mut rc_fails = 0u8;
+            let mut rc_errors = 0u64;
+            let mut rc_given_up = !use_rc;
+            let mut last_poll = started;
+            let mut last_stats_log = started;
+            let mut last_stats_sig: Option<(u64, bool, Option<String>)> = None;
+            let file_name = file_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let tick = (self.stall_limit / 4)
+                .min(self.rc_poll)
+                .clamp(std::time::Duration::from_millis(50), std::time::Duration::from_secs(5));
             loop {
                 let line = match tokio::time::timeout(tick, lines.next_line()).await {
-                    Ok(Ok(Some(line))) => line,
+                    Ok(Ok(Some(line))) => Some(line),
                     Ok(_) => break,
-                    Err(_) => {
-                        if watch.stalled(std::time::Instant::now(), self.stall_limit) {
-                            stalled = true;
-                            break;
-                        }
-                        continue;
-                    }
+                    Err(_) => None,
                 };
-                stderr_tail.push_str(&line);
-                stderr_tail.push('\n');
-                if let Some(event) = self.mark_upload_retry(&job.id, &line).await {
-                    self.append_upload_retry_log(job, event).await;
-                }
-                if stderr_tail.len() > 2000 {
-                    let mut start = stderr_tail.len() - 1500;
-                    while !stderr_tail.is_char_boundary(start) {
-                        start += 1;
+                if let Some(line) = line {
+                    stderr_tail.push_str(&line);
+                    stderr_tail.push('\n');
+                    if let Some(event) = self.mark_upload_retry(&job.id, &line).await {
+                        log.line(&format!("attempt={attempt} event={event}"));
+                        self.append_upload_retry_log(job, event).await;
                     }
-                    stderr_tail = stderr_tail[start..].to_string();
+                    if important_stderr(&line) {
+                        log.line(&format!("attempt={attempt} stderr: {line}"));
+                    }
+                    if stderr_tail.len() > 2000 {
+                        let mut start = stderr_tail.len() - 1500;
+                        while !stderr_tail.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        stderr_tail = stderr_tail[start..].to_string();
+                    }
+                    if !rc_given_up && rc.is_none() {
+                        if let Some(url) = parse_rc_url(&line) {
+                            if let Some(client) = RcClient::new(url.clone(), rc_pass.clone()) {
+                                log.line(&format!("attempt={attempt} rc listening on {url}"));
+                                let now = std::time::Instant::now();
+                                rc = Some(client);
+                                rc_watch = RcWatch::new(now);
+                                last_poll = now - self.rc_poll; // poll right away
+                            }
+                        }
+                    }
+                    if rc.is_none() {
+                        if let Some((transferred, _, _)) = parse_rclone_progress(&line) {
+                            // raw wire bytes keep growing on retransfers: feed the clamped counter
+                            let unique = if total_bytes > 0 { transferred.min(total_bytes) } else { transferred };
+                            watch.observe(unique, std::time::Instant::now());
+                        }
+                        if let Some((pct, size_part, speed_part)) = progress.observe(&line) {
+                            self.push_upload_progress(&job.id, pct, size_part, speed_part).await;
+                        }
+                    }
                 }
-                if let Some((transferred, _, _)) = parse_rclone_progress(&line) {
-                    watch.observe(transferred, std::time::Instant::now());
+                if let Some(client) = &rc {
+                    if last_poll.elapsed() >= self.rc_poll {
+                        last_poll = std::time::Instant::now();
+                        match client.stats().await {
+                            Ok(stats) => {
+                                rc_fails = 0;
+                                let cur = stats.current(&file_name).map(|t| {
+                                    let size = if t.size > 0 { t.size } else { total_bytes };
+                                    (if size > 0 { t.bytes.min(size) } else { t.bytes }, size)
+                                });
+                                rc_summary = stats.summary(cur);
+                                let sig = Some((stats.errors, stats.retry_error, stats.last_error.clone()));
+                                if sig != last_stats_sig || last_stats_log.elapsed() >= std::time::Duration::from_secs(30) {
+                                    last_stats_log = std::time::Instant::now();
+                                    last_stats_sig = sig;
+                                    log.line(&format!("attempt={attempt} stats: {rc_summary}"));
+                                }
+                                if stats.errors > rc_errors || stats.retry_error {
+                                    if stats.errors > rc_errors {
+                                        log.line(&format!("attempt={attempt} event=rc-error {rc_summary}"));
+                                        self.append_upload_retry_log(job, &format!("rc-error {rc_summary}")).await;
+                                    }
+                                    rc_errors = stats.errors;
+                                    self.mark_retrying(&job.id).await;
+                                }
+                                if let Some((unique, size)) = cur {
+                                    rc_watch.observe(unique, size, std::time::Instant::now());
+                                    let (pct, size_part) = progress.observe_unique(unique);
+                                    let speed = stats.current(&file_name).map(|t| t.speed).filter(|s| *s > 0.0).map(|s| format_bytes(s as u64));
+                                    self.push_upload_progress(&job.id, pct, size_part, speed).await;
+                                }
+                            }
+                            Err(e) => {
+                                rc_fails += 1;
+                                if rc_fails >= RC_MAX_FAILS {
+                                    log.line(&format!("attempt={attempt} event=rc-fallback poll-failed: {e}"));
+                                    self.append_upload_retry_log(job, &format!("rc-fallback poll-failed: {e}")).await;
+                                    rc = None;
+                                    rc_given_up = true;
+                                    watch = StallWatch::new(std::time::Instant::now());
+                                }
+                            }
+                        }
+                    }
                 }
-                if watch.stalled(std::time::Instant::now(), self.stall_limit) {
+                let now = std::time::Instant::now();
+                let hit = if rc.is_some() {
+                    stall_limit = rc_watch.limit(self.stall_limit, self.finalize_limit);
+                    rc_watch.stalled(now, self.stall_limit, self.finalize_limit)
+                } else {
+                    stall_limit = self.stall_limit;
+                    watch.stalled(now, self.stall_limit)
+                };
+                if hit {
                     stalled = true;
                     break;
                 }
-                if let Some((pct, size_part, speed_part)) = progress.observe(&line) {
-                    self.update_job(
-                        &job.id,
-                        None,
-                        Some(pct),
-                        Some(JobStage::Code("uploading")),
-                        None,
-                        None,
-                    )
-                    .await;
-                    self.update_job_stats(
-                        &job.id,
-                        size_part,
-                        speed_part,
-                        Some("upload".into()),
-                        Some("1/1".into()),
-                    )
-                    .await;
-                }
+            }
+            if use_rc && !rc_given_up && rc.is_none() {
+                log.line(&format!("attempt={attempt} event=rc-no-announce (stderr-only progress)"));
+                self.append_upload_retry_log(job, "rc-no-announce (stderr-only progress)").await;
             }
         }
 
         if stalled {
             let _ = child.kill().await;
-            self.append_upload_retry_log(job, &format!("stall-killed bytes_total={total_bytes} tail={}", stderr_tail.trim().replace('\n', " | "))).await;
+            let event = format!("stall-killed attempt={attempt} bytes_total={total_bytes} rc=[{rc_summary}] tail={}", stderr_tail.trim().replace('\n', " | "));
+            log.line(&event);
+            self.append_upload_retry_log(job, &event).await;
             return Err(format!(
                 "{UPLOAD_STALL_PREFIX}: no progress for {:.1}s (rclone killed). Retry the job.",
-                self.stall_limit.as_secs_f32()
+                stall_limit.as_secs_f32()
             ));
         }
 
@@ -3975,6 +4718,7 @@ impl JobManager {
             Ok(r) => r.map_err(|e| format!("rclone failed: {e}"))?,
             Err(_) => {
                 let _ = child.kill().await;
+                log.line(&format!("attempt={attempt} event=exit-hang-killed"));
                 self.append_upload_retry_log(job, "exit-hang-killed").await;
                 return Err(format!("{UPLOAD_STALL_PREFIX}: rclone did not exit after output closed (killed)."));
             }
