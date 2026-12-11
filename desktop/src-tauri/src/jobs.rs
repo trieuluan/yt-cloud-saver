@@ -840,6 +840,11 @@ mod retry_tests {
     fn manager() -> Arc<JobManager> {
         let dir = std::env::temp_dir().join(format!("ytcs-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
+        // YTCL-136: `load_config` hydrates secrets, which hits the OS keychain. Keep unit
+        // tests off the real keychain (it deadlocks under concurrent access).
+        std::mem::forget(crate::secrets::test_support::install_fake_backend(
+            std::sync::Arc::new(crate::secrets::test_support::FakeKeyring::new()),
+        ));
         JobManager::new(dir.clone(), dir.join("bin"))
     }
     async fn add(m: &JobManager) { m.inner.lock().await.jobs.push(fixture()); }
@@ -966,6 +971,105 @@ mod retry_tests {
         assert_eq!(m.get(&first.id).await.unwrap().status, "cancelled");
         assert_eq!(m.get(&third.id).await.unwrap().status, "queued");
         m.cancel(&third.id).await.unwrap();
+    }
+
+    /// YTCL-136 regression. `retry_with_mode`/`remove` used to call `load_config()`
+    /// (→ OS keychain) while holding the job-manager `inner` lock. A stalled keychain
+    /// then froze *every* other operation, including `cancel` — the app froze when
+    /// cancelling a translation job. Timeboxed throughout: without the fix this fails
+    /// after 5s instead of hanging the suite.
+    #[test]
+    fn cancel_completes_while_keychain_stalled_during_retry() {
+        use crate::secrets::test_support::{install_fake_backend, FakeKeyring};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc as StdArc, Condvar, Mutex as StdMutex};
+        use std::time::{Duration, Instant};
+
+        let m = manager();
+        {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let mut state = m.inner.lock().await;
+                // Saturate every slot so `pump` never launches a real translate pipeline.
+                for i in 0..4 {
+                    state.running_jobs.insert(format!("block-{i}"));
+                }
+                let mut retry_job = fixture();
+                retry_job.id = "retry-job".into();
+                retry_job.kind = "translate".into();
+                retry_job.status = "error".into();
+                retry_job.video_id = Some("retry-video-id".into());
+                retry_job.quality = "Japanese".into();
+                let mut cancel_job = fixture();
+                cancel_job.id = "cancel-job".into();
+                cancel_job.kind = "translate".into();
+                cancel_job.status = "downloading".into();
+                cancel_job.video_id = Some("cancel-video-id".into());
+                state.jobs.push(retry_job);
+                state.jobs.push(cancel_job);
+            });
+        }
+
+        // Fake keychain whose first read blocks until we open the gate.
+        let gate = StdArc::new((StdMutex::new(false), Condvar::new()));
+        let entered = StdArc::new(AtomicBool::new(false));
+        let first_read = StdArc::new(AtomicBool::new(true));
+        let fake = StdArc::new(FakeKeyring::new());
+        {
+            let (gate, entered, first_read) = (gate.clone(), entered.clone(), first_read.clone());
+            fake.set_on_read(StdArc::new(move || {
+                if first_read.swap(false, Ordering::SeqCst) {
+                    entered.store(true, Ordering::SeqCst);
+                    let (lock, cv) = &*gate;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+            }));
+        }
+
+        let staller_mgr = Arc::clone(&m);
+        let staller = std::thread::spawn(move || {
+            let _guard = install_fake_backend(fake);
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let _ = staller_mgr.retry("retry-job", None).await;
+            });
+        });
+
+        // 1. The retry must actually reach the keychain and stall there.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !entered.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "retry never reached the keychain");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 2. `cancel` must complete even though the keychain is stalled — which it only
+        //    does if `retry` is not holding `inner` across `load_config`.
+        let cancel_mgr = Arc::clone(&m);
+        let canceller = std::thread::spawn(move || {
+            let _guard = install_fake_backend(StdArc::new(FakeKeyring::new()));
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                tokio::time::timeout(Duration::from_secs(5), cancel_mgr.cancel("cancel-job")).await
+            })
+        });
+
+        let cancel_outcome = canceller.join().expect("canceller panicked");
+        let cancelled = cancel_outcome
+            .ok()
+            .expect("cancel timed out while the keychain was stalled — `inner` is held across `load_config` (YTCL-136)");
+        assert_eq!(cancelled.expect("cancel returned no job").status, "cancelled");
+
+        // 3. Release the stalled retry so the test ends cleanly.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        staller.join().expect("staller panicked");
+        let _ = fs::remove_dir_all(&m.data_dir);
     }
     async fn phase(m: &JobManager, status: &str, pct: u8) {
         m.update_job("test", Some(status), Some(pct), None, None, None).await;
@@ -3720,6 +3824,9 @@ impl JobManager {
 
     pub async fn remove(self: &Arc<Self>, id: &str) -> bool {
         let _ = self.cancel(id).await;
+        // YTCL-136: `load_config` hydrates secrets (OS keychain, blocking). Never run it
+        // while holding `inner` — a stalled keychain would freeze cancel/enqueue/pump too.
+        let temp_dir = load_config(&self.data_dir).temp_dir;
         let mut state = self.inner.lock().await;
         let cleanup = state.jobs.iter().any(|j| j.id == id && j.kind == "cloud" && matches!(j.status.as_str(), "error" | "cancelled"))
             && !state.running_jobs.contains(id)
@@ -3730,7 +3837,7 @@ impl JobManager {
         if removed {
             self.persist_locked(&state.jobs);
             if cleanup {
-                let job_dir = PathBuf::from(load_config(&self.data_dir).temp_dir).join(id);
+                let job_dir = PathBuf::from(temp_dir).join(id);
                 if let Err(err) = fs::remove_dir_all(&job_dir) {
                     if err.kind() != std::io::ErrorKind::NotFound {
                         eprintln!("Failed to remove job directory {}: {err}", job_dir.display());
@@ -3751,6 +3858,9 @@ impl JobManager {
                 return Err(format!("Invalid retry track '{t}': expected 'ocr' or 'translate'"));
             }
         }
+        // YTCL-136: `load_config` hydrates secrets (OS keychain, blocking). Never run it
+        // while holding `inner` — a stalled keychain would freeze cancel/enqueue/pump too.
+        let mut config = load_config(&self.data_dir);
         let mut state = self.inner.lock().await;
         let Some(index) = state.jobs.iter().position(|job| job.id == id) else {
             return Err("Job not found".into());
@@ -3766,7 +3876,6 @@ impl JobManager {
             if state.jobs.iter().any(|job| job.id != id && job.kind == "translate" && job.video_id == old.video_id && is_active(&job.status)) {
                 return Err("Translation for this video is already active".into());
             }
-            let mut config = load_config(&self.data_dir);
             config.target_lang = old.quality.clone();
             config.retry_target_lang = Some(old.quality.clone());
             let mut job = old.clone();
@@ -3831,7 +3940,7 @@ impl JobManager {
             return Ok(Some(self.get(&job.id).await.unwrap_or(job)));
         }
         if is_active(&old.status) { return Err("Job is not available for retry".into()); }
-        if old.file_name.as_ref().is_some_and(|f| PathBuf::from(&load_config(&self.data_dir).temp_dir).join(&old.id).join(f).is_file()) {
+        if old.file_name.as_ref().is_some_and(|f| PathBuf::from(&config.temp_dir).join(&old.id).join(f).is_file()) {
             let job = &mut state.jobs[index];
             job.status = "queued".into(); job.progress = 0; job.stage_code = Some("queued".into());
             job.phase = None; job.step = None; job.phase_progress = 0; job.phase_total_bytes = None;

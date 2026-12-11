@@ -61,6 +61,12 @@ static KEYRING_OK: OnceLock<bool> = OnceLock::new();
 static CACHE: LazyLock<SecretCache> = LazyLock::new(SecretCache::new);
 static OS_KEYRING: OsKeyringBackend = OsKeyringBackend;
 
+/// YTCL-136: macOS Security.framework deadlocks under concurrent `SecKeychain*`
+/// calls (lock inversion inside `LocalFileLocker`/`KCCursor` — reproduced as
+/// `__psynch_mutexwait` forever when several threads hit the keychain at once).
+/// Serialize every OS-keychain call in-process; the app is single-process.
+static KEYRING_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum StoreRead {
     Found(String),
@@ -100,6 +106,7 @@ impl KeyringBackend for OsKeyringBackend {
     }
 
     fn get_password(&self, id: &str) -> StoreRead {
+        let _serial = KEYRING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         match keyring_entry(id) {
             Ok(entry) => match entry.get_password() {
                 Ok(v) if !v.is_empty() => StoreRead::Found(v),
@@ -111,6 +118,7 @@ impl KeyringBackend for OsKeyringBackend {
     }
 
     fn set_password(&self, id: &str, value: &str) -> StoreWrite {
+        let _serial = KEYRING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         match keyring_entry(id) {
             Ok(entry) if entry.set_password(value).is_ok() => StoreWrite::Ok,
             _ => StoreWrite::Error,
@@ -118,6 +126,7 @@ impl KeyringBackend for OsKeyringBackend {
     }
 
     fn delete_credential(&self, id: &str) -> StoreDelete {
+        let _serial = KEYRING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         match keyring_entry(id) {
             Ok(entry) => match entry.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => StoreDelete::Deleted,
@@ -435,6 +444,9 @@ fn keyring_entry(id: &str) -> Result<keyring::Entry, keyring::Error> {
 
 fn keyring_available() -> bool {
     *KEYRING_OK.get_or_init(|| {
+        // Probe touches the real keychain — same serialization rule as the
+        // OsKeyringBackend methods (see KEYRING_LOCK).
+        let _serial = KEYRING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(entry) = keyring::Entry::new(&keyring_service(), "__ytcs_probe__") else {
             return false;
         };
