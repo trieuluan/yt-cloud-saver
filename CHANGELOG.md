@@ -2,6 +2,11 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.9] - 2026-12-20
+
+### Fixed
+- **macOS `.app` download failure (`Errno 30: Read-only file system`):** All `yt-dlp` invocations use the shared `tools::ytdlp_command` with a dedicated writable working and temporary directory (`current_dir`, `TMPDIR`/`TEMP`/`TMP`, and `--paths temp:`). Preserved symlinks and shims (`argv[0]`), excluded temporary entries from download output scanning, and cleaned up `.ytdlp-tmp` after downloads.
+
 ## [1.4.8] - 2026-12-11
 
 ### Fixed

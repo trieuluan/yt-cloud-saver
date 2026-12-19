@@ -6331,7 +6331,7 @@ dependencies = [
 
 [[package]]
 name = "yt-cloud-saver-desktop"
-version = "1.4.8"
+version = "1.4.9"
 dependencies = [
  "axum",
  "blake3",
