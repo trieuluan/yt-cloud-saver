@@ -1,5 +1,5 @@
 use crate::config::{load_config, AppConfig};
-use crate::tools::{build_env_path, find_binary, whisper_model_path};
+use crate::tools::{build_env_path, find_binary, whisper_model_path, ytdlp_command};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -2645,13 +2645,11 @@ async fn download_compressed_audio_for_ocr(
     }
     dl_args.push(url.to_string());
 
-    let dl_ok = Command::new(ytdlp)
-        .args(&dl_args)
-        .env("PATH", build_env_path(bin_dir))
-        .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let dl_ok = match ytdlp_command(ytdlp, bin_dir, tmp_dir) {
+        Ok(mut command) => command.args(&dl_args).output().await
+            .map(|output| output.status.success()).unwrap_or(false),
+        Err(_) => false,
+    };
 
     if dl_ok && audio_raw.is_file() {
         return Some(audio_raw);
@@ -3848,9 +3846,8 @@ async fn fetch_yt_vtt_bundle(
         args.extend(["--cookies-from-browser", cookies_browser]);
     }
     args.push(url);
-    let _ = Command::new(ytdlp)
+    let _ = ytdlp_command(ytdlp, bin_dir, tmp_dir).ok()?
         .args(&args)
-        .env("PATH", build_env_path(bin_dir))
         .output()
         .await;
     for vtt_path in select_vtt(tmp_dir, target_lang, video_language) {
@@ -3933,7 +3930,7 @@ where
             info_args.extend(["--cookies-from-browser", &config.cookies_browser]);
         }
         info_args.push(url);
-        let info = Command::new(&ytdlp).args(&info_args).env("PATH", build_env_path(bin_dir))
+        let info = ytdlp_command(&ytdlp, bin_dir, &tmp_dir)?.args(&info_args)
             .output().await.ok().filter(|out| out.status.success())
             .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok()).unwrap_or_default();
         let video_language = info.get("language").and_then(Value::as_str).unwrap_or("").to_string();
@@ -4221,9 +4218,8 @@ where
             "download_audio",
             "Downloading audio...",
         ));
-        let mut dl_child = Command::new(ytdlp)
+        let mut dl_child = ytdlp_command(ytdlp, bin_dir, tmp_dir)?
             .args(&dl_args)
-            .env("PATH", build_env_path(bin_dir))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)

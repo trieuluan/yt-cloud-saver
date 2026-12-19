@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::ocr::signs::{extract_frame_signs, merge_sign_frames, FrameSignCandidate};
 use crate::ocr::{create_ocr_backend, HardsubBox, LockedRoiInfo, OcrTextBox, SignCue};
-use crate::tools::{build_env_path, find_binary};
+use crate::tools::{find_binary, ytdlp_command};
 use crate::translate::{lang_key, SubtitleCue};
 use std::collections::HashMap;
 use std::fs;
@@ -585,9 +585,8 @@ where
         "download_video",
         "Downloading lightweight H.264 video stream for OCR...",
     ));
-    let mut child = Command::new(ytdlp)
+    let mut child = ytdlp_command(ytdlp, bin_dir, tmp_dir)?
         .args(&args)
-        .env("PATH", build_env_path(bin_dir))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)

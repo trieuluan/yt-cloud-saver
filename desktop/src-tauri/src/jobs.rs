@@ -1,7 +1,7 @@
 use crate::config::{load_config, AppConfig, SubtitleEmbedMode};
 use crate::tools::{
     build_env_path, find_binary, scan_remote_videos, scan_subtitle_video_ids, verify_remote_ready,
-    CloudFileInfo,
+    CloudFileInfo, ytdlp_command,
 };
 use crate::translate::{classify_track_error, iso639_2_lang_code, languages_match, load_cached_subtitles, translate_video_subtitles, translate_video_subtitles_with_options, write_srt_file, SubtitleBundle, TrackError, TranslateEvent, ALREADY_TARGET_LANG_PREFIX};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -848,6 +848,42 @@ mod retry_tests {
         JobManager::new(dir.clone(), dir.join("bin"))
     }
     async fn add(m: &JobManager) { m.inner.lock().await.jobs.push(fixture()); }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_uses_writable_temp_and_ignores_artifacts() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ytdlp-test-{}", Uuid::new_v4()));
+        let bin = root.join("bin");
+        let work = root.join("job");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let script = bin.join("yt-dlp");
+        fs::write(&script, r##"#!/bin/sh
+set -eu
+test "$(pwd -P)" = "$(cd "$(dirname "$TMPDIR")" && pwd -P)"
+test "$TMPDIR" = "$TEMP" && test "$TEMP" = "$TMP"
+test "$1" = --paths && test "$2" = "temp:$TMPDIR"
+case " $* " in *" --cookies-from-browser safari "*) ;; *) exit 1 ;; esac
+touch "$TMPDIR/cookies.tmp" .ytdlp-tmp-file leftover.tmp
+test -f "$TMPDIR/cookies.tmp"
+mkdir -p ignored-directory.mp4
+if [ -f "$(dirname "$0")/produce-output" ]; then touch result.mkv; fi
+if [ -f "$(dirname "$0")/fail" ]; then exit 1; fi
+"##).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = JobManager::new(root.clone(), bin);
+        assert!(manager.download_video(&fixture(), &work, "safari").await.is_err());
+        assert!(!work.join(".ytdlp-tmp").exists());
+        fs::write(manager.bin_dir.join("produce-output"), "").unwrap();
+        let result = manager.download_video(&fixture(), &work, "safari").await.unwrap();
+        assert_eq!(result, work.join("result.mkv"));
+        assert!(!work.join(".ytdlp-tmp").exists());
+        fs::write(manager.bin_dir.join("fail"), "").unwrap();
+        assert!(manager.download_video(&fixture(), &work, "safari").await.is_err());
+        assert!(!work.join(".ytdlp-tmp").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn deleting_failed_job_removes_only_its_temp_directory() {
@@ -4426,9 +4462,8 @@ impl JobManager {
         }
         args.push(job.url.clone());
 
-        let mut child = Command::new(ytdlp)
+        let mut child = ytdlp_command(&ytdlp, &self.bin_dir, job_dir)?
             .args(&args)
-            .env("PATH", build_env_path(&self.bin_dir))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -4496,6 +4531,7 @@ impl JobManager {
             }
 
         }, child.wait_with_output());
+        let _ = fs::remove_dir_all(job_dir.join(".ytdlp-tmp"));
         let out = out.map_err(|e| format!("yt-dlp failed: {e}"))?;
 
         if !out.status.success() {
@@ -4512,7 +4548,9 @@ impl JobManager {
         for entry in entries.flatten() {
             let p = entry.path();
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name.ends_with(".part") || name.ends_with(".ytdl") || name.ends_with(".info.json") {
+            if !entry.file_type().map(|kind| kind.is_file()).unwrap_or(false)
+                || name.starts_with(".ytdlp-tmp") || name.ends_with(".tmp")
+                || name.ends_with(".part") || name.ends_with(".ytdl") || name.ends_with(".info.json") {
                 continue;
             }
             if name.ends_with(".mp4") {

@@ -192,6 +192,29 @@ pub fn parse_subtitle_video_ids(json: &[u8]) -> Result<std::collections::HashSet
         .collect())
 }
 
+pub fn ytdlp_command(ytdlp: &Path, bin_dir: &Path, work_dir: &Path) -> Result<Command, String> {
+    std::fs::create_dir_all(work_dir).map_err(|e| format!("Failed to create yt-dlp working directory: {e}"))?;
+    let work_dir = std::fs::canonicalize(work_dir).map_err(|e| e.to_string())?;
+    if work_dir.parent().is_none() {
+        return Err("yt-dlp working directory cannot be a filesystem root".into());
+    }
+    let tmp_dir = work_dir.join(".ytdlp-tmp");
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("Failed to create yt-dlp temp directory: {e}"))?;
+    let tmp_dir = std::fs::canonicalize(tmp_dir).map_err(|e| e.to_string())?;
+    let executable = if ytdlp.is_absolute() {
+        ytdlp.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|e| e.to_string())?.join(ytdlp)
+    };
+    let mut temp_path = std::ffi::OsString::from("temp:");
+    temp_path.push(&tmp_dir);
+    let mut command = Command::new(executable);
+    command.current_dir(work_dir).env("PATH", build_env_path(bin_dir))
+        .env("TMPDIR", &tmp_dir).env("TEMP", &tmp_dir).env("TMP", &tmp_dir)
+        .arg("--paths").arg(temp_path);
+    Ok(command)
+}
+
 pub fn build_env_path(bin_dir: &Path) -> String {
     let current = std::env::var("PATH").unwrap_or_default();
     let sep = if cfg!(windows) { ";" } else { ":" };
@@ -703,6 +726,23 @@ pub fn remove_whisper_model(data_dir: &Path, model_name: &str) -> Result<(), Str
 #[cfg(test)]
 mod cloud_scan_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ytdlp_command_preserves_symlink_path() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("ytdlp-symlink-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("target");
+        let link = root.join("yt-dlp");
+        std::fs::write(&target, "#!/bin/sh\nprintf '%s' \"$0\"\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&target, &link).unwrap();
+        let output = ytdlp_command(&link, &root, &root.join("work")).unwrap().output().await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(std::path::Path::new(std::str::from_utf8(&output.stdout).unwrap()), link);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn parses_modtime_and_title_from_lsjson_sample() {
