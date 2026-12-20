@@ -1,7 +1,29 @@
 const TheaterPlayer = (() => {
   const SUB_MODES = ['bilingual', 'translated', 'original', 'off'];
-  const PLAYBACK_RATES = [0.75, 1.0, 1.25, 1.5, 2.0];
+  const PLAYBACK_RATES = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
   const FONT_SIZES = [14, 16, 18, 21];
+
+  const ICONS = {
+    play: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M8 5v14l11-7z"/></svg>',
+    pause: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>',
+    next: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>',
+    volHigh: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>',
+    volLow: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M5 9v6h4l5 5V4L9 9H5zm11.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/></svg>',
+    volMute: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/></svg>',
+    cc: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M19 4H5a2 2 0 00-2 2v12a2 2 0 002 2h14a2 2 0 002-2V6a2 2 0 00-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1a1 1 0 01-1 1H7a1 1 0 01-1-1v-4a1 1 0 011-1h3a1 1 0 011 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1a1 1 0 01-1 1h-3a1 1 0 01-1-1v-4a1 1 0 011-1h3a1 1 0 011 1v1z"/></svg>',
+    dub: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 11v3a2 2 0 002 2h1v-6H6a2 2 0 00-2 2zM20 11v3a2 2 0 01-2 2h-1v-6h1a2 2 0 012 2z"/><path d="M5 11a7 7 0 0114 0"/><path d="M10 13v4M12 11v8M14 13v4"/></svg>',
+    settings: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 00.12-.61l-1.92-3.32a.49.49 0 00-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.48.48 0 00-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 00-.59.22L2.74 8.87a.48.48 0 00.12.61l2.03 1.58c-.05.3-.07.62-.07.94s.02.64.07.94l-2.03 1.58a.49.49 0 00-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 00-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1112 8.4a3.6 3.6 0 010 7.2z"/></svg>',
+    pip: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M19 11h-8v6h8v-6zm4 8V4.98C23 3.88 22.1 3 21 3H3c-1.1 0-2 .88-2 1.98V19c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2zm-2 .02H3V4.97h18v14.05z"/></svg>',
+    fullscreenEnter: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>',
+    fullscreenExit: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/></svg>',
+    check: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>',
+    chevron: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg>',
+    back: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>',
+    speed: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M10 8v8l6-4-6-4zm1.5-6C6.25 2 2 6.25 2 11.5S6.25 21 11.5 21 21 16.75 21 11.5 16.75 2 11.5 2zm0 17C7.36 19 4 15.64 4 11.5S7.36 4 11.5 4 19 7.36 19 11.5 15.64 19 11.5 19z"/></svg>',
+    font: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M9 4v3h5v12h3V7h5V4H9zm-6 8h3v7h3v-7h3V9H3v3z"/></svg>',
+    seekBack: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M11 18V6l-8.5 6 8.5 6zm.5-6l8.5 6V6l-8.5 6z"/></svg>',
+    seekFwd: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z"/></svg>',
+  };
 
   const shortcutAction = (key) => ({ ' ': 'play', k: 'play', ArrowLeft: 'back5', j: 'back10', ArrowRight: 'forward5', l: 'forward10', m: 'mute', f: 'fullscreen', c: 'subtitles' }[key] || null);
 
@@ -123,7 +145,9 @@ const TheaterPlayer = (() => {
     let customQueueTitle = null;
     let librarySnapshot = [];
     let subBundle = null;
+    let subLoading = false;
     let subMode = 'bilingual';
+    let lastActiveSubMode = 'bilingual';
     let fontSize = 16;
     let dubEnabled = false;
     let normalVolume = 0.85;
@@ -134,6 +158,7 @@ const TheaterPlayer = (() => {
     let cueSearchQuery = '';
     let autoScrollCues = true;
     let playbackRate = 1.0;
+    let settingsView = null; // null | 'root' | 'speed' | 'subtitles' | 'fontsize' | 'dubbing'
 
     let dubAudioEl = null;
     let lastSpokenIdx = -1;
@@ -146,9 +171,33 @@ const TheaterPlayer = (() => {
     let duckRestoreTimer = null;
     let activeRaf = null;
     let isScrubbing = false;
+    let isVolDragging = false;
+    let suppressNextVideoClick = false;
     let controlsTimer = null;
     let feedbackTimer = null;
+    let volPeekTimer = null;
+    let stageToastTimer = null;
     const ttsCache = new Map();
+
+    const hasSubCues = () => Array.isArray(subBundle?.cues) && subBundle.cues.length > 0;
+
+    const subModeShortName = (mode) => {
+      switch (mode) {
+        case 'bilingual': return 'Song ngữ';
+        case 'translated': return 'Tiếng Việt';
+        case 'original': return 'Phụ đề gốc';
+        default: return 'Tắt';
+      }
+    };
+
+    const flashStageToast = (msg) => {
+      const el = container.querySelector('#tpStageToast');
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(stageToastTimer);
+      stageToastTimer = setTimeout(() => el.classList.remove('show'), 1600);
+    };
 
     const clearDuckRestoreTimer = () => {
       if (duckRestoreTimer) {
@@ -173,20 +222,210 @@ const TheaterPlayer = (() => {
 
     const syncVolumeControls = () => {
       const slider = container.querySelector('#tpVolumeSlider');
-      const label = container.querySelector('#tpVolumeLabel');
+      const fillEl = container.querySelector('#tpVolFill');
+      const thumbEl = container.querySelector('#tpVolThumb');
+      const tipEl = container.querySelector('#tpVolTip');
       const muteBtn = container.querySelector('#tpMuteBtn');
+      const muteIcon = container.querySelector('#tpMuteIcon');
+      const muteTip = container.querySelector('#tpMuteTip');
       const prefs = getPlayerPrefs() || {};
       const duckTarget = prefs.dubDuckMode === 'mute_original' ? 0 : Number(prefs.dubVolume ?? 0.15);
       const effectivePct = isMuted
         ? 0
         : Math.round((isDucked ? Math.min(normalVolume, duckTarget) : normalVolume) * 100);
-      if (slider) slider.value = String(effectivePct);
-      if (label) {
-        label.textContent = `${effectivePct}%`;
-        label.classList.toggle('is-ducked', Boolean(!isMuted && isDucked));
+      if (slider) {
+        slider.setAttribute('aria-valuenow', String(effectivePct));
+        slider.setAttribute('aria-valuetext', `${effectivePct}%`);
       }
-      if (muteBtn) {
-        muteBtn.textContent = isMuted || effectivePct === 0 ? '🔇' : (effectivePct < 35 ? '🔉' : '🔊');
+      if (fillEl) fillEl.style.width = `${effectivePct}%`;
+      if (thumbEl) thumbEl.style.left = `${effectivePct}%`;
+      if (tipEl) {
+        tipEl.textContent = !isMuted && isDucked ? `${effectivePct}% (Nền AI)` : `${effectivePct}%`;
+        tipEl.classList.toggle('is-ducked', Boolean(!isMuted && isDucked));
+      }
+      const iconSvg = (isMuted || effectivePct === 0)
+        ? ICONS.volMute
+        : (effectivePct < 50 ? ICONS.volLow : ICONS.volHigh);
+      if (muteIcon) muteIcon.innerHTML = iconSvg;
+      else if (muteBtn) muteBtn.innerHTML = iconSvg;
+      if (muteTip) muteTip.textContent = (isMuted || effectivePct === 0) ? 'Bật tiếng (m)' : 'Tắt tiếng (m)';
+      if (muteBtn) muteBtn.setAttribute('aria-label', (isMuted || effectivePct === 0) ? 'Bật tiếng (m)' : 'Tắt tiếng (m)');
+    };
+
+    const syncControlBarState = () => {
+      const cuesReady = hasSubCues();
+      const subBtn = container.querySelector('#tpSubBtn');
+      const subTip = container.querySelector('#tpSubTip');
+      if (subBtn) {
+        const available = !subLoading && cuesReady;
+        const active = available && subMode !== 'off';
+        subBtn.classList.toggle('is-unavailable', !available);
+        subBtn.classList.toggle('is-on', active);
+        subBtn.setAttribute('aria-disabled', available ? 'false' : 'true');
+        const tipText = subLoading
+          ? 'Đang kiểm tra phụ đề…'
+          : (!cuesReady
+            ? 'Video chưa có phụ đề'
+            : (active ? `Phụ đề: ${subModeShortName(subMode)} (c)` : 'Bật phụ đề (c)'));
+        if (subTip) subTip.textContent = tipText;
+        subBtn.setAttribute('aria-label', tipText);
+      }
+
+      const dubBtn = container.querySelector('#tpDubBtn');
+      const dubTip = container.querySelector('#tpDubTip');
+      if (dubBtn) {
+        const available = !subLoading && cuesReady;
+        const active = available && dubEnabled;
+        dubBtn.classList.toggle('is-unavailable', !available);
+        dubBtn.classList.toggle('is-dub-on', active);
+        dubBtn.setAttribute('aria-disabled', available ? 'false' : 'true');
+        const tipText = subLoading
+          ? 'Đang kiểm tra phụ đề…'
+          : (!cuesReady
+            ? 'Chưa có phụ đề để thuyết minh'
+            : (active ? 'Thuyết minh AI: Đang bật' : 'Bật Thuyết minh AI'));
+        if (dubTip) dubTip.textContent = tipText;
+        dubBtn.setAttribute('aria-label', tipText);
+      }
+
+      const gearBadge = container.querySelector('#tpGearBadge');
+      if (gearBadge) {
+        gearBadge.textContent = `${playbackRate}×`;
+        gearBadge.classList.toggle('hidden', playbackRate === 1.0);
+      }
+
+      const fsIcon = container.querySelector('#tpFullscreenIcon');
+      const fsTip = container.querySelector('#tpFullscreenTip');
+      const isFs = typeof document !== 'undefined' && Boolean(document.fullscreenElement);
+      if (fsIcon) fsIcon.innerHTML = isFs ? ICONS.fullscreenExit : ICONS.fullscreenEnter;
+      if (fsTip) fsTip.textContent = isFs ? 'Thoát toàn màn hình (f)' : 'Toàn màn hình (f)';
+    };
+
+    const renderSettingsMenu = () => {
+      const menu = container.querySelector('#tpSettingsMenu');
+      const btn = container.querySelector('#tpSettingsBtn');
+      const deck = container.querySelector('.tp-deck');
+      const isOpen = Boolean(settingsView);
+      if (btn) {
+        btn.classList.toggle('is-open', isOpen);
+        btn.setAttribute('aria-expanded', String(isOpen));
+      }
+      if (deck) deck.classList.toggle('menu-open', isOpen);
+      if (!menu) return;
+      menu.classList.toggle('is-open', isOpen);
+      if (!isOpen) return;
+
+      const cuesReady = hasSubCues();
+      const prefs = getPlayerPrefs() || {};
+      const duckVal = prefs.dubDuckMode === 'mute_original' ? 0 : Number(prefs.dubVolume ?? 0.15);
+
+      if (settingsView === 'root') {
+        const rateText = playbackRate === 1.0 ? 'Chuẩn' : `${playbackRate}×`;
+        const ccText = subLoading ? 'Đang tải…' : (cuesReady ? subModeShortName(subMode) : 'Chưa có phụ đề');
+        const dubText = !cuesReady
+          ? 'Cần phụ đề'
+          : (dubEnabled ? `Bật · Nền ${Math.round(duckVal * 100)}%` : 'Tắt');
+        menu.innerHTML = `
+          <button class="tpm-row" type="button" data-tp-snav="speed">
+            <span class="tpm-row-left">${ICONS.speed}<span>Tốc độ phát</span></span>
+            <span class="tpm-row-right"><span>${rateText}</span>${ICONS.chevron}</span>
+          </button>
+          <button class="tpm-row${cuesReady ? '' : ' is-disabled'}" type="button" data-tp-snav="${cuesReady ? 'subtitles' : ''}">
+            <span class="tpm-row-left">${ICONS.cc}<span>Phụ đề / CC</span></span>
+            <span class="tpm-row-right"><span>${ccText}</span>${cuesReady ? ICONS.chevron : ''}</span>
+          </button>
+          <button class="tpm-row${cuesReady ? '' : ' is-disabled'}" type="button" data-tp-snav="${cuesReady ? 'fontsize' : ''}">
+            <span class="tpm-row-left">${ICONS.font}<span>Cỡ chữ phụ đề</span></span>
+            <span class="tpm-row-right"><span>${cuesReady ? `${fontSize}px` : '—'}</span>${cuesReady ? ICONS.chevron : ''}</span>
+          </button>
+          <button class="tpm-row${cuesReady ? '' : ' is-disabled'}" type="button" data-tp-snav="${cuesReady ? 'dubbing' : ''}">
+            <span class="tpm-row-left">${ICONS.dub}<span>Thuyết minh AI</span></span>
+            <span class="tpm-row-right"><span>${dubText}</span>${cuesReady ? ICONS.chevron : ''}</span>
+          </button>`;
+        return;
+      }
+
+      if (settingsView === 'speed') {
+        menu.innerHTML = `
+          <div class="tpm-header">
+            <button class="tpm-back-btn" type="button" data-tp-snav="root" aria-label="Quay lại">${ICONS.back}</button>
+            <span class="tpm-title">Tốc độ phát</span>
+          </div>
+          ${PLAYBACK_RATES.map((r) => `
+            <button class="tpm-opt${playbackRate === r ? ' selected' : ''}" type="button" data-tp-srate="${r}">
+              <span class="tpm-check">${playbackRate === r ? ICONS.check : ''}</span>
+              <span>${r === 1.0 ? 'Chuẩn (1×)' : `${r}×`}</span>
+            </button>`).join('')}`;
+        return;
+      }
+
+      if (settingsView === 'subtitles') {
+        const modes = [
+          { id: 'bilingual', label: 'Song ngữ (Tiếng Việt + Gốc)' },
+          { id: 'translated', label: 'Chỉ Tiếng Việt' },
+          { id: 'original', label: 'Chỉ Phụ đề gốc' },
+          { id: 'off', label: 'Tắt phụ đề' },
+        ];
+        menu.innerHTML = `
+          <div class="tpm-header">
+            <button class="tpm-back-btn" type="button" data-tp-snav="root" aria-label="Quay lại">${ICONS.back}</button>
+            <span class="tpm-title">Phụ đề / CC (${subBundle?.cues?.length || 0} câu)</span>
+          </div>
+          ${modes.map((m) => `
+            <button class="tpm-opt${subMode === m.id ? ' selected' : ''}" type="button" data-tp-ssub="${m.id}">
+              <span class="tpm-check">${subMode === m.id ? ICONS.check : ''}</span>
+              <span>${m.label}</span>
+            </button>`).join('')}`;
+        return;
+      }
+
+      if (settingsView === 'fontsize') {
+        const sizes = [
+          { px: 14, label: 'Nhỏ (14px)' },
+          { px: 16, label: 'Chuẩn (16px)' },
+          { px: 18, label: 'Lớn (18px)' },
+          { px: 21, label: 'Rất lớn (21px)' },
+        ];
+        menu.innerHTML = `
+          <div class="tpm-header">
+            <button class="tpm-back-btn" type="button" data-tp-snav="root" aria-label="Quay lại">${ICONS.back}</button>
+            <span class="tpm-title">Cỡ chữ phụ đề</span>
+          </div>
+          ${sizes.map((s) => `
+            <button class="tpm-opt${fontSize === s.px ? ' selected' : ''}" type="button" data-tp-sfont="${s.px}">
+              <span class="tpm-check">${fontSize === s.px ? ICONS.check : ''}</span>
+              <span>${s.label}</span>
+            </button>`).join('')}`;
+        return;
+      }
+
+      if (settingsView === 'dubbing') {
+        const ducks = [
+          { val: 0, mode: 'mute_original', label: 'Tắt hẳn tiếng gốc (0%)' },
+          { val: 0.15, mode: 'duck', label: 'Hạ nhỏ tiếng gốc (15%)' },
+          { val: 0.30, mode: 'duck', label: 'Hạ vừa tiếng gốc (30%)' },
+        ];
+        menu.innerHTML = `
+          <div class="tpm-header">
+            <button class="tpm-back-btn" type="button" data-tp-snav="root" aria-label="Quay lại">${ICONS.back}</button>
+            <span class="tpm-title">Thuyết minh AI</span>
+          </div>
+          <button class="tpm-opt${dubEnabled ? ' selected' : ''}" type="button" data-tp-sdub-toggle="1">
+            <span class="tpm-check">${dubEnabled ? ICONS.check : ''}</span>
+            <span>Đọc thuyết minh tiếng Việt: ${dubEnabled ? 'Đang BẬT' : 'Đang TẮT'}</span>
+          </button>
+          <div class="tpm-sep"></div>
+          <div class="tpm-subhead">Âm nền video gốc khi thuyết minh</div>
+          ${ducks.map((d) => {
+            const isSel = d.val === 0
+              ? prefs.dubDuckMode === 'mute_original'
+              : (prefs.dubDuckMode !== 'mute_original' && Math.abs(duckVal - d.val) < 0.02);
+            return `
+              <button class="tpm-opt${isSel ? ' selected' : ''}" type="button" data-tp-sduck="${d.val}" data-tp-sduck-mode="${d.mode}">
+                <span class="tpm-check">${isSel ? ICONS.check : ''}</span>
+                <span>${d.label}</span>
+              </button>`;
+          }).join('')}`;
       }
     };
 
@@ -211,6 +450,11 @@ const TheaterPlayer = (() => {
       mediaLoadSeq += 1;
       clearTimeout(controlsTimer);
       clearTimeout(feedbackTimer);
+      clearTimeout(volPeekTimer);
+      clearTimeout(stageToastTimer);
+      settingsView = null;
+      isVolDragging = false;
+      suppressNextVideoClick = false;
       stopDub(true);
       clearAutoNextTimer();
       if (activeRaf) {
@@ -378,7 +622,7 @@ const TheaterPlayer = (() => {
         }
       }
       if (!box) return;
-      if (subMode === 'off' || !cue) {
+      if (!hasSubCues() || subMode === 'off' || !cue) {
         box.classList.add('hidden');
         return;
       }
@@ -407,6 +651,8 @@ const TheaterPlayer = (() => {
       const knobEl = container.querySelector('#tpSeekKnob');
       const bufEl = container.querySelector('#tpSeekBuf');
       const playBtn = container.querySelector('#tpPlayToggle');
+      const playIcon = container.querySelector('#tpPlayIcon');
+      const playTip = container.querySelector('#tpPlayTip');
       const timeline = container.querySelector('#tpTimeline');
       const dur = Number(v.duration) || Number(currentItem.durationSec) || 0;
       const pos = Number(v.currentTime) || 0;
@@ -428,8 +674,12 @@ const TheaterPlayer = (() => {
         bufEl.style.width = `${Math.min(100, Math.max(0, (bufEnd / dur) * 100))}%`;
       }
       if (playBtn) {
-        playBtn.textContent = v.paused ? '▶' : '⏸';
-        playBtn.setAttribute('aria-label', v.paused ? 'Phát' : 'Dừng');
+        const label = v.paused ? 'Phát (k)' : 'Tạm dừng (k)';
+        const svg = v.paused ? ICONS.play : ICONS.pause;
+        if (playIcon) playIcon.innerHTML = svg;
+        else playBtn.innerHTML = svg;
+        if (playTip) playTip.textContent = label;
+        playBtn.setAttribute('aria-label', label);
       }
     };
 
@@ -576,8 +826,12 @@ const TheaterPlayer = (() => {
 
       const resumeMeta = container.querySelector('#tpResumeSubCount');
       if (resumeMeta) {
-        resumeMeta.textContent = cues.length ? `Song ngữ (${cues.length} câu)` : 'Chưa có phụ đề';
+        resumeMeta.textContent = subLoading
+          ? 'Đang nạp phụ đề…'
+          : (cues.length ? `Song ngữ (${cues.length} câu)` : 'Chưa có phụ đề');
       }
+      syncControlBarState();
+      renderSettingsMenu();
     };
 
     const mountPlayerShell = () => {
@@ -648,6 +902,7 @@ const TheaterPlayer = (() => {
                 </div>
               </div>
 
+              <div id="tpStageToast" class="tp-stage-toast" role="status" aria-live="polite"></div>
               <div id="tpFeedback" class="tp-feedback" aria-hidden="true"></div>
               <div id="tpSubOverlay" class="tp-sub-overlay hidden"></div>
               <div id="tpNextOverlay" class="tp-next-overlay hidden">
@@ -660,36 +915,76 @@ const TheaterPlayer = (() => {
                   <button class="btn-ghost btn-xs" type="button" data-tp-cancel-next>Huỷ</button>
                 </div>
               </div>
-            <div class="tp-deck">
-              <div class="tp-scrubber-row">
-                <div id="tpTimeline" class="tp-timeline" role="slider" aria-label="Thanh tua video" aria-valuemin="0" aria-valuemax="${Math.floor(resumeDur)}" aria-valuenow="${Math.floor(resumePos)}" tabindex="0">
-                  <div id="tpSeekBuf" class="tp-timeline-buf"></div>
-                  <div id="tpSeekFill" class="tp-timeline-fill" style="width:${resumePct}%"></div>
-                  <span id="tpSeekTooltip" class="tp-seek-tooltip"></span>
-                  <div id="tpSeekKnob" class="tp-timeline-knob" style="left:${resumePct}%"></div>
-                </div>
-              </div>
-              <div class="tp-controls-row">
-                <div class="tp-ctrl-group">
-                  <button id="tpPlayToggle" class="btn-ghost btn-xs" type="button" aria-label="Phát hoặc dừng">${isStagedPaused ? '▶' : '⏸'}</button>
-                  ${nextVid ? '<button class="btn-ghost btn-xs" type="button" data-tp-play-next aria-label="Video kế tiếp">⏭</button>' : ''}
-                  <button id="tpBack5Btn" class="btn-ghost btn-xs" type="button" title="Lùi 5 giây">↺ 5s</button>
-                  <button id="tpFwd5Btn" class="btn-ghost btn-xs" type="button" title="Tiến 5 giây">5s ↻</button>
-                  <div class="tp-vol-box" title="Âm lượng video gốc">
-                    <button id="tpMuteBtn" class="tp-mute-btn" type="button" aria-label="Tắt hoặc bật tiếng">🔊</button>
-                    <input id="tpVolumeSlider" class="tp-vol-slider" type="range" min="0" max="100" value="${Math.round(normalVolume * 100)}" aria-label="Thanh trượt âm lượng" />
-                    <span id="tpVolumeLabel" class="tp-vol-pct">${Math.round(normalVolume * 100)}%</span>
+              <div id="tpSettingsMenu" class="tp-settings-menu" role="menu" aria-label="Cài đặt trình phát"></div>
+              <div class="tp-deck">
+                <div class="tp-scrubber-row">
+                  <div id="tpTimeline" class="tp-timeline" role="slider" aria-label="Thanh tua video" aria-valuemin="0" aria-valuemax="${Math.floor(resumeDur)}" aria-valuenow="${Math.floor(resumePos)}" tabindex="0">
+                    <div class="tp-timeline-rail">
+                      <div id="tpSeekBuf" class="tp-timeline-buf"></div>
+                      <div id="tpSeekHover" class="tp-timeline-hover"></div>
+                      <div id="tpSeekFill" class="tp-timeline-fill" style="width:${resumePct}%"></div>
+                      <div id="tpSeekKnob" class="tp-timeline-knob" style="left:${resumePct}%"></div>
+                    </div>
+                    <span id="tpSeekTooltip" class="tp-seek-tooltip"></span>
                   </div>
-                  <span class="tp-time mono-time"><span id="tpCurTime">${formatTime(resumePos)}</span> / <span id="tpDurTime">${formatTime(resumeDur)}</span></span>
                 </div>
-                <div class="tp-ctrl-group">
-                  <button id="tpSubBtn" class="btn-ghost btn-xs${subMode !== 'off' ? ' is-on' : ''}" type="button">${subModeLabel(subMode)}</button>
-                  <button id="tpDubBtn" class="btn-ghost btn-xs${dubEnabled ? ' is-dub-on' : ''}" type="button">${dubEnabled ? '🎙 Thuyết minh: BẬT' : '🔇 Thuyết minh: TẮT'}</button>
-                  <button id="tpRateBtn" class="btn-ghost btn-xs" type="button">${playbackRate}×</button>
-                  <button id="tpFullscreenBtn" class="btn-ghost btn-xs" type="button" title="Toàn màn hình">⛶</button>
+                <div class="tp-controls-row">
+                  <div class="tp-ctrl-left">
+                    <button id="tpPlayToggle" class="tp-icon-btn" type="button" aria-label="${isStagedPaused ? 'Phát (k)' : 'Tạm dừng (k)'}">
+                      <span id="tpPlayIcon">${isStagedPaused ? ICONS.play : ICONS.pause}</span>
+                      <span id="tpPlayTip" class="tp-tip tip-left">${isStagedPaused ? 'Phát (k)' : 'Tạm dừng (k)'}</span>
+                    </button>
+                    ${nextVid ? `
+                      <button id="tpNextBtn" class="tp-icon-btn" type="button" data-tp-play-next aria-label="Video kế tiếp">
+                        ${ICONS.next}
+                        <span class="tp-tip">${nextItem ? `Tiếp theo: ${escapeHtml(nextItem.title)}` : 'Video kế tiếp'}</span>
+                      </button>` : ''}
+                    <div class="tp-vol-area" id="tpVolArea">
+                      <button id="tpMuteBtn" class="tp-icon-btn" type="button" aria-label="Tắt tiếng (m)">
+                        <span id="tpMuteIcon">${isMuted || normalVolume === 0 ? ICONS.volMute : (normalVolume < 0.5 ? ICONS.volLow : ICONS.volHigh)}</span>
+                        <span id="tpMuteTip" class="tp-tip">${isMuted || normalVolume === 0 ? 'Bật tiếng (m)' : 'Tắt tiếng (m)'}</span>
+                      </button>
+                      <div id="tpVolumeSlider" class="tp-vol-panel" role="slider" aria-label="Âm lượng" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${isMuted ? 0 : Math.round(normalVolume * 100)}" tabindex="0">
+                        <div class="tp-vol-rail" id="tpVolRail">
+                          <div class="tp-vol-fill" id="tpVolFill" style="width:${isMuted ? 0 : Math.round(normalVolume * 100)}%"></div>
+                          <div class="tp-vol-thumb" id="tpVolThumb" style="left:${isMuted ? 0 : Math.round(normalVolume * 100)}%"></div>
+                        </div>
+                        <span class="tp-vol-tip" id="tpVolTip">${isMuted ? 0 : Math.round(normalVolume * 100)}%</span>
+                      </div>
+                    </div>
+                    <span class="tp-time">
+                      <span id="tpCurTime">${formatTime(resumePos)}</span>
+                      <span class="tp-time-sep"> / </span>
+                      <span id="tpDurTime" class="tp-time-dur">${formatTime(resumeDur)}</span>
+                    </span>
+                  </div>
+                  <div class="tp-ctrl-right">
+                    <button id="tpSubBtn" class="tp-icon-btn is-unavailable" type="button" aria-disabled="true" aria-label="Đang kiểm tra phụ đề…">
+                      ${ICONS.cc}
+                      <span class="tp-active-bar"></span>
+                      <span id="tpSubTip" class="tp-tip">Đang kiểm tra phụ đề…</span>
+                    </button>
+                    <button id="tpDubBtn" class="tp-icon-btn is-unavailable" type="button" aria-disabled="true" aria-label="Chưa có phụ đề để thuyết minh">
+                      ${ICONS.dub}
+                      <span class="tp-active-bar"></span>
+                      <span id="tpDubTip" class="tp-tip">Chưa có phụ đề để thuyết minh</span>
+                    </button>
+                    <button id="tpSettingsBtn" class="tp-icon-btn" type="button" aria-label="Cài đặt" aria-expanded="false">
+                      ${ICONS.settings}
+                      <span id="tpGearBadge" class="tp-gear-badge${playbackRate === 1.0 ? ' hidden' : ''}">${playbackRate}×</span>
+                      <span class="tp-tip">Cài đặt</span>
+                    </button>
+                    <button id="tpPipBtn" class="tp-icon-btn" type="button" aria-label="Hình trong hình">
+                      ${ICONS.pip}
+                      <span class="tp-tip">Hình trong hình</span>
+                    </button>
+                    <button id="tpFullscreenBtn" class="tp-icon-btn" type="button" aria-label="Toàn màn hình (f)">
+                      <span id="tpFullscreenIcon">${ICONS.fullscreenEnter}</span>
+                      <span id="tpFullscreenTip" class="tp-tip tip-right">Toàn màn hình (f)</span>
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
 
             </div>
           </div>
@@ -778,6 +1073,8 @@ const TheaterPlayer = (() => {
       }
 
       updateDynamicPanels();
+      syncVolumeControls();
+      syncControlBarState();
       if (activeRaf) cancelAnimationFrame(activeRaf);
       activeRaf = requestAnimationFrame(tick);
     };
@@ -798,22 +1095,58 @@ const TheaterPlayer = (() => {
       if (!stage || !video) return;
       stage.classList.remove('tp-idle');
       clearTimeout(controlsTimer);
-      if (!video.paused && !isStagedPaused) {
+      if (!video.paused && !isStagedPaused && !settingsView && !isScrubbing && !isVolDragging) {
         controlsTimer = setTimeout(() => {
-          if (!video.paused && !isStagedPaused && !stage.contains(document.activeElement)) stage.classList.add('tp-idle');
+          if (!video.paused && !isStagedPaused && !settingsView && !isScrubbing && !isVolDragging && !stage.contains(document.activeElement)) {
+            stage.classList.add('tp-idle');
+          }
         }, 2500);
       }
     };
 
-    const showFeedback = (text) => {
+    const showFeedback = (svgHtml, labelText = '') => {
       const icon = container.querySelector('#tpFeedback');
       if (!icon) return;
-      icon.textContent = text;
+      icon.innerHTML = `${svgHtml}${labelText ? `<span class="tp-feedback-label">${escapeHtml(labelText)}</span>` : ''}`;
       icon.classList.remove('visible');
       void icon.offsetWidth;
       icon.classList.add('visible');
       clearTimeout(feedbackTimer);
-      feedbackTimer = setTimeout(() => icon.classList.remove('visible'), 450);
+      feedbackTimer = setTimeout(() => icon.classList.remove('visible'), 500);
+    };
+
+    const adjustVolumeBy = (delta) => {
+      const base = isMuted ? 0 : normalVolume;
+      const next = Math.max(0, Math.min(1, Math.round((base + delta) * 100) / 100));
+      isMuted = next === 0;
+      if (!isMuted) normalVolume = next;
+      isDucked = false;
+      applyVideoVolume(container.querySelector('#tpVideo'));
+      if (onSavePrefs) onSavePrefs({ volume: normalVolume, muted: isMuted });
+      const area = container.querySelector('#tpVolArea');
+      if (area) {
+        area.classList.add('is-vol-expanded');
+        clearTimeout(volPeekTimer);
+        volPeekTimer = setTimeout(() => area.classList.remove('is-vol-expanded'), 1100);
+      }
+      return next;
+    };
+
+    const toggleSubtitles = () => {
+      if (subLoading) return;
+      if (!hasSubCues()) {
+        flashStageToast('Video chưa có phụ đề');
+        return;
+      }
+      if (subMode === 'off') {
+        subMode = lastActiveSubMode || 'bilingual';
+      } else {
+        lastActiveSubMode = subMode;
+        subMode = 'off';
+      }
+      syncControlBarState();
+      renderSettingsMenu();
+      if (onSavePrefs) onSavePrefs({ subMode });
     };
 
     const togglePlayback = (video, feedback = false) => {
@@ -826,7 +1159,7 @@ const TheaterPlayer = (() => {
         setStagedPaused(true);
         video.pause();
       }
-      if (feedback) showFeedback(wasPaused ? '▶' : '⏸');
+      if (feedback) showFeedback(wasPaused ? ICONS.play : ICONS.pause);
       showControls();
     };
 
@@ -835,12 +1168,17 @@ const TheaterPlayer = (() => {
       showControls();
       const timeline = event.target.closest('#tpTimeline');
       const tooltip = container.querySelector('#tpSeekTooltip');
+      const hoverBar = container.querySelector('#tpSeekHover');
       const video = container.querySelector('#tpVideo');
       if (timeline && tooltip && video) {
         const rect = timeline.getBoundingClientRect();
-        const fraction = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-        tooltip.style.left = `${fraction * 100}%`;
-        tooltip.textContent = formatTime(fraction * (Number(video.duration) || Number(currentItem?.durationSec) || 0));
+        if (rect.width > 0) {
+          const fraction = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+          if (hoverBar) hoverBar.style.width = `${fraction * 100}%`;
+          const px = Math.max(26, Math.min(rect.width - 26, fraction * rect.width));
+          tooltip.style.left = `${px}px`;
+          tooltip.textContent = formatTime(fraction * (Number(video.duration) || Number(currentItem?.durationSec) || 0));
+        }
       }
     });
     container.addEventListener('mouseenter', showControls, true);
@@ -849,8 +1187,31 @@ const TheaterPlayer = (() => {
     container.addEventListener('dblclick', (event) => {
       if (event.target.id === 'tpVideo') container.querySelector('#tpFullscreenBtn')?.click();
     });
-    document.addEventListener('keydown', (event) => {
+
+    container.addEventListener('wheel', (event) => {
+      if (!event.target.closest('#tpVolArea')) return;
+      event.preventDefault();
+      adjustVolumeBy(event.deltaY < 0 ? 0.05 : -0.05);
+      showControls();
+    }, { passive: false });
+
+    const onDocKeydown = (event) => {
       if (!currentItem || !container.isConnected || !container.getClientRects().length || event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])') || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key === 'Escape' && settingsView) {
+        event.preventDefault();
+        settingsView = null;
+        renderSettingsMenu();
+        container.querySelector('#tpSettingsBtn')?.focus?.();
+        showControls();
+        return;
+      }
+      if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && event.target.closest('#tpStage')) {
+        event.preventDefault();
+        const next = adjustVolumeBy(event.key === 'ArrowUp' ? 0.05 : -0.05);
+        showFeedback(next === 0 ? ICONS.volMute : ICONS.volHigh, `${Math.round(next * 100)}%`);
+        showControls();
+        return;
+      }
       const action = shortcutAction(event.key.length === 1 ? event.key.toLowerCase() : event.key);
       if (!action) return;
       const video = container.querySelector('#tpVideo');
@@ -860,18 +1221,62 @@ const TheaterPlayer = (() => {
       if (action === 'play') togglePlayback(video, true);
       else if (action === 'mute') {
         container.querySelector('#tpMuteBtn')?.click();
-        showFeedback(isMuted ? '🔇' : '🔊');
+        showFeedback(isMuted ? ICONS.volMute : ICONS.volHigh, isMuted ? 'Tắt tiếng' : `${Math.round(normalVolume * 100)}%`);
       }
       else if (action === 'fullscreen') container.querySelector('#tpFullscreenBtn')?.click();
-      else if (action === 'subtitles') container.querySelector('#tpSubBtn')?.click();
+      else if (action === 'subtitles') toggleSubtitles();
       else {
         const delta = { back5: -5, back10: -10, forward5: 5, forward10: 10 }[action];
         video.currentTime = Math.max(0, Math.min(Number(video.duration) || Infinity, (video.currentTime || 0) + delta));
-        showFeedback(`${delta > 0 ? '+' : '−'}${Math.abs(delta)}s`);
+        showFeedback(delta > 0 ? ICONS.seekFwd : ICONS.seekBack, `${delta > 0 ? '+' : '−'}${Math.abs(delta)}s`);
       }
-    });
+    };
+    document.addEventListener('keydown', onDocKeydown);
+
+    const onFullscreenChange = () => {
+      syncControlBarState();
+    };
+    document.addEventListener?.('fullscreenchange', onFullscreenChange);
 
     container.addEventListener('pointerdown', (e) => {
+      const win = typeof window !== 'undefined' ? window : globalThis;
+      const volSlider = e.target.closest('#tpVolumeSlider');
+      if (volSlider) {
+        e.stopPropagation();
+        isVolDragging = true;
+        const volArea = container.querySelector('#tpVolArea');
+        const volRail = container.querySelector('#tpVolRail') || volSlider;
+        if (volArea) volArea.classList.add('is-vol-dragging');
+        const updateVolFromClientX = (clientX) => {
+          const rect = volRail.getBoundingClientRect();
+          if (!rect || rect.width <= 0) return;
+          const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+          isMuted = frac === 0;
+          if (!isMuted) normalVolume = frac;
+          isDucked = false;
+          applyVideoVolume(container.querySelector('#tpVideo'));
+        };
+        updateVolFromClientX(e.clientX);
+        showControls();
+        const onMove = (ev) => {
+          if (!isVolDragging) return;
+          updateVolFromClientX(ev.clientX);
+        };
+        const onUp = () => {
+          isVolDragging = false;
+          suppressNextVideoClick = true;
+          setTimeout(() => { suppressNextVideoClick = false; }, 0);
+          if (volArea) volArea.classList.remove('is-vol-dragging');
+          if (onSavePrefs) onSavePrefs({ volume: normalVolume, muted: isMuted });
+          win.removeEventListener?.('pointermove', onMove);
+          win.removeEventListener?.('pointerup', onUp);
+          showControls();
+        };
+        win.addEventListener?.('pointermove', onMove);
+        win.addEventListener?.('pointerup', onUp);
+        return;
+      }
+
       const timeline = e.target.closest('#tpTimeline');
       if (!timeline) return;
       isScrubbing = true;
@@ -886,23 +1291,15 @@ const TheaterPlayer = (() => {
       const onUp = () => {
         isScrubbing = false;
         timeline.classList.remove('is-scrubbing');
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
+        win.removeEventListener?.('pointermove', onMove);
+        win.removeEventListener?.('pointerup', onUp);
+        showControls();
       };
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onUp);
+      win.addEventListener?.('pointermove', onMove);
+      win.addEventListener?.('pointerup', onUp);
     });
 
     container.addEventListener('input', (e) => {
-      if (e.target.id === 'tpVolumeSlider') {
-        const val = Math.max(0, Math.min(100, Number(e.target.value) || 0)) / 100;
-        isMuted = val === 0;
-        if (!isMuted) normalVolume = val;
-        isDucked = false;
-        applyVideoVolume(container.querySelector('#tpVideo'));
-        if (onSavePrefs) onSavePrefs({ volume: normalVolume, muted: isMuted });
-        return;
-      }
       if (e.target.id === 'tpCueSearch') {
         cueSearchQuery = e.target.value || '';
         updateDynamicPanels();
@@ -910,7 +1307,20 @@ const TheaterPlayer = (() => {
     });
 
     container.addEventListener('click', (e) => {
-      if (e.target.id === 'tpVideo') { togglePlayback(e.target, true); return; }
+      if (settingsView && !e.target.closest('#tpSettingsMenu') && !e.target.closest('#tpSettingsBtn')) {
+        settingsView = null;
+        renderSettingsMenu();
+        showControls();
+        if (e.target.id === 'tpVideo') return;
+      }
+      if (e.target.id === 'tpVideo') {
+        if (suppressNextVideoClick) {
+          suppressNextVideoClick = false;
+          return;
+        }
+        togglePlayback(e.target, true);
+        return;
+      }
       if (e.target.closest('[data-tp-back]')) {
         teardownMedia();
         persistProgress(true);
@@ -936,56 +1346,114 @@ const TheaterPlayer = (() => {
         togglePlayback(container.querySelector('#tpVideo'));
         return;
       }
-      if (e.target.closest('#tpBack5Btn')) {
-        const v = container.querySelector('#tpVideo');
-        if (v) v.currentTime = Math.max(0, (v.currentTime || 0) - 5);
-        return;
-      }
-      if (e.target.closest('#tpFwd5Btn')) {
-        const v = container.querySelector('#tpVideo');
-        if (v) v.currentTime = Math.min(Number(v.duration) || Infinity, (v.currentTime || 0) + 5);
-        return;
-      }
       if (e.target.closest('#tpMuteBtn')) {
         isMuted = !isMuted;
+        if (!isMuted && normalVolume === 0) normalVolume = 0.5;
         applyVideoVolume(container.querySelector('#tpVideo'));
-        if (onSavePrefs) onSavePrefs({ muted: isMuted });
+        if (onSavePrefs) onSavePrefs({ volume: normalVolume, muted: isMuted });
         return;
       }
       if (e.target.closest('#tpSubBtn')) {
-        subMode = nextSubMode(subMode);
-        const btn = container.querySelector('#tpSubBtn');
-        if (btn) {
-          btn.textContent = subModeLabel(subMode);
-          btn.classList.toggle('is-on', subMode !== 'off');
-        }
-        if (onSavePrefs) onSavePrefs({ subMode });
+        toggleSubtitles();
         return;
       }
       if (e.target.closest('#tpFontBtn')) {
         const idx = FONT_SIZES.indexOf(fontSize);
         fontSize = FONT_SIZES[(idx + 1) % FONT_SIZES.length];
+        renderSettingsMenu();
         if (onSavePrefs) onSavePrefs({ fontSize });
         return;
       }
       if (e.target.closest('#tpDubBtn')) {
+        if (subLoading) return;
+        if (!hasSubCues()) {
+          flashStageToast('Chưa có phụ đề để thuyết minh');
+          return;
+        }
         dubEnabled = !dubEnabled;
         if (!dubEnabled) stopDub(true);
-        const btn = container.querySelector('#tpDubBtn');
-        if (btn) {
-          btn.textContent = dubEnabled ? '🎙 Thuyết minh: BẬT' : '🔇 Thuyết minh: TẮT';
-          btn.classList.toggle('is-dub-on', dubEnabled);
-        }
+        syncControlBarState();
+        renderSettingsMenu();
         if (onSavePrefs) onSavePrefs({ dubEnabled });
         return;
       }
-      if (e.target.closest('#tpRateBtn')) {
-        const idx = PLAYBACK_RATES.indexOf(playbackRate);
-        playbackRate = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length];
+      if (e.target.closest('#tpSettingsBtn')) {
+        settingsView = settingsView ? null : 'root';
+        renderSettingsMenu();
+        showControls();
+        return;
+      }
+      const snav = e.target.closest('[data-tp-snav]');
+      if (snav) {
+        const target = snav.getAttribute('data-tp-snav');
+        if (target) {
+          settingsView = target;
+          renderSettingsMenu();
+          showControls();
+        }
+        return;
+      }
+      const srate = e.target.closest('[data-tp-srate]');
+      if (srate) {
+        playbackRate = Number(srate.getAttribute('data-tp-srate')) || 1.0;
         const v = container.querySelector('#tpVideo');
         if (v) v.playbackRate = playbackRate;
-        const btn = container.querySelector('#tpRateBtn');
-        if (btn) btn.textContent = `${playbackRate}×`;
+        settingsView = 'root';
+        syncControlBarState();
+        renderSettingsMenu();
+        showControls();
+        return;
+      }
+      const ssub = e.target.closest('[data-tp-ssub]');
+      if (ssub) {
+        if (!hasSubCues()) return;
+        subMode = ssub.getAttribute('data-tp-ssub') || 'bilingual';
+        if (subMode !== 'off') lastActiveSubMode = subMode;
+        settingsView = 'root';
+        syncControlBarState();
+        renderSettingsMenu();
+        if (onSavePrefs) onSavePrefs({ subMode });
+        showControls();
+        return;
+      }
+      const sfont = e.target.closest('[data-tp-sfont]');
+      if (sfont) {
+        fontSize = Number(sfont.getAttribute('data-tp-sfont')) || 16;
+        settingsView = 'root';
+        renderSettingsMenu();
+        if (onSavePrefs) onSavePrefs({ fontSize });
+        showControls();
+        return;
+      }
+      if (e.target.closest('[data-tp-sdub-toggle]')) {
+        if (!hasSubCues()) return;
+        dubEnabled = !dubEnabled;
+        if (!dubEnabled) stopDub(true);
+        syncControlBarState();
+        renderSettingsMenu();
+        if (onSavePrefs) onSavePrefs({ dubEnabled });
+        showControls();
+        return;
+      }
+      const sduck = e.target.closest('[data-tp-sduck]');
+      if (sduck) {
+        const val = Number(sduck.getAttribute('data-tp-sduck'));
+        const mode = sduck.getAttribute('data-tp-sduck-mode') || 'duck';
+        if (onSavePrefs) onSavePrefs({ dubDuckMode: mode, dubVolume: val });
+        applyVideoVolume(container.querySelector('#tpVideo'));
+        renderSettingsMenu();
+        showControls();
+        return;
+      }
+      if (e.target.closest('#tpPipBtn')) {
+        const v = container.querySelector('#tpVideo');
+        if (typeof document !== 'undefined' && document.pictureInPictureElement) {
+          document.exitPictureInPicture?.().catch(() => {});
+        } else if (typeof v?.requestPictureInPicture === 'function') {
+          v.requestPictureInPicture().catch(() => flashStageToast('Thiết bị không hỗ trợ Hình trong hình'));
+        } else {
+          flashStageToast('Thiết bị không hỗ trợ Hình trong hình');
+        }
         return;
       }
       if (e.target.closest('#tpFullscreenBtn')) {
@@ -1107,13 +1575,18 @@ const TheaterPlayer = (() => {
 
       const prefs = getPlayerPrefs() || {};
       subMode = prefs.subMode || 'bilingual';
+      if (subMode !== 'off') lastActiveSubMode = subMode;
+      subLoading = true;
       fontSize = Number(prefs.fontSize) || 16;
       dubEnabled = Boolean(prefs.dubEnabled);
       normalVolume = Number.isFinite(Number(prefs.volume)) ? Number(prefs.volume) : 0.85;
       isMuted = Boolean(prefs.muted);
 
       mountPlayerShell();
-      if (!currentItem) return;
+      if (!currentItem) {
+        subLoading = false;
+        return;
+      }
 
       const base = getServerBase();
       try {
@@ -1123,15 +1596,21 @@ const TheaterPlayer = (() => {
         ]);
         if (loadSeq !== mediaLoadSeq || currentItem?.videoId !== item.videoId) return;
         subBundle = subRes;
+        subLoading = false;
         const pill = container.querySelector('#tpSourcePill');
         if (infoRes?.source && pill) {
           pill.textContent = infoRes.source === 'local'
             ? '✓ Đã lưu về máy · Phát offline'
             : '☁ Phát trực tiếp từ Google Drive';
         }
-        // Update panels in-place without recreating <video id="tpVideo">.
+        // Update panels and control bar in-place without recreating <video id="tpVideo">.
         updateDynamicPanels();
-      } catch {}
+      } catch {
+        if (loadSeq === mediaLoadSeq) {
+          subLoading = false;
+          updateDynamicPanels();
+        }
+      }
     };
 
     const pausePlayback = () => {
@@ -1175,6 +1654,8 @@ const TheaterPlayer = (() => {
 
     const destroy = () => {
       teardownMedia();
+      document.removeEventListener?.('keydown', onDocKeydown);
+      document.removeEventListener?.('fullscreenchange', onFullscreenChange);
     };
 
     return {

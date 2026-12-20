@@ -114,3 +114,221 @@ test('pause survives metadata reload and play toggle resumes', async () => {
     Object.assign(global, saved);
   }
 });
+
+function createMockDomEnv({ subResponse = null, prefs = {} } = {}) {
+  const saved = {
+    document: global.document,
+    window: global.window,
+    fetch: global.fetch,
+    requestAnimationFrame: global.requestAnimationFrame,
+    cancelAnimationFrame: global.cancelAnimationFrame,
+  };
+  const handlers = {};
+  const winHandlers = {};
+  const savedPrefs = [];
+  const makeEl = (id = null) => {
+    const classes = new Set();
+    const attrs = new Map();
+    const el = {
+      id,
+      innerHTML: '',
+      textContent: '',
+      style: {},
+      classList: {
+        add(...names) { names.forEach((n) => classes.add(n)); },
+        remove(...names) { names.forEach((n) => classes.delete(n)); },
+        toggle(name, force) {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name);
+            else classes.add(name);
+          } else if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        contains(name) { return classes.has(name); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      closest() { return null; },
+      getBoundingClientRect() { return { left: 100, width: 50, top: 0, height: 38 }; },
+      focus() {},
+    };
+    return el;
+  };
+  const nodes = new Map();
+  const getNode = (sel) => {
+    if (!nodes.has(sel)) nodes.set(sel, makeEl(sel.startsWith('#') ? sel.slice(1) : null));
+    return nodes.get(sel);
+  };
+  const video = Object.assign(makeEl('tpVideo'), {
+    paused: false,
+    duration: 120,
+    currentTime: 10,
+    volume: 0.85,
+    muted: false,
+    playbackRate: 1.0,
+    buffered: { length: 0 },
+    play() { this.paused = false; this.onplay?.(); return Promise.resolve(); },
+    pause() { this.paused = true; this.onpause?.(); },
+    removeAttribute() {},
+    load() {},
+  });
+  nodes.set('#tpVideo', video);
+  const stage = getNode('#tpStage');
+  stage.contains = () => false;
+
+  const container = {
+    isConnected: true,
+    getClientRects: () => [1],
+    addEventListener(type, fn) { handlers[type] = fn; },
+    querySelector: getNode,
+    querySelectorAll: () => [],
+    set innerHTML(_) {},
+  };
+  global.document = {
+    addEventListener(type, fn) { handlers[type] = fn; },
+    removeEventListener(type) { delete handlers[type]; },
+    activeElement: null,
+    fullscreenElement: null,
+  };
+  global.window = {
+    addEventListener(type, fn) { winHandlers[type] = fn; },
+    removeEventListener(type) { delete winHandlers[type]; },
+  };
+  global.fetch = async (url) => {
+    if (String(url).includes('/subtitles/')) {
+      return subResponse ? { ok: true, json: async () => subResponse } : { ok: false };
+    }
+    return { ok: true, json: async () => ({ source: 'local' }) };
+  };
+  global.requestAnimationFrame = () => 1;
+  global.cancelAnimationFrame = () => {};
+
+  const controller = TheaterPlayer.createController({
+    container,
+    invokeCmd: async () => ({}),
+    getPlayerPrefs: () => prefs,
+    onSavePrefs: (patch) => savedPrefs.push(patch),
+  });
+
+  return {
+    controller,
+    handlers,
+    winHandlers,
+    getNode,
+    video,
+    savedPrefs,
+    cleanup() {
+      controller.destroy();
+      Object.assign(global, saved);
+    },
+  };
+}
+
+test('volume pointer drag updates video volume smoothly and wheel adjusts by 5%', async () => {
+  const env = createMockDomEnv({ prefs: { volume: 0.85, muted: false } });
+  try {
+    await env.controller.openVideo({ videoId: 'v1', title: 'Vol Test', durationSec: 120 });
+    const slider = env.getNode('#tpVolumeSlider');
+    slider.closest = (sel) => (sel === '#tpVolumeSlider' ? slider : null);
+
+    // Drag to 40% (left: 100, width: 50 -> clientX: 120 => 0.40)
+    env.handlers.pointerdown({ target: slider, clientX: 120, stopPropagation() {} });
+    assert.ok(Math.abs(env.video.volume - 0.4) < 0.001);
+    assert.equal(env.video.muted, false);
+
+    // Drag to 0% -> mutes
+    env.winHandlers.pointermove({ clientX: 100 });
+    assert.equal(env.video.volume, 0);
+    assert.equal(env.video.muted, true);
+
+    // Drag to 72% -> unmutes
+    env.winHandlers.pointermove({ clientX: 136 });
+    assert.ok(Math.abs(env.video.volume - 0.72) < 0.001);
+    assert.equal(env.video.muted, false);
+
+    env.winHandlers.pointerup();
+    assert.equal(env.savedPrefs.at(-1).muted, false);
+    assert.ok(Math.abs(env.savedPrefs.at(-1).volume - 0.72) < 0.001);
+
+    // Releasing drag over #tpVideo does not pause playback
+    env.handlers.click({ target: env.video });
+    assert.equal(env.video.paused, false);
+
+    // Wheel up increases volume by 5%
+    const volArea = env.getNode('#tpVolArea');
+    volArea.closest = (sel) => (sel === '#tpVolArea' ? volArea : null);
+    env.handlers.wheel({ target: volArea, deltaY: -100, preventDefault() {} });
+    assert.ok(Math.abs(env.video.volume - 0.77) < 0.001);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('CC and AI dubbing stay disabled when video has 0 cues without overwriting prefs', async () => {
+  const env = createMockDomEnv({ subResponse: { cues: [] }, prefs: { subMode: 'bilingual', dubEnabled: true } });
+  try {
+    await env.controller.openVideo({ videoId: 'v_nosub', title: 'No Sub', durationSec: 100 });
+    const subBtn = env.getNode('#tpSubBtn');
+    const dubBtn = env.getNode('#tpDubBtn');
+    assert.equal(subBtn.getAttribute('aria-disabled'), 'true');
+    assert.equal(subBtn.classList.contains('is-on'), false);
+    assert.equal(subBtn.classList.contains('is-unavailable'), true);
+    assert.equal(env.getNode('#tpSubTip').textContent, 'Video chưa có phụ đề');
+
+    assert.equal(dubBtn.getAttribute('aria-disabled'), 'true');
+    assert.equal(dubBtn.classList.contains('is-dub-on'), false);
+    assert.equal(dubBtn.classList.contains('is-unavailable'), true);
+
+    // Clicking CC or pressing 'c' does not activate CC or overwrite saved prefs
+    subBtn.closest = (sel) => (sel === '#tpSubBtn' ? subBtn : null);
+    env.handlers.click({ target: subBtn });
+    env.handlers.keydown({ target: { closest: () => null }, key: 'c', preventDefault() {} });
+    assert.equal(subBtn.classList.contains('is-on'), false);
+    assert.equal(env.savedPrefs.length, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('CC enables when cues exist and Settings gear changes speed and sub mode', async () => {
+  const env = createMockDomEnv({
+    subResponse: { cues: [{ startMs: 0, endMs: 2000, translated: 'Xin chào', original: 'Hello' }] },
+    prefs: { subMode: 'bilingual', dubEnabled: false },
+  });
+  try {
+    await env.controller.openVideo({ videoId: 'v_sub', title: 'With Sub', durationSec: 100 });
+    const subBtn = env.getNode('#tpSubBtn');
+    assert.equal(subBtn.getAttribute('aria-disabled'), 'false');
+    assert.equal(subBtn.classList.contains('is-on'), true);
+
+    // Toggle CC off -> on
+    subBtn.closest = (sel) => (sel === '#tpSubBtn' ? subBtn : null);
+    env.handlers.click({ target: subBtn });
+    assert.equal(subBtn.classList.contains('is-on'), false);
+    assert.equal(env.savedPrefs.at(-1).subMode, 'off');
+
+    env.handlers.click({ target: subBtn });
+    assert.equal(subBtn.classList.contains('is-on'), true);
+    assert.equal(env.savedPrefs.at(-1).subMode, 'bilingual');
+
+    // Open Settings gear and change playback speed to 1.5x
+    const gearBtn = env.getNode('#tpSettingsBtn');
+    gearBtn.closest = (sel) => (sel === '#tpSettingsBtn' ? gearBtn : null);
+    env.handlers.click({ target: gearBtn });
+    assert.equal(env.getNode('#tpSettingsMenu').classList.contains('is-open'), true);
+
+    const rateOpt = {
+      getAttribute: (k) => (k === 'data-tp-srate' ? '1.5' : null),
+      closest: (sel) => (sel === '[data-tp-srate]' ? rateOpt : (sel === '#tpSettingsMenu' ? env.getNode('#tpSettingsMenu') : null)),
+    };
+    env.handlers.click({ target: rateOpt });
+    assert.equal(env.video.playbackRate, 1.5);
+    assert.equal(env.getNode('#tpGearBadge').textContent, '1.5×');
+
+    // Escape closes Settings menu
+    env.handlers.keydown({ target: { closest: () => null }, key: 'Escape', preventDefault() {} });
+    assert.equal(env.getNode('#tpSettingsMenu').classList.contains('is-open'), false);
+  } finally {
+    env.cleanup();
+  }
+});
