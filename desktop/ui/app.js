@@ -4242,3 +4242,54 @@ setInterval(refreshLibraryMeta, 4000);
 
 loadState();
 setInterval(loadState, 2000);
+
+const themeButtons = document.querySelectorAll('[data-theme-preset]');
+function selectThemePreset(theme) {
+  const selected = ThemePreset.apply(theme, document.documentElement, localStorage);
+  themeButtons.forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.themePreset === selected)));
+}
+themeButtons.forEach((button) => button.addEventListener('click', () => selectThemePreset(button.dataset.themePreset)));
+themeButtons.forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.themePreset === document.documentElement.dataset.theme)));
+
+CommandPalette.create({
+  trigger: document.getElementById('commandPaletteTrigger'),
+  getEntries: () => {
+    const items = getMergedGalleryItems();
+    const videos = items.map((item) => ({ type: 'video', label: 'Video', title: item.title, detail: [item.channelFolder, item.durationSec ? `${Math.floor(item.durationSec / 60)}:${String(Math.floor(item.durationSec % 60)).padStart(2, '0')}` : ''].filter(Boolean).join(' · '), item }));
+    const playlists = Object.entries(latestLibraryMeta?.series || {}).filter(([, playlist]) => playlist && !playlist.deleted).map(([id, playlist]) => ({ type: 'playlist', label: 'Playlist', title: playlist.title, detail: `${(playlist.episodes || []).length} video`, id }));
+    const channels = SeriesGrouping.groupByChannel(items).map((channel) => ({ type: 'channel', label: 'Kênh', title: channel.name, detail: `${channel.items.length} video`, name: channel.name }));
+    return [...videos, ...playlists, ...channels];
+  },
+  loadCues: async (update, isActive) => {
+    const items = getMergedGalleryItems();
+    const entries = [];
+    let cursor = 0;
+    const worker = async () => {
+      while (isActive() && cursor < items.length) {
+        const item = items[cursor++];
+        try {
+          const response = await fetch(`http://${latestServerHost}:${latestServerPort}/subtitles/${encodeURIComponent(item.videoId)}`);
+          if (!response.ok) continue;
+          const bundle = await response.json();
+          (bundle?.cues || []).forEach((cue) => entries.push({ type: 'cue', label: 'Phụ đề', title: cue.translated || cue.original || '', detail: `${item.title} · ${cue.original || ''}`, item, startMs: cue.startMs }));
+          if (!update([...entries])) return;
+        } catch {}
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(items.length, 4) }, worker));
+  },
+  onSelect: async (result) => {
+    if (result.type === 'playlist' || result.type === 'channel') {
+      switchTab('series');
+      if (result.type === 'playlist') seriesCtrl?.selectPlaylist(result.id);
+      else seriesCtrl?.selectChannel(result.name);
+    } else if (theaterCtrl) {
+      switchTab('player');
+      await theaterCtrl.openVideo(result.item, findSeriesForVideo(result.item.videoId));
+      if (result.type === 'cue') {
+        const video = viewPlayer.querySelector('#tpVideo');
+        if (video) video.currentTime = Math.max(0, Number(result.startMs) || 0) / 1000;
+      }
+    }
+  },
+});

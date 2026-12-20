@@ -4,6 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>YT Cloud Saver</title>
+    <script src="theme-preset.js"></script>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
@@ -22,6 +23,7 @@
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
+          <button id="commandPaletteTrigger" class="pill-btn command-trigger" type="button" aria-keyshortcuts="Meta+K Control+K">Tìm kiếm <kbd>⌘K</kbd></button>
           <button id="sysBtn" class="pill-btn" type="button">Công cụ: Đang kiểm tra… ▾</button>
         </div>
       </header>
@@ -232,6 +234,14 @@
 
       <!-- SETTINGS VIEW -->
       <section id="viewSettings" class="view hidden">
+        <div class="card appearance-card">
+          <div><h3>Giao diện</h3><p class="muted">Chọn bảng màu tối cho ứng dụng</p></div>
+          <div class="theme-segment" role="group" aria-label="Chủ đề giao diện">
+            <button type="button" data-theme-preset="youtube">A · YouTube</button>
+            <button type="button" data-theme-preset="cinema">B · Cinema</button>
+            <button type="button" data-theme-preset="ice">C · Ice</button>
+          </div>
+        </div>
         <p id="secretsBackendWarn" class="hint-text hidden"></p>
         <div class="card">
           <div class="account-row">
@@ -833,6 +843,7 @@
     <script src="series-view.js"></script>
     <script src="local-import.js"></script>
     <script src="tooltip.js"></script>
+    <script src="command-palette.js"></script>
     <script src="app.js"></script>
   </body>
 </html>
