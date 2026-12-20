@@ -2,6 +2,61 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const TheaterPlayer = require('./theater-player.js');
 
+test('seek zones respect theater boundaries', () => {
+  assert.equal(TheaterPlayer.seekZone(34, 100), 'left');
+  assert.equal(TheaterPlayer.seekZone(35, 100), 'center');
+  assert.equal(TheaterPlayer.seekZone(65, 100), 'center');
+  assert.equal(TheaterPlayer.seekZone(66, 100), 'right');
+  assert.equal(TheaterPlayer.seekZone(0, 0), 'center');
+});
+
+test('speed memory separates playlists and channels and falls back to preferences', () => {
+  const channel = TheaterPlayer.speedKey({ channelFolder: 'Channel' }, null);
+  const playlist = TheaterPlayer.speedKey({ channelFolder: 'Channel' }, { id: 'p1' });
+  const memory = { [channel]: 1.5, [playlist]: 0.75 };
+  assert.equal(TheaterPlayer.rememberedSpeed(memory, channel, 1.25), 1.5);
+  assert.equal(TheaterPlayer.rememberedSpeed(memory, playlist, 1.25), 0.75);
+  assert.equal(TheaterPlayer.rememberedSpeed(memory, 'channel:other', 1.25), 1.25);
+  assert.equal(TheaterPlayer.rememberedSpeed({ [channel]: 99 }, channel, 1), 1);
+});
+
+test('speed selection persists per context and is restored on reopening', async () => {
+  const original = global.localStorage;
+  const values = new Map();
+  global.localStorage = { getItem: (key) => values.get(key) || null, setItem: (key, value) => values.set(key, value) };
+  const env = createMockDomEnv({ prefs: { playbackRate: 1.25 } });
+  try {
+    await env.controller.openVideo({ videoId: 'a', channelFolder: 'A' });
+    const rate = { getAttribute: () => '1.5', closest: (sel) => sel === '[data-tp-srate]' ? rate : null };
+    env.handlers.click({ target: rate });
+    assert.equal(JSON.parse(values.get('ytcs_speed_memory'))['channel:A'], 1.5);
+    await env.controller.openVideo({ videoId: 'b', channelFolder: 'B' });
+    assert.equal(env.video.playbackRate, 1.25);
+    await env.controller.openVideo({ videoId: 'a', channelFolder: 'A' });
+    assert.equal(env.video.playbackRate, 1.5);
+    await env.controller.openVideo({ videoId: 'a', channelFolder: 'A' }, { id: 'playlist' });
+    assert.equal(env.video.playbackRate, 1.25);
+    env.handlers.click({ target: rate });
+    assert.equal(JSON.parse(values.get('ytcs_speed_memory'))['playlist:playlist'], 1.5);
+  } finally { env.cleanup(); global.localStorage = original; }
+});
+
+test('double click seeks without toggling playback', async () => {
+  const env = createMockDomEnv();
+  try {
+    await env.controller.openVideo({ videoId: 'a' });
+    env.video.currentTime = 50;
+    env.handlers.click({ target: env.video, detail: 1 });
+    env.handlers.click({ target: env.video, detail: 2 });
+    env.handlers.dblclick({ target: env.video, clientX: 105 });
+    await new Promise((resolve) => setTimeout(resolve, 240));
+    assert.equal(env.video.currentTime, 40);
+    assert.equal(env.video.paused, false);
+    env.handlers.dblclick({ target: env.video, clientX: 145 });
+    assert.equal(env.video.currentTime, 50);
+  } finally { env.cleanup(); }
+});
+
 test('nextSubMode cycles bilingual -> translated -> original -> off -> bilingual', () => {
   let m = 'bilingual';
   m = TheaterPlayer.nextSubMode(m);
@@ -104,6 +159,7 @@ test('pause survives metadata reload and play toggle resumes', async () => {
     assert.equal(video.plays, 2);
     video.id = 'tpVideo';
     handlers.click({ target: video });
+    await new Promise((resolve) => setTimeout(resolve, 240));
     assert.equal(video.paused, true);
     video.onloadedmetadata();
     assert.equal(video.plays, 2);

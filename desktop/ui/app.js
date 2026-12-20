@@ -752,9 +752,9 @@ const aiModelLists = { gemini: [], openai: [], ollama: [] };
 function switchTab(tab) {
   const prevTab = currentMainTab;
   currentMainTab = tab;
-  if (prevTab === 'player' && tab !== 'player' && typeof theaterCtrl !== 'undefined' && theaterCtrl) {
-    theaterCtrl.pausePlayback();
-  }
+  const dockPlayer = prevTab === 'player' && tab !== 'player' && typeof theaterCtrl !== 'undefined' && theaterCtrl && theaterCtrl.getCurrentItem() && !viewPlayer.querySelector('#tpVideo')?.paused;
+  if (tab === 'player') viewPlayer?.classList.remove('tp-mini');
+  else if (dockPlayer) viewPlayer.classList.add('tp-mini');
   const viewMap = {
     gallery: viewGallery,
     series: viewSeries,
@@ -767,7 +767,7 @@ function switchTab(tab) {
   Object.entries(viewMap).forEach(([k, el]) => {
     if (!el) return;
     const isTarget = k === tab;
-    el.classList.toggle('hidden', !isTarget);
+    el.classList.toggle('hidden', !isTarget && !(k === 'player' && el.classList.contains('tp-mini')));
     if (isTarget) {
       el.classList.remove('view-enter');
       void el.offsetWidth;
@@ -4025,8 +4025,8 @@ function getMergedGalleryItems() {
 }
 
 function findSeriesForVideo(videoId) {
-  const all = Object.values(latestLibraryMeta?.series || {});
-  return all.find((s) => s && !s.deleted && (s.episodes || []).some((ep) => ep.videoId === videoId)) || null;
+  const found = Object.entries(latestLibraryMeta?.series || {}).find(([, s]) => s && !s.deleted && (s.episodes || []).some((ep) => ep.videoId === videoId));
+  return found ? { ...found[1], id: found[1].id || found[0] } : null;
 }
 
 const theaterCtrl = viewPlayer && typeof TheaterPlayer !== 'undefined'
@@ -4050,6 +4050,7 @@ const theaterCtrl = viewPlayer && typeof TheaterPlayer !== 'undefined'
         }
       },
       onBackToGallery: () => switchTab('gallery'),
+      onExpandMini: () => switchTab('player'),
       onPlayLibraryItem: (videoId, currentSer, opts = {}) => {
         const item = getMergedGalleryItems().find((i) => i.videoId === videoId);
         if (item && theaterCtrl) {

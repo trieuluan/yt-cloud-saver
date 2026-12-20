@@ -2,6 +2,16 @@ const TheaterPlayer = (() => {
   const SUB_MODES = ['bilingual', 'translated', 'original', 'off'];
   const PLAYBACK_RATES = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
   const FONT_SIZES = [14, 16, 18, 21];
+  const seekZone = (x, width) => width <= 0 ? 'center' : x / width < 0.35 ? 'left' : x / width > 0.65 ? 'right' : 'center';
+  const speedKey = (item, series) => series?.id ? `playlist:${series.id}` : item?.channelId ? `channel:${item.channelId}` : item?.channelFolder ? `channel:${item.channelFolder}` : null;
+  const readSpeedMemory = () => {
+    try { return JSON.parse(localStorage.getItem('ytcs_speed_memory')) || {}; } catch { return {}; }
+  };
+  const rememberedSpeed = (memory, key, fallback) => PLAYBACK_RATES.includes(memory?.[key]) ? memory[key] : (PLAYBACK_RATES.includes(Number(fallback)) ? Number(fallback) : 1);
+  const saveSpeedMemory = (key, rate) => {
+    if (!key) return;
+    try { localStorage.setItem('ytcs_speed_memory', JSON.stringify({ ...readSpeedMemory(), [key]: rate })); } catch {}
+  };
 
   const ICONS = {
     play: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M8 5v14l11-7z"/></svg>',
@@ -23,6 +33,7 @@ const TheaterPlayer = (() => {
     font: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M9 4v3h5v12h3V7h5V4H9zm-6 8h3v7h3v-7h3V9H3v3z"/></svg>',
     seekBack: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M11 18V6l-8.5 6 8.5 6zm.5-6l8.5 6V6l-8.5 6z"/></svg>',
     seekFwd: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z"/></svg>',
+    close: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>',
   };
 
   const shortcutAction = (key) => ({ ' ': 'play', k: 'play', ArrowLeft: 'back5', j: 'back10', ArrowRight: 'forward5', l: 'forward10', m: 'mute', f: 'fullscreen', c: 'subtitles' }[key] || null);
@@ -134,6 +145,7 @@ const TheaterPlayer = (() => {
     onProgressSaved,
     onOpenOcrReview,
     onBackToGallery,
+    onExpandMini,
     onOpenSeries,
     onPlayLibraryItem,
     escapeHtml = (s) => String(s || '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])),
@@ -177,6 +189,7 @@ const TheaterPlayer = (() => {
     let feedbackTimer = null;
     let volPeekTimer = null;
     let stageToastTimer = null;
+    let videoClickTimer = null;
     const ttsCache = new Map();
 
     const hasSubCues = () => Array.isArray(subBundle?.cues) && subBundle.cues.length > 0;
@@ -448,6 +461,7 @@ const TheaterPlayer = (() => {
 
     const teardownMedia = () => {
       mediaLoadSeq += 1;
+      clearTimeout(videoClickTimer);
       clearTimeout(controlsTimer);
       clearTimeout(feedbackTimer);
       clearTimeout(volPeekTimer);
@@ -681,6 +695,19 @@ const TheaterPlayer = (() => {
         if (playTip) playTip.textContent = label;
         playBtn.setAttribute('aria-label', label);
       }
+      const miniPlay = container.querySelector('#tpMiniPlay');
+      if (miniPlay) {
+        const label = v.paused ? 'Phát' : 'Tạm dừng';
+        miniPlay.innerHTML = v.paused ? ICONS.play : ICONS.pause;
+        miniPlay.setAttribute('aria-label', label);
+        miniPlay.setAttribute('title', label);
+      }
+      const miniTime = container.querySelector('#tpMiniTime');
+      if (miniTime) miniTime.textContent = `${formatTime(pos)} / ${formatTime(dur)}`;
+      const miniProgressFill = container.querySelector('#tpMiniProgressFill');
+      if (miniProgressFill && dur > 0) {
+        miniProgressFill.style.width = `${Math.min(100, Math.max(0, (pos / dur) * 100))}%`;
+      }
     };
 
     const tick = () => {
@@ -861,7 +888,23 @@ const TheaterPlayer = (() => {
       const resumePct = resumeDur > 0 ? Math.min(100, Math.round((resumePos / resumeDur) * 100)) : 0;
       const canResume = resumePos > 3 && !isWatchedProgress(resumePos, resumeDur);
 
+      const miniChannel = currentSeries?.title || currentItem.channelFolder || 'Thư viện Cloud';
+
       container.innerHTML = `
+        <div class="tp-mini-bar">
+          <div class="tp-mini-meta">
+            <div class="tp-mini-title" title="${escapeHtml(currentItem.title || 'Video')}">${escapeHtml(currentItem.title || 'Video')}</div>
+            <div class="tp-mini-sub">
+              <span class="tp-mini-channel" title="${escapeHtml(miniChannel)}">${escapeHtml(miniChannel)}</span>
+              <span aria-hidden="true">·</span>
+              <span id="tpMiniTime" class="tp-mini-time">${formatTime(resumePos)} / ${formatTime(resumeDur)}</span>
+            </div>
+          </div>
+          <div class="tp-mini-controls">
+            <button type="button" id="tpMiniPlay" class="tp-mini-play-btn" aria-label="${isStagedPaused ? 'Phát' : 'Tạm dừng'}" title="${isStagedPaused ? 'Phát' : 'Tạm dừng'}">${isStagedPaused ? ICONS.play : ICONS.pause}</button>
+            ${nextVid ? `<button type="button" class="tp-mini-next-btn" data-tp-play-next aria-label="Video kế tiếp" title="Video kế tiếp">${ICONS.next}</button>` : ''}
+          </div>
+        </div>
         <div class="tp-mode-strip">
           <div class="tp-breadcrumb">
             <button class="btn-ghost btn-xs" type="button" data-tp-back>← Thư viện Cloud</button>
@@ -878,6 +921,14 @@ const TheaterPlayer = (() => {
           <div class="theater-main">
             <div class="tp-stage" id="tpStage">
               <video id="tpVideo" src="${escapeHtml(streamUrl)}" poster="${escapeHtml(thumbUrl)}" playsinline preload="metadata"></video>
+              <div class="tp-mini-stage-actions">
+                <button type="button" class="tp-mini-stage-btn" data-tp-mini-expand aria-label="Mở rộng về Theater" title="Mở rộng về Theater">${ICONS.fullscreenEnter}</button>
+                <button type="button" class="tp-mini-stage-btn" data-tp-mini-close aria-label="Đóng trình phát" title="Đóng trình phát">${ICONS.close}</button>
+              </div>
+              <div class="tp-mini-progress" aria-hidden="true">
+                <div id="tpMiniProgressFill" class="tp-mini-progress-fill" style="width:${resumePct}%"></div>
+              </div>
+              <div id="tpSeekRipple" class="tp-seek-ripple" aria-live="polite"></div>
               <div class="tp-top-overlay">
                 <span class="tp-stage-series">${currentSeries ? `Playlist: ${escapeHtml(currentSeries.title)}` : escapeHtml(customQueueTitle || currentItem.channelFolder || 'Video đơn lẻ')}</span>
                 <span id="tpSignPill" class="tp-sign-pill hidden"></span>
@@ -1185,7 +1236,21 @@ const TheaterPlayer = (() => {
     container.addEventListener('focusin', (event) => { if (event.target.closest('#tpStage')) showControls(); });
     container.addEventListener('focusout', (event) => { if (event.target.closest('#tpStage')) showControls(); });
     container.addEventListener('dblclick', (event) => {
-      if (event.target.id === 'tpVideo') container.querySelector('#tpFullscreenBtn')?.click();
+      if (event.target.id !== 'tpVideo' || container.classList?.contains('tp-mini')) return;
+      clearTimeout(videoClickTimer);
+      const stage = container.querySelector('#tpStage');
+      const rect = stage.getBoundingClientRect();
+      const zone = seekZone(event.clientX - rect.left, rect.width);
+      if (zone === 'center') return container.querySelector('#tpFullscreenBtn')?.click();
+      const video = container.querySelector('#tpVideo');
+      video.currentTime = Math.max(0, Math.min(Number.isFinite(video.duration) ? video.duration : Infinity, video.currentTime + (zone === 'left' ? -10 : 10)));
+      const ripple = container.querySelector('#tpSeekRipple');
+      if (ripple) {
+        ripple.className = `tp-seek-ripple ${zone}`;
+        ripple.textContent = zone === 'left' ? '−10 giây' : '+10 giây';
+        void ripple.offsetWidth;
+        ripple.classList.add('show');
+      }
     });
 
     container.addEventListener('wheel', (event) => {
@@ -1196,7 +1261,7 @@ const TheaterPlayer = (() => {
     }, { passive: false });
 
     const onDocKeydown = (event) => {
-      if (!currentItem || !container.isConnected || !container.getClientRects().length || event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])') || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (!currentItem || container.classList?.contains('tp-mini') || !container.isConnected || !container.getClientRects().length || event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])') || event.altKey || event.ctrlKey || event.metaKey) return;
       if (event.key === 'Escape' && settingsView) {
         event.preventDefault();
         settingsView = null;
@@ -1318,9 +1383,17 @@ const TheaterPlayer = (() => {
           suppressNextVideoClick = false;
           return;
         }
-        togglePlayback(e.target, true);
+        if (container.classList?.contains('tp-mini')) {
+          onExpandMini?.();
+          return;
+        }
+        clearTimeout(videoClickTimer);
+        if (e.detail !== 2) videoClickTimer = setTimeout(() => togglePlayback(e.target, true), 220);
         return;
       }
+      if (e.target.closest('[data-tp-mini-expand]')) { onExpandMini?.(); return; }
+      if (e.target.closest('[data-tp-mini-close]')) { pausePlayback(); container.classList.add('hidden'); container.classList.remove('tp-mini'); return; }
+      if (e.target.closest('#tpMiniPlay')) { togglePlayback(container.querySelector('#tpVideo')); return; }
       if (e.target.closest('[data-tp-back]')) {
         teardownMedia();
         persistProgress(true);
@@ -1396,6 +1469,9 @@ const TheaterPlayer = (() => {
       const srate = e.target.closest('[data-tp-srate]');
       if (srate) {
         playbackRate = Number(srate.getAttribute('data-tp-srate')) || 1.0;
+        const key = speedKey(currentItem, currentSeries);
+        if (key) saveSpeedMemory(key, playbackRate);
+        else if (onSavePrefs) onSavePrefs({ playbackRate });
         const v = container.querySelector('#tpVideo');
         if (v) v.playbackRate = playbackRate;
         settingsView = 'root';
@@ -1574,6 +1650,7 @@ const TheaterPlayer = (() => {
       }
 
       const prefs = getPlayerPrefs() || {};
+      playbackRate = rememberedSpeed(readSpeedMemory(), speedKey(currentItem, currentSeries), prefs.playbackRate);
       subMode = prefs.subMode || 'bilingual';
       if (subMode !== 'off') lastActiveSubMode = subMode;
       subLoading = true;
@@ -1653,6 +1730,7 @@ const TheaterPlayer = (() => {
     };
 
     const destroy = () => {
+      clearTimeout(videoClickTimer);
       teardownMedia();
       document.removeEventListener?.('keydown', onDocKeydown);
       document.removeEventListener?.('fullscreenchange', onFullscreenChange);
@@ -1683,6 +1761,9 @@ const TheaterPlayer = (() => {
     getNextQueueVideoId,
     pickDefaultLibraryItem,
     createController,
+    seekZone,
+    speedKey,
+    rememberedSpeed,
   };
 })();
 
