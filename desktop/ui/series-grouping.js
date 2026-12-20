@@ -173,9 +173,13 @@ const SeriesGrouping = (() => {
       if (it.playback?.completed) watchedCount += 1;
       channels.add(resolveChannelName(it));
     }
-    const coverVideoId = (playlist?.coverVideoId && eps.some((e) => e.videoId === playlist.coverVideoId))
+    const hasPinnedCover = Boolean(playlist?.coverVideoId && eps.some((e) => e.videoId === playlist.coverVideoId));
+    const coverVideoId = hasPinnedCover
       ? playlist.coverVideoId
       : (eps[0]?.videoId || null);
+    const coverVideoIds = hasPinnedCover
+      ? [playlist.coverVideoId]
+      : Array.from(new Set(eps.map((e) => e?.videoId).filter(Boolean))).slice(0, 4);
     const channelLabel = playlist?.channelFolder
       || (channels.size === 1 ? Array.from(channels)[0] : (channels.size > 1 ? 'Đa kênh' : 'Playlist'));
     return {
@@ -183,6 +187,7 @@ const SeriesGrouping = (() => {
       totalDurationSec,
       watchedCount,
       coverVideoId,
+      coverVideoIds,
       channelLabel,
     };
   };

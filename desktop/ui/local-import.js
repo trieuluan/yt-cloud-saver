@@ -47,7 +47,7 @@ const LocalImportView = (() => {
 
           <div class="dropzone-card" id="impDropzone">
             <div class="dz-info">
-              <div class="dz-icon">📥</div>
+              <div class="dz-icon">${typeof AppIcons !== 'undefined' && AppIcons.svg ? AppIcons.svg('import', 'ui-ico') : '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3v9m0 0-3.2-3.2M10 12l3.2-3.2"/><path d="M3.2 13.2v1.8a2 2 0 0 0 2 2h9.6a2 2 0 0 0 2-2v-1.8"/></svg>'}</div>
               <div>
                 <div class="dz-title">Kéo thả tệp video .mp4, .mkv, .mov vào đây</div>
                 <div class="dz-desc">Tự trích xuất khung hình thumbnail, đọc sub nhúng hoặc chạy Hardsub OCR / Whisper STT không cần YouTube</div>

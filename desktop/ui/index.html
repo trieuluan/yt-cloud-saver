@@ -10,7 +10,9 @@
     <div class="app-shell">
       <header class="header">
         <div class="brand">
-          <div class="brand-icon">YT</div>
+          <div class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 4.2a1 1 0 0 1 1.52-.85l9.4 5.8a1 1 0 0 1 0 1.7l-9.4 5.8a1 1 0 0 1-1.52-.85V4.2Z" fill="currentColor" fill-opacity="0.24"/></svg>
+          </div>
           <div>
             <h1>YT Cloud Saver</h1>
             <div class="status-line">
@@ -46,31 +48,52 @@
             <div class="nav-group">
               <div class="nav-group-label">Không gian Media</div>
               <button id="navGallery" class="nav-btn active" type="button" data-nav-tab="gallery">
-                <span class="nav-btn-left"><span>🖼 Thư viện Cloud</span></span>
+                <span class="nav-btn-left">
+                  <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3" width="6.2" height="6.2" rx="1.5"/><rect x="11.3" y="3" width="6.2" height="6.2" rx="1.5"/><rect x="2.5" y="10.8" width="6.2" height="6.2" rx="1.5"/><rect x="11.3" y="10.8" width="6.2" height="6.2" rx="1.5"/></svg>
+                  <span>Thư viện Cloud</span>
+                </span>
                 <span id="navGalleryCount" class="nav-count">0</span>
               </button>
               <button id="navSeries" class="nav-btn" type="button" data-nav-tab="series">
-                <span class="nav-btn-left"><span>📑 Playlist &amp; Kênh</span></span>
+                <span class="nav-btn-left">
+                  <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 4.5h11M3 7.5h14"/><rect x="2.5" y="10" width="15" height="7" rx="1.8"/><path d="m9 12.1 2.8 1.4L9 14.9v-2.8Z" fill="currentColor"/></svg>
+                  <span>Playlist &amp; Kênh</span>
+                </span>
                 <span id="navSeriesCount" class="nav-count">0</span>
               </button>
               <button id="navPlayer" class="nav-btn" type="button" data-nav-tab="player">
-                <span class="nav-btn-left"><span>▶ Trình phát Theater</span></span>
+                <span class="nav-btn-left">
+                  <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="3.5" width="15.6" height="11" rx="2"/><path d="M6.5 17h7"/><path d="m8.6 7.1 3.8 1.9-3.8 1.9V7.1Z" fill="currentColor"/></svg>
+                  <span>Trình phát Theater</span>
+                </span>
               </button>
               <button id="navImport" class="nav-btn" type="button" data-nav-tab="import">
-                <span class="nav-btn-left"><span>📥 Nhập từ máy tính</span></span>
+                <span class="nav-btn-left">
+                  <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3v9m0 0-3.2-3.2M10 12l3.2-3.2"/><path d="M3.2 13.2v1.8a2 2 0 0 0 2 2h9.6a2 2 0 0 0 2-2v-1.8"/></svg>
+                  <span>Nhập từ máy tính</span>
+                </span>
               </button>
             </div>
             <div class="nav-group">
               <div class="nav-group-label">Xử lý &amp; Hệ thống</div>
               <button id="navActivity" class="nav-btn" type="button" data-nav-tab="activity">
-                <span class="nav-btn-left"><span>⚡ Hàng chờ &amp; Phụ đề</span></span>
+                <span class="nav-btn-left">
+                  <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 2.5 4.5 11h5l-1 6.5L15.5 9h-5l.5-6.5Z"/></svg>
+                  <span>Hàng chờ &amp; Phụ đề</span>
+                </span>
                 <span id="navActivityCount" class="nav-count live hidden">0</span>
               </button>
               <button id="navSettings" class="nav-btn" type="button" data-nav-tab="settings">
-                <span class="nav-btn-left"><span>☁ Cloud &amp; Cài đặt</span></span>
+                <span class="nav-btn-left">
+                  <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.8 15.5h8.7a3.3 3.3 0 0 0 .4-6.58A4.8 4.8 0 0 0 5.6 7.6 3.8 3.8 0 0 0 5.8 15.5Z"/></svg>
+                  <span>Cloud &amp; Cài đặt</span>
+                </span>
               </button>
               <button id="navAi" class="nav-btn" type="button" data-nav-tab="ai">
-                <span class="nav-btn-left"><span>✨ AI &amp; Dịch sub</span></span>
+                <span class="nav-btn-left">
+                  <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m10 2.5 1.6 4.1 4.1 1.6-4.1 1.6L10 13.9 8.4 9.8 4.3 8.2l4.1-1.6L10 2.5Z"/><path d="m15.5 13 0.8 2 2 0.8-2 0.8-0.8 2-0.8-2-2-0.8 2-0.8 0.8-2Z"/></svg>
+                  <span>AI &amp; Dịch sub</span>
+                </span>
               </button>
             </div>
           </div>
@@ -78,14 +101,17 @@
             <div class="drive-quota-card">
               <div class="quota-head">
                 <span>Google Drive</span>
-                <span id="sidebarDriveStatus" style="color:#4ade80">● Sẵn sàng</span>
+                <span id="sidebarDriveStatus" style="color:var(--emerald-tx)">● Sẵn sàng</span>
               </div>
               <div id="sidebarDriveMeta" class="quota-meta">
                 <span>—</span>
               </div>
               <div class="quota-sync-row">
                 <span id="sidebarDriveSyncTime">Lần cuối: —</span>
-                <button id="syncDriveBtn" class="btn-ghost btn-xs" type="button" style="height:22px;padding:0 7px;font-size:10.5px;">↻ Đồng bộ</button>
+                <button id="syncDriveBtn" class="btn-ghost btn-xs" type="button" style="height:23px;padding:0 7px;font-size:10.5px;">
+                  <svg class="ui-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 5.2A5.5 5.5 0 0 0 3.4 4.5M2.8 2.5v2.6h2.6"/><path d="M2.8 10.8a5.5 5.5 0 0 0 9.8.7m.6 2v-2.6h-2.6"/></svg>
+                  <span>Đồng bộ</span>
+                </button>
               </div>
             </div>
           </div>
@@ -129,8 +155,8 @@
             aria-label="Chế độ phụ đề tạm thời cho link đang dán"
             title="Chỉ áp dụng tạm cho link đang dán · Lưu xong tự về mặc định"
           >
-            <option value="always">📝 Tải + dịch tạo sub</option>
-            <option value="skip">⏭ Chỉ tải mp4</option>
+            <option value="always">Tải + dịch tạo sub</option>
+            <option value="skip">Chỉ tải mp4</option>
           </select>
           <button id="quickSaveBtn" class="btn-primary" type="submit">Lưu Cloud</button>
         </form>
@@ -153,17 +179,29 @@
                 aria-label="Tuỳ chọn sao lưu &amp; đồng bộ"
                 aria-expanded="false"
                 aria-haspopup="menu"
-              >☁ Sao lưu &amp; Thư mục sub ▾</button>
+              >
+                <svg class="ui-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.6 12.6h7a2.6 2.6 0 0 0 .3-5.18 3.8 3.8 0 0 0-7.27-1.02A3 3 0 0 0 4.6 12.6Z"/></svg>
+                <span>Sao lưu &amp; Thư mục sub ▾</span>
+              </button>
               <div id="syncMoreMenu" class="more-popover hidden" role="menu" aria-label="Tuỳ chọn sao lưu &amp; đồng bộ">
                 <button id="backupSubsBtn" class="menu-item" type="button" role="menuitem">
-                  <span class="menu-item-left">↑ Sao lưu tất cả sub lên Drive</span>
+                  <span class="menu-item-left">
+                    <svg class="ui-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10.5V2.8m0 0L4.8 6M8 2.8 11.2 6"/><path d="M2.6 11.2v1.6a1.4 1.4 0 0 0 1.4 1.4h8a1.4 1.4 0 0 0 1.4-1.4v-1.6"/></svg>
+                    <span>Sao lưu tất cả sub lên Drive</span>
+                  </span>
                 </button>
                 <button id="restoreSubsBtn" class="menu-item" type="button" role="menuitem">
-                  <span class="menu-item-left">↓ Khôi phục sub từ backup</span>
+                  <span class="menu-item-left">
+                    <svg class="ui-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.8v7.7m0 0L4.8 7.3M8 10.5l3.2-3.2"/><path d="M2.6 11.2v1.6a1.4 1.4 0 0 0 1.4 1.4h8a1.4 1.4 0 0 0 1.4-1.4v-1.6"/></svg>
+                    <span>Khôi phục sub từ backup</span>
+                  </span>
                 </button>
                 <div id="syncMoreSep" class="menu-sep"></div>
                 <button id="openSubFolderMenuBtn" class="menu-item" type="button" role="menuitem">
-                  <span class="menu-item-left">📁 Mở thư mục sub local</span>
+                  <span class="menu-item-left">
+                    <svg class="ui-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 4.4a1.4 1.4 0 0 1 1.4-1.4h2.7l1.4 1.5h4.7a1.4 1.4 0 0 1 1.4 1.4v5.7a1.4 1.4 0 0 1-1.4 1.4H3.6a1.4 1.4 0 0 1-1.4-1.4V4.4Z"/></svg>
+                    <span>Mở thư mục sub local</span>
+                  </span>
                 </button>
               </div>
             </div>
@@ -215,7 +253,10 @@
               <h3 class="settings-card-title">Dung lượng &amp; bản sao lưu phụ đề</h3>
               <div class="settings-card-sub">Thư mục cục bộ: <code id="backupStorageDir">subtitles</code></div>
             </div>
-            <button type="button" class="btn-ghost" id="backupOpenFolderBtn">📁 Mở thư mục</button>
+            <button type="button" class="btn-ghost" id="backupOpenFolderBtn">
+              <svg class="ui-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 4.4a1.4 1.4 0 0 1 1.4-1.4h2.7l1.4 1.5h4.7a1.4 1.4 0 0 1 1.4 1.4v5.7a1.4 1.4 0 0 1-1.4 1.4H3.6a1.4 1.4 0 0 1-1.4-1.4V4.4Z"/></svg>
+              <span>Mở thư mục</span>
+            </button>
           </div>
 
           <div class="settings-metrics" id="backupStorageStats" role="status">
@@ -405,9 +446,9 @@
           </div>
 
           <div class="seg-tabs" style="margin:0;grid-template-columns:repeat(3,1fr);">
-            <button id="ocrModeAutoBtn" class="seg-btn active" type="button">✨ Auto (OCR → Whisper)</button>
-            <button id="ocrModeOnlyBtn" class="seg-btn" type="button">👁 Chỉ Video OCR</button>
-            <button id="ocrModeOffBtn" class="seg-btn" type="button">🎙 Tắt (Chỉ Whisper)</button>
+            <button id="ocrModeAutoBtn" class="seg-btn active" type="button">Auto (OCR → Whisper)</button>
+            <button id="ocrModeOnlyBtn" class="seg-btn" type="button">Chỉ Video OCR</button>
+            <button id="ocrModeOffBtn" class="seg-btn" type="button">Tắt (Chỉ Whisper)</button>
           </div>
 
           <div id="ocrModeHint" class="preview-text" style="margin-top:0;">
@@ -448,7 +489,7 @@
             </div>
             <label class="toggle-row" style="margin:0;padding-top:4px;border-top:1px solid rgba(255,255,255,0.06);">
               <div>
-                <div class="sub-title">🏷 Dịch cả Bảng tên nhân vật &amp; Chữ màn hình (1fps)</div>
+                <div class="sub-title">Dịch cả Bảng tên nhân vật &amp; Chữ màn hình (1fps)</div>
                 <div class="muted" style="font-size:11px;">Đè thẻ dịch đúng màu/tọa độ gốc &amp; tự nạp tên riêng vào Glossary</div>
               </div>
               <input id="ocrSignsInput" type="checkbox" checked />
@@ -477,8 +518,8 @@
           </label>
 
           <div class="seg-tabs">
-            <button id="whisperModeLocalBtn" class="seg-btn active" type="button">🖥 Local (whisper-cli)</button>
-            <button id="whisperModeCloudBtn" class="seg-btn" type="button">☁️ Cloud API (Groq / OpenAI)</button>
+            <button id="whisperModeLocalBtn" class="seg-btn active" type="button">Local (whisper-cli)</button>
+            <button id="whisperModeCloudBtn" class="seg-btn" type="button">Cloud API (Groq / OpenAI)</button>
           </div>
 
           <div id="whisperLocalPanel" style="display:flex; flex-direction:column; gap:8px;">
@@ -621,8 +662,8 @@
           </div>
 
           <div class="seg-tabs">
-            <button id="ttsModeEdgeBtn" class="seg-btn active" type="button">☁️ Edge TTS (Online)</button>
-            <button id="ttsModeLocalBtn" class="seg-btn" type="button">🖥 Local Offline (VieNeu-TTS)</button>
+            <button id="ttsModeEdgeBtn" class="seg-btn active" type="button">Edge TTS (Online)</button>
+            <button id="ttsModeLocalBtn" class="seg-btn" type="button">Local Offline (VieNeu-TTS)</button>
           </div>
 
           <div id="ttsEdgePanel" style="display:flex; flex-direction:column; gap:8px;">
@@ -673,8 +714,8 @@
                       <option value="Quang Sơn">Quang Sơn · Nam Trung (Tự nhiên)</option>
                       <option value="Thái Sơn">Thái Sơn · Nam Nam (Kể chuyện)</option>
                     </optgroup>
-                    <optgroup id="vieneuCustomOptGroup" label="🎙 Custom Voices"></optgroup>
-                    <option value="__add_custom__">➕ Add Custom Voice...</option>
+                    <optgroup id="vieneuCustomOptGroup" label="Custom Voices"></optgroup>
+                    <option value="__add_custom__">+ Add Custom Voice...</option>
                   </select>
                   <button id="vieneuTestVoiceBtn" class="btn-ghost btn-xs" style="white-space:nowrap;flex-shrink:0;" type="button" title="Nghe thử giọng đang chọn">▶ Test</button>
                   <button id="vieneuDelVoiceBtn" class="btn-danger-ghost btn-xs hidden" style="white-space:nowrap;flex-shrink:0;" type="button" title="Xoá custom voice đang chọn">Delete</button>
@@ -711,8 +752,14 @@
       <footer class="footer">
         <span>Đóng cửa sổ để tiếp tục chạy ở Menu Bar</span>
         <div class="btn-group">
-          <button id="checkUpdateBtn" class="link-btn" type="button">↻ Cập nhật</button>
-          <button id="supportBtn" class="link-btn" type="button">☕ Hỗ trợ</button>
+          <button id="checkUpdateBtn" class="link-btn" type="button">
+            <svg class="ui-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 5.2A5.5 5.5 0 0 0 3.4 4.5M2.8 2.5v2.6h2.6"/><path d="M2.8 10.8a5.5 5.5 0 0 0 9.8.7m.6 2v-2.6h-2.6"/></svg>
+            <span>Cập nhật</span>
+          </button>
+          <button id="supportBtn" class="link-btn" type="button">
+            <svg class="ui-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5.5h7.8v3.8a3.4 3.4 0 0 1-3.4 3.4H6.4A3.4 3.4 0 0 1 3 9.3V5.5Z"/><path d="M10.8 6.3h1.3a1.7 1.7 0 0 1 0 3.4h-1.3M3 14h8.5"/></svg>
+            <span>Hỗ trợ</span>
+          </button>
           <button id="guideBtn" class="link-btn" type="button">Hướng dẫn Extension</button>
         </div>
       </footer>
@@ -722,7 +769,7 @@
     <div id="supportModal" class="modal hidden">
       <div class="modal-card" style="text-align:center">
         <div class="modal-header">
-          <strong>☕ Support YT Cloud Saver</strong>
+          <strong>Support YT Cloud Saver</strong>
           <button id="closeSupportBtn" class="btn-ghost" type="button">Close</button>
         </div>
         <p class="muted" style="margin:6px 0 12px">
@@ -733,8 +780,8 @@
           target="_blank"
           rel="noopener noreferrer"
           class="btn-primary"
-          style="display:inline-block;text-decoration:none;margin-bottom:12px"
-        >☕ Support on Ko-fi</a>
+          style="display:inline-flex;align-items:center;gap:6px;text-decoration:none;margin-bottom:12px"
+        >Support on Ko-fi</a>
         <div class="muted" style="margin-bottom:8px">From Vietnam: scan with MoMo / VietQR</div>
         <img
           src="momo-qr.png"
@@ -775,6 +822,7 @@
       </div>
     </div>
 
+    <script src="icons.js"></script>
     <script src="subtitle-source.js"></script>
     <script src="ocr-review.js"></script>
     <script src="translate-queue.js"></script>

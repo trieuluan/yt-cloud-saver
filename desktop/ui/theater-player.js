@@ -785,9 +785,9 @@ const TheaterPlayer = (() => {
               <div class="tp-pl-rail-meta">
                 <div style="min-width:0;">
                   <div class="tp-pl-rail-name" title="${escapeHtml(plTitle)}">${escapeHtml(plTitle)}</div>
-                  <div class="tp-pl-rail-sub">Đang phát ${curIdx + 1}/${playlist.length}${isShuffleActive ? ' · 🔀 Ngẫu nhiên' : ''}</div>
+                  <div class="tp-pl-rail-sub">Đang phát ${curIdx + 1}/${playlist.length}${isShuffleActive ? ' · Ngẫu nhiên' : ''}</div>
                 </div>
-                <button id="tpShuffleToggleBtn" class="btn-ghost btn-xs${isShuffleActive ? ' is-on' : ''}" type="button" title="Phát ngẫu nhiên">🔀 Trộn</button>
+                <button id="tpShuffleToggleBtn" class="btn-ghost btn-xs${isShuffleActive ? ' is-on' : ''}" type="button" title="Phát ngẫu nhiên">Trộn</button>
               </div>
               <div class="tp-pl-queue">
                 ${playlist.map((ep, idx) => {
@@ -854,7 +854,7 @@ const TheaterPlayer = (() => {
       const nextItem = nextVid ? librarySnapshot.find((i) => i.videoId === nextVid) : null;
       const sourceText = currentItem.localPath
         ? '✓ Đã lưu về máy · Phát offline'
-        : '☁ Phát trực tiếp từ Google Drive';
+        : 'Phát trực tiếp từ Google Drive';
 
       const resumePos = Number(currentItem.playback?.positionSec || 0);
       const resumeDur = Number(currentItem.playback?.durationSec || currentItem.durationSec || 0);
@@ -869,8 +869,8 @@ const TheaterPlayer = (() => {
             <span class="tp-crumb-title" title="${escapeHtml(currentItem.title)}">${escapeHtml(currentItem.title)}</span>
           </div>
           <div style="display:flex;align-items:center;gap:7px;">
-            ${currentItem.subCache ? `<button class="btn-ghost btn-xs" type="button" data-tp-ocr-review>✎ Duyệt &amp; Sửa OCR</button>` : ''}
-            ${currentSeries ? `<button class="btn-ghost btn-xs" type="button" data-tp-series>📑 Mở Playlist (${currentSeries.episodes?.length || 0} video)</button>` : ''}
+            ${currentItem.subCache ? `<button class="btn-ghost btn-xs" type="button" data-tp-ocr-review>Duyệt &amp; Sửa OCR</button>` : ''}
+            ${currentSeries ? `<button class="btn-ghost btn-xs" type="button" data-tp-series>Mở Playlist (${currentSeries.episodes?.length || 0} video)</button>` : ''}
           </div>
         </div>
 
@@ -879,7 +879,7 @@ const TheaterPlayer = (() => {
             <div class="tp-stage" id="tpStage">
               <video id="tpVideo" src="${escapeHtml(streamUrl)}" poster="${escapeHtml(thumbUrl)}" playsinline preload="metadata"></video>
               <div class="tp-top-overlay">
-                <span class="tp-stage-series">${currentSeries ? `📑 Playlist: ${escapeHtml(currentSeries.title)}` : escapeHtml(customQueueTitle || currentItem.channelFolder || 'Video đơn lẻ')}</span>
+                <span class="tp-stage-series">${currentSeries ? `Playlist: ${escapeHtml(currentSeries.title)}` : escapeHtml(customQueueTitle || currentItem.channelFolder || 'Video đơn lẻ')}</span>
                 <span id="tpSignPill" class="tp-sign-pill hidden"></span>
               </div>
 
@@ -890,7 +890,7 @@ const TheaterPlayer = (() => {
                 </div>
                 <h2 class="tp-resume-title">${escapeHtml(currentItem.title)}</h2>
                 <div class="tp-resume-meta">
-                  <span>📁 ${escapeHtml(currentItem.channelFolder || 'Thư mục gốc')}</span>
+                  <span>${escapeHtml(currentItem.channelFolder || 'Thư mục gốc')}</span>
                   <span>·</span>
                   <span id="tpResumeSubCount">Đang nạp phụ đề…</span>
                 </div>
@@ -898,7 +898,7 @@ const TheaterPlayer = (() => {
                 <div class="tp-resume-actions">
                   <button id="tpResumePlayBtn" class="btn-primary" type="button">${canResume ? `▶ Phát tiếp từ ${formatTime(resumePos)}` : '▶ Bắt đầu phát'}</button>
                   ${canResume ? `<button id="tpRestartBtn" class="btn-ghost" type="button">↺ Xem lại từ đầu</button>` : ''}
-                  ${nextVid ? `<button class="btn-ghost btn-xs" style="margin-left:auto;" type="button" data-tp-play-next>⏭ Video kế</button>` : ''}
+                  ${nextVid ? `<button class="btn-ghost btn-xs" style="margin-left:auto;" type="button" data-tp-play-next>Video kế</button>` : ''}
                 </div>
               </div>
 

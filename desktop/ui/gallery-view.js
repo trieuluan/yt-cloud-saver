@@ -13,17 +13,19 @@ const GalleryView = (() => {
     { id: 'imported', label: 'Nhập từ máy tính' },
   ];
 
+  const ico = (name, cls = 'ui-ico') => (typeof AppIcons !== 'undefined' && AppIcons.svg ? AppIcons.svg(name, cls) : '');
+
   const FALLBACK_THUMB_SVG = `
     <svg class="gal-thumb-fallback" viewBox="0 0 320 180" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
       <defs>
         <linearGradient id="galFallGrad" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stop-color="#0f172a"/>
-          <stop offset="100%" stop-color="#1e293b"/>
+          <stop offset="0%" stop-color="#141414"/>
+          <stop offset="100%" stop-color="#242424"/>
         </linearGradient>
       </defs>
       <rect width="320" height="180" fill="url(#galFallGrad)"/>
-      <circle cx="160" cy="90" r="24" fill="#2563eb" fill-opacity="0.28" stroke="#60a5fa" stroke-width="1.5"/>
-      <polygon points="154,80 172,90 154,100" fill="#e2e8f0"/>
+      <circle cx="160" cy="90" r="24" fill="#ffffff" fill-opacity="0.10" stroke="rgba(255,255,255,0.28)" stroke-width="1.5"/>
+      <polygon points="154,80 172,90 154,100" fill="#f1f1f1"/>
     </svg>`;
 
   function createController({
@@ -188,6 +190,7 @@ const GalleryView = (() => {
         <div class="thumb-box" data-gal-play="${escapeHtml(vid)}">
           ${FALLBACK_THUMB_SVG}
           <img class="thumb-img" data-thumb-vid="${escapeHtml(vid)}" src="${escapeHtml(thumbUrl)}" alt="" loading="lazy" />
+          <div class="thumb-play-veil"><div class="thumb-play-circle">${ico('play')}</div></div>
           <div class="thumb-top-badges">
             <div class="badge-group">${badges.slice(0, 3).join('')}</div>
             ${multiSelectMode ? `<input class="gal-card-check" type="checkbox" data-gal-select-vid="${escapeHtml(vid)}"${isChecked ? ' checked' : ''} aria-label="Chọn ${escapeHtml(item.title)}" />` : ''}
@@ -199,7 +202,7 @@ const GalleryView = (() => {
         <div class="card-body">
           <h3 class="card-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</h3>
           <div class="card-submeta">
-            <span class="card-channel">${escapeHtml(item.channelFolder ? `📁 ${item.channelFolder}` : '📁 Thư mục gốc')}</span>
+            <span class="card-channel">${ico('folder')} <span>${escapeHtml(item.channelFolder || 'Thư mục gốc')}</span></span>
             <span class="card-size">${escapeHtml(sizeText || '—')}</span>
           </div>
           <div class="card-foot">
@@ -251,8 +254,8 @@ const GalleryView = (() => {
           <div class="gallery-search-sort">
             <input id="galSearchInput" class="search-input" type="search" value="${escapeHtml(searchQuery)}" placeholder="Tìm tên phim, kênh, mã ID..." aria-label="Tìm video" />
             <select id="galSortSelect" class="app-select" aria-label="Sắp xếp thư viện">${sortOptionsHtml}</select>
-            <button id="galMultiBtn" class="btn-ghost btn-xs" type="button" title="Chọn nhiều video để gom vào Playlist">☑ Chọn nhiều</button>
-            <button id="galSyncBtn" class="btn-ghost btn-xs" type="button" title="Đồng bộ lại danh sách video trên Google Drive">↻ Đồng bộ</button>
+            <button id="galMultiBtn" class="btn-ghost btn-xs" type="button" title="Chọn nhiều video để gom vào Playlist">${ico('check')}<span>Chọn nhiều</span></button>
+            <button id="galSyncBtn" class="btn-ghost btn-xs" type="button" title="Đồng bộ lại danh sách video trên Google Drive">${ico('sync')}<span>Đồng bộ</span></button>
           </div>
         </div>
         <div id="galGridSlot"></div>
@@ -319,17 +322,24 @@ const GalleryView = (() => {
       const heroSlot = container.querySelector('#galHeroSlot');
       if (heroSlot && heroSig !== lastHeroSig) {
         lastHeroSig = heroSig;
+        const heroThumbUrl = recentInProgress
+          ? `${getServerBase()}/thumb/${encodeURIComponent(recentInProgress.videoId)}`
+          : '';
         heroSlot.innerHTML = recentInProgress
           ? `
             <div class="resume-hero-strip">
               <div class="rh-left">
+                <div class="rh-mini-thumb">
+                  ${FALLBACK_THUMB_SVG}
+                  <img src="${escapeHtml(heroThumbUrl)}" alt="" loading="lazy" onerror="this.style.display='none'" />
+                </div>
                 <span class="rh-tag">Đang xem gần nhất</span>
                 <span class="rh-title">${escapeHtml(recentInProgress.title)}</span>
                 <span class="rh-sub">· ${TheaterPlayer.formatTime(recentInProgress.playback.positionSec)}${recentInProgress.durationSec ? ` / ${TheaterPlayer.formatTime(recentInProgress.durationSec)}` : ''}</span>
               </div>
               <div style="display:flex;gap:7px;">
-                <button class="play-inline-btn" type="button" data-gal-play="${escapeHtml(recentInProgress.videoId)}">▶ Xem tiếp ${TheaterPlayer.formatTime(recentInProgress.playback.positionSec)}</button>
-                ${recentInProgress.seriesRefs?.[0] ? `<button class="btn-ghost btn-xs" type="button" data-gal-series="${escapeHtml(recentInProgress.seriesRefs[0].id)}">📑 Mở Playlist</button>` : ''}
+                <button class="btn-primary btn-xs" type="button" data-gal-play="${escapeHtml(recentInProgress.videoId)}">${ico('play')}<span>Xem tiếp ${TheaterPlayer.formatTime(recentInProgress.playback.positionSec)}</span></button>
+                ${recentInProgress.seriesRefs?.[0] ? `<button class="btn-ghost btn-xs" type="button" data-gal-series="${escapeHtml(recentInProgress.seriesRefs[0].id)}">${ico('series')}<span>Mở Playlist</span></button>` : ''}
               </div>
             </div>`
           : '';
@@ -348,7 +358,7 @@ const GalleryView = (() => {
       const multiBtn = container.querySelector('#galMultiBtn');
       if (multiBtn) {
         multiBtn.classList.toggle('is-on', multiSelectMode);
-        multiBtn.textContent = multiSelectMode ? `☑ Đang chọn (${selectedVideoIds.size})` : '☑ Chọn nhiều';
+        multiBtn.innerHTML = `${ico('check')}<span>${multiSelectMode ? `Đang chọn (${selectedVideoIds.size})` : 'Chọn nhiều'}</span>`;
       }
 
       const gridSlot = container.querySelector('#galGridSlot');

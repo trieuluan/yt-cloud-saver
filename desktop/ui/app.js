@@ -303,7 +303,7 @@ function renderTtsMode(mode) {
 function renderCustomVoicesOptions() {
   if (!vieneuCustomOptGroup) return;
   vieneuCustomOptGroup.innerHTML = customVoices
-    .map((v) => `<option value="custom:${escapeHtml(v.id)}">🎙 ${escapeHtml(v.name)}</option>`)
+    .map((v) => `<option value="custom:${escapeHtml(v.id)}">${escapeHtml(v.name)}</option>`)
     .join('');
   vieneuCustomOptGroup.style.display = customVoices.length ? '' : 'none';
 }
@@ -755,13 +755,25 @@ function switchTab(tab) {
   if (prevTab === 'player' && tab !== 'player' && typeof theaterCtrl !== 'undefined' && theaterCtrl) {
     theaterCtrl.pausePlayback();
   }
-  if (viewGallery) viewGallery.classList.toggle('hidden', tab !== 'gallery');
-  if (viewSeries) viewSeries.classList.toggle('hidden', tab !== 'series');
-  if (viewPlayer) viewPlayer.classList.toggle('hidden', tab !== 'player');
-  if (viewImport) viewImport.classList.toggle('hidden', tab !== 'import');
-  viewActivity.classList.toggle('hidden', tab !== 'activity');
-  viewSettings.classList.toggle('hidden', tab !== 'settings');
-  viewAi.classList.toggle('hidden', tab !== 'ai');
+  const viewMap = {
+    gallery: viewGallery,
+    series: viewSeries,
+    player: viewPlayer,
+    import: viewImport,
+    activity: viewActivity,
+    settings: viewSettings,
+    ai: viewAi,
+  };
+  Object.entries(viewMap).forEach(([k, el]) => {
+    if (!el) return;
+    const isTarget = k === tab;
+    el.classList.toggle('hidden', !isTarget);
+    if (isTarget) {
+      el.classList.remove('view-enter');
+      void el.offsetWidth;
+      el.classList.add('view-enter');
+    }
+  });
 
   document.querySelectorAll('.sidebar .nav-btn[data-nav-tab]').forEach((btn) => {
     btn.classList.toggle('active', btn.getAttribute('data-nav-tab') === tab);
@@ -1930,8 +1942,8 @@ function renderSubMoreMenu(sub, isOpen = false) {
   const ytUrl = `https://youtu.be/${escapeHtml(vid)}`;
   const ocrEngine = escapeHtml(latestOcrStatus?.engineName || 'PP-OCRv5');
   const reocrBtn = latestOcrStatus?.ready
-    ? `<button type="button" class="export-option has-hint" data-reocr-sub="${file}"><span>👁 Quét lại OCR</span><span class="menu-opt-hint">${ocrEngine}</span></button>`
-    : `<button type="button" class="export-option has-hint" disabled><span>👁 Quét lại OCR</span><span class="menu-opt-hint">Chưa sẵn sàng</span></button>`;
+    ? `<button type="button" class="export-option has-hint" data-reocr-sub="${file}"><span>Quét lại OCR</span><span class="menu-opt-hint">${ocrEngine}</span></button>`
+    : `<button type="button" class="export-option has-hint" disabled><span>Quét lại OCR</span><span class="menu-opt-hint">Chưa sẵn sàng</span></button>`;
 
   return `
     <div class="export-dropdown${isOpen ? ' open' : ''}" data-kind="sub-more" data-file="${file}">
@@ -1943,7 +1955,7 @@ function renderSubMoreMenu(sub, isOpen = false) {
         </button>
         ${reocrBtn.replace('<button type="button" ', '<button type="button" role="menuitem" ')}
         <button type="button" role="menuitem" class="export-option has-hint" data-rewhisper-sub="${file}">
-          <span>🎙 Force Whisper</span><span class="menu-opt-hint">Audio</span>
+          <span>Force Whisper</span><span class="menu-opt-hint">Audio</span>
         </button>
         <div class="menu-sep"></div>
         <div class="menu-section-label">Xuất .srt &amp; liên kết</div>
@@ -1952,7 +1964,7 @@ function renderSubMoreMenu(sub, isOpen = false) {
         </button>
         <button type="button" role="menuitem" class="export-option" data-export-sub="${file}" data-export-mode="original">↓ Xuất .srt (Sub gốc)</button>
         <button type="button" role="menuitem" class="export-option" data-export-sub="${file}" data-export-mode="bilingual">↓ Xuất .srt (Song ngữ)</button>
-        <button type="button" role="menuitem" class="export-option" data-sub-reveal="${file}">📁 Hiện file trong Finder</button>
+        <button type="button" role="menuitem" class="export-option" data-sub-reveal="${file}">Hiện file trong Finder</button>
         ${
           hasYt
             ? `<a role="menuitem" class="export-option" href="${ytUrl}" target="_blank" rel="noopener noreferrer">↗ Mở trên YouTube</a>
@@ -1962,7 +1974,7 @@ function renderSubMoreMenu(sub, isOpen = false) {
         }
         <div class="menu-sep"></div>
         <button type="button" role="menuitem" class="export-option danger has-hint${armedSubDeleteFile === sub.fileName ? ' is-armed' : ''}" data-sub-delete="${file}">
-          <span data-sub-delete-label>${armedSubDeleteFile === sub.fileName ? '🗑 Bấm lại để xoá' : '🗑 Xoá phụ đề này'}</span><span class="menu-opt-hint" data-sub-delete-hint>${armedSubDeleteFile === sub.fileName ? 'Chắc chắn?' : 'Xác nhận'}</span>
+          <span data-sub-delete-label>${armedSubDeleteFile === sub.fileName ? 'Bấm lại để xoá' : 'Xoá phụ đề này'}</span><span class="menu-opt-hint" data-sub-delete-hint>${armedSubDeleteFile === sub.fileName ? 'Chắc chắn?' : 'Xác nhận'}</span>
         </button>
       </div>
     </div>
