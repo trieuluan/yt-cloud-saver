@@ -6728,16 +6728,17 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: 14px;
+  flex-wrap: nowrap;
 }
 
 .rh-left {
+  flex: 1 1 0;
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 12px;
   min-width: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .rh-mini-thumb {
@@ -6773,15 +6774,38 @@ body {
 }
 
 .rh-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 13px;
   font-weight: 650;
   color: var(--text-1);
 }
 
 .rh-sub {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-size: 11.5px;
   color: var(--text-3);
   font-family: var(--font-mono);
+}
+
+.rh-actions {
+  display: flex;
+  gap: 7px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+@media (max-width: 639px) {
+  .resume-hero-strip {
+    flex-wrap: wrap;
+  }
+
+  .rh-left {
+    flex-basis: 100%;
+  }
 }
 
 .gallery-toolbar {

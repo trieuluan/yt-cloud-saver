@@ -337,7 +337,7 @@ const GalleryView = (() => {
                 <span class="rh-title">${escapeHtml(recentInProgress.title)}</span>
                 <span class="rh-sub">· ${TheaterPlayer.formatTime(recentInProgress.playback.positionSec)}${recentInProgress.durationSec ? ` / ${TheaterPlayer.formatTime(recentInProgress.durationSec)}` : ''}</span>
               </div>
-              <div style="display:flex;gap:7px;">
+              <div class="rh-actions">
                 <button class="btn-primary btn-xs" type="button" data-gal-play="${escapeHtml(recentInProgress.videoId)}">${ico('play')}<span>Xem tiếp ${TheaterPlayer.formatTime(recentInProgress.playback.positionSec)}</span></button>
                 ${recentInProgress.seriesRefs?.[0] ? `<button class="btn-ghost btn-xs" type="button" data-gal-series="${escapeHtml(recentInProgress.seriesRefs[0].id)}">${ico('series')}<span>Mở Playlist</span></button>` : ''}
               </div>
