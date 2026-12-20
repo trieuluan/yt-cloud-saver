@@ -214,6 +214,7 @@ let syncDiffText = '';
 let syncCancelledByUi = false;
 let latestLibraryItems = [];
 let latestLocalDownloads = {};
+let streamWarmupStarted = false;
 let latestDownloadDir = '';
 let latestSubtitlesDir = '';
 let latestMaxSubtitleBackups = 3;
@@ -2730,6 +2731,14 @@ async function loadState() {
       ]);
       if (Array.isArray(libItems)) latestLibraryItems = libItems;
       if (localMap && typeof localMap === 'object') latestLocalDownloads = localMap;
+      const cloudItem = latestLibraryItems.find((item) => item && item.videoId && item.remotePath && !item.localPath && !latestLocalDownloads[item.videoId]);
+      if (!streamWarmupStarted && cloudItem) {
+        streamWarmupStarted = true;
+        fetch(`http://${latestServerHost}:${latestServerPort}/stream/warmup`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ video_id: cloudItem.videoId }),
+        }).then((response) => { if (!response.ok) streamWarmupStarted = false; }).catch(() => { streamWarmupStarted = false; });
+      }
     } catch {
       // keep previous library state if background refresh fails
     }

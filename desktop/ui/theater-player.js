@@ -480,6 +480,8 @@ const TheaterPlayer = (() => {
           v.onloadedmetadata = null;
           v.onplay = null;
           v.onpause = null;
+          v.onloadstart = v.onwaiting = v.onstalled = null;
+          v.oncanplay = v.onseeked = v.onplaying = v.onerror = null;
           v.onseeking = null;
           v.onended = null;
           v.pause();
@@ -921,6 +923,11 @@ const TheaterPlayer = (() => {
           <div class="theater-main">
             <div class="tp-stage" id="tpStage">
               <video id="tpVideo" src="${escapeHtml(streamUrl)}" poster="${escapeHtml(thumbUrl)}" playsinline preload="metadata"></video>
+              <div id="tpLoadingOverlay" class="tp-loading${isStagedPaused ? ' hidden' : ''}" role="status" aria-live="polite">
+                <div class="tp-loading-spinner" aria-hidden="true"></div>
+                <span id="tpLoadingText">${currentItem.localPath ? 'Đang nạp video…' : 'Đang kết nối Google Drive…'}</span>
+                <button id="tpRetry" type="button" class="hidden">↻ Thử tải lại</button>
+              </div>
               <div class="tp-mini-stage-actions">
                 <button type="button" class="tp-mini-stage-btn" data-tp-mini-expand aria-label="Mở rộng về Theater" title="Mở rộng về Theater">${ICONS.fullscreenEnter}</button>
                 <button type="button" class="tp-mini-stage-btn" data-tp-mini-close aria-label="Đóng trình phát" title="Đóng trình phát">${ICONS.close}</button>
@@ -1062,6 +1069,40 @@ const TheaterPlayer = (() => {
 
       const v = container.querySelector('#tpVideo');
       if (v) {
+        const loading = container.querySelector('#tpLoadingOverlay');
+        const loadingText = container.querySelector('#tpLoadingText');
+        const retry = container.querySelector('#tpRetry');
+        let failed = false;
+        const setLoading = (visible) => {
+          loading.classList.toggle('hidden', !visible);
+          container.querySelector('#tpStage').classList.toggle('tp-buffering', visible);
+          if (visible) showControls();
+        };
+        const startLoading = () => {
+          if (!failed && (!v.paused || !isStagedPaused)) setLoading(true);
+        };
+        const finishLoading = () => { if (!failed) setLoading(false); };
+        v.onloadstart = v.onwaiting = v.onstalled = startLoading;
+        v.oncanplay = v.onseeked = finishLoading;
+        v.onplaying = finishLoading;
+        v.onerror = () => {
+          failed = true;
+          loading.classList.add('tp-loading-error');
+          loadingText.textContent = 'Không thể tải video';
+          retry.classList.remove('hidden');
+          setLoading(true);
+        };
+        retry.onclick = () => {
+          failed = false;
+          loading.classList.remove('tp-loading-error');
+          loadingText.textContent = currentItem.localPath ? 'Đang nạp video…' : 'Đang kết nối Google Drive…';
+          retry.classList.add('hidden');
+          setStagedPaused(false);
+          setLoading(true);
+          v.load();
+          v.play().catch(() => {});
+        };
+        if (!isStagedPaused) setLoading(true);
         v.playbackRate = playbackRate;
         applyVideoVolume(v);
         v.onloadedmetadata = () => {
@@ -1081,6 +1122,7 @@ const TheaterPlayer = (() => {
           syncTransportUi(v);
         };
         v.onpause = () => {
+          finishLoading();
           setStagedPaused(true);
           showControls();
           stopDub(false);
@@ -1676,6 +1718,10 @@ const TheaterPlayer = (() => {
         subLoading = false;
         const pill = container.querySelector('#tpSourcePill');
         if (infoRes?.source && pill) {
+          const loadingText = container.querySelector('#tpLoadingText');
+          if (loadingText && !container.querySelector('#tpLoadingOverlay').classList.contains('tp-loading-error')) {
+            loadingText.textContent = infoRes.source === 'local' ? 'Đang nạp video…' : 'Đang kết nối Google Drive…';
+          }
           pill.textContent = infoRes.source === 'local'
             ? '✓ Đã lưu về máy · Phát offline'
             : '☁ Phát trực tiếp từ Google Drive';

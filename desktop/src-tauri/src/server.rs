@@ -462,6 +462,24 @@ async fn serve_local_file_range(path: &std::path::Path, headers: &HeaderMap) -> 
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+#[derive(Deserialize)]
+struct StreamWarmup {
+    video_id: String,
+}
+
+async fn warmup_stream(State(st): State<ServerState>, Json(body): Json<StreamWarmup>) -> StatusCode {
+    tokio::spawn(async move {
+        if let Some(file) = st.jobs.get_saved_file(&body.video_id).await {
+            if let Some((root, _)) = split_remote_and_rel(&file.remote_path) {
+                if let Err(err) = st.rclone_serve.ensure_running(&st.bin_dir, root).await {
+                    eprintln!("rclone stream warmup failed: {err}");
+                }
+            }
+        }
+    });
+    StatusCode::ACCEPTED
+}
+
 async fn stream_video(
     State(st): State<ServerState>,
     Path(video_id): Path<String>,
@@ -779,6 +797,7 @@ pub async fn start_server(state: ServerState) {
         .route("/translate", post(post_translate))
         .route("/subtitles/{video_id}", get(get_subtitles))
         .route("/subtitles/{video_id}/cast", post(post_subtitles_cast))
+        .route("/stream/warmup", post(warmup_stream))
         .route("/stream/{video_id}", get(stream_video))
         .route("/stream-info/{video_id}", get(get_stream_info))
         .route("/thumb/{video_id}", get(get_thumb))

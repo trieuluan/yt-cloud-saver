@@ -280,6 +280,37 @@ function createMockDomEnv({ subResponse = null, prefs = {} } = {}) {
   };
 }
 
+test('loading overlay follows playback, buffering, pause and retry', async () => {
+  const env = createMockDomEnv();
+  try {
+    await env.controller.openVideo({ videoId: 'v1', remotePath: 'drive:video', title: 'Video' });
+    const overlay = env.getNode('#tpLoadingOverlay');
+    const retry = env.getNode('#tpRetry');
+    let loads = 0;
+    env.video.load = () => { loads++; };
+    env.video.onloadstart();
+    assert.equal(overlay.classList.contains('hidden'), false);
+    env.video.onplaying();
+    assert.equal(overlay.classList.contains('hidden'), true);
+    env.video.onwaiting();
+    assert.equal(overlay.classList.contains('hidden'), false);
+    env.video.oncanplay();
+    assert.equal(overlay.classList.contains('hidden'), true);
+    env.video.onstalled();
+    env.video.pause();
+    assert.equal(overlay.classList.contains('hidden'), true);
+    env.video.onerror();
+    assert.equal(overlay.classList.contains('hidden'), false);
+    assert.equal(retry.classList.contains('hidden'), false);
+    retry.onclick();
+    assert.equal(loads, 1);
+    assert.equal(env.video.paused, false);
+    assert.equal(retry.classList.contains('hidden'), true);
+    env.video.onplaying();
+    assert.equal(overlay.classList.contains('hidden'), true);
+  } finally { env.cleanup(); }
+});
+
 test('volume pointer drag updates video volume smoothly and wheel adjusts by 5%', async () => {
   const env = createMockDomEnv({ prefs: { volume: 0.85, muted: false } });
   try {
