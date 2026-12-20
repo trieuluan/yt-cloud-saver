@@ -9145,7 +9145,7 @@ body {
   cursor: pointer;
   transition: background 140ms ease, transform 140ms ease;
 }
-.tp-mini-stage-btn svg { width: 14px; height: 14px; display: block; }
+.tp-mini-stage-btn svg { width: 14px; height: 14px; display: block; pointer-events: none; }
 .tp-mini-stage-btn:hover, .tp-mini-stage-btn:focus-visible {
   background: rgba(24, 24, 30, 0.88);
   transform: scale(1.06);
@@ -9231,7 +9231,7 @@ body {
   cursor: pointer;
   transition: background 140ms ease, transform 140ms ease;
 }
-.tp-mini-play-btn svg { width: 16px; height: 16px; display: block; }
+.tp-mini-play-btn svg { width: 16px; height: 16px; display: block; pointer-events: none; }
 .tp-mini-play-btn:hover, .tp-mini-play-btn:focus-visible {
   background: rgba(255, 255, 255, 0.24);
   transform: scale(1.05);
@@ -9250,7 +9250,7 @@ body {
   cursor: pointer;
   transition: background 140ms ease, color 140ms ease;
 }
-.tp-mini-next-btn svg { width: 16px; height: 16px; display: block; }
+.tp-mini-next-btn svg { width: 16px; height: 16px; display: block; pointer-events: none; }
 .tp-mini-next-btn:hover, .tp-mini-next-btn:focus-visible {
   background: rgba(255, 255, 255, 0.14);
   color: #fff;

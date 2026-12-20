@@ -129,7 +129,7 @@ test('shortcutAction maps player shortcuts without intercepting other keys', () 
 test('pause survives metadata reload and play toggle resumes', async () => {
   const saved = { document: global.document, fetch: global.fetch, requestAnimationFrame: global.requestAnimationFrame, cancelAnimationFrame: global.cancelAnimationFrame };
   const handlers = {};
-  const element = () => ({ classList: { add() {}, remove() {}, toggle() {} }, style: {}, setAttribute() {}, getAttribute() {}, closest() { return null; } });
+  const element = () => ({ dataset: {}, classList: { add() {}, remove() {}, toggle() {} }, style: {}, setAttribute() {}, getAttribute() {}, closest() { return null; } });
   const nodes = new Map();
   const video = Object.assign(element(), {
     paused: true, duration: 100, currentTime: 0, buffered: { length: 0 }, plays: 0,
@@ -176,7 +176,7 @@ test('pause survives metadata reload and play toggle resumes', async () => {
   }
 });
 
-function createMockDomEnv({ subResponse = null, prefs = {}, onExpandMini, onPlayLibraryItem } = {}) {
+function createMockDomEnv({ subResponse = null, prefs = {}, onExpandMini, onPlayLibraryItem, onProgressSaved } = {}) {
   const saved = {
     document: global.document,
     window: global.window,
@@ -187,12 +187,15 @@ function createMockDomEnv({ subResponse = null, prefs = {}, onExpandMini, onPlay
   const handlers = {};
   const winHandlers = {};
   const savedPrefs = [];
+  let animationFrame;
   const makeEl = (id = null) => {
     const classes = new Set();
     const attrs = new Map();
     const el = {
       id,
-      innerHTML: '',
+      dataset: {},
+      set innerHTML(value) { this.html = value; this.firstChild = {}; },
+      get innerHTML() { return this.html || ''; },
       textContent: '',
       style: {},
       classList: {
@@ -231,8 +234,8 @@ function createMockDomEnv({ subResponse = null, prefs = {}, onExpandMini, onPlay
     buffered: { length: 0 },
     play() { this.paused = false; this.onplay?.(); return Promise.resolve(); },
     pause() { this.paused = true; this.onpause?.(); },
-    removeAttribute() {},
-    load() {},
+    removeAttribute(name) { if (name === 'src') this.src = ''; },
+    load() { this.loadCount = (this.loadCount || 0) + 1; },
   });
   nodes.set('#tpVideo', video);
   const stage = getNode('#tpStage');
@@ -263,7 +266,7 @@ function createMockDomEnv({ subResponse = null, prefs = {}, onExpandMini, onPlay
     }
     return { ok: true, json: async () => ({ source: 'local' }) };
   };
-  global.requestAnimationFrame = () => 1;
+  global.requestAnimationFrame = (callback) => { animationFrame = callback; return 1; };
   global.cancelAnimationFrame = () => {};
 
   const controller = TheaterPlayer.createController({
@@ -273,6 +276,7 @@ function createMockDomEnv({ subResponse = null, prefs = {}, onExpandMini, onPlay
     onSavePrefs: (patch) => savedPrefs.push(patch),
     onExpandMini,
     onPlayLibraryItem,
+    onProgressSaved,
   });
 
   return {
@@ -281,6 +285,7 @@ function createMockDomEnv({ subResponse = null, prefs = {}, onExpandMini, onPlay
     winHandlers,
     getNode,
     video,
+    tick() { animationFrame(); },
     savedPrefs,
     container,
     cleanup() {
@@ -289,6 +294,37 @@ function createMockDomEnv({ subResponse = null, prefs = {}, onExpandMini, onPlay
     },
   };
 }
+
+test('mini playback keeps its icon between frames and toggles state', async () => {
+  const env = createMockDomEnv();
+  try {
+    await env.controller.openVideo({ videoId: 'mini-play' });
+    env.video.onloadedmetadata();
+    const button = env.getNode('#tpMiniPlay');
+    const click = () => env.handlers.click({ target: { closest: (selector) => selector === '#tpMiniPlay' ? button : null } });
+    const icon = button.firstChild;
+    assert.equal(button.dataset.state, 'playing');
+    for (let frame = 0; frame < 3; frame++) {
+      env.video.ontimeupdate();
+      env.tick();
+      assert.strictEqual(button.firstChild, icon);
+    }
+    click();
+    assert.equal(env.video.paused, true);
+    assert.equal(button.dataset.state, 'paused');
+    assert.equal(button.getAttribute('aria-label'), 'Phát');
+    assert.equal(button.getAttribute('title'), 'Phát');
+    click();
+    assert.equal(env.video.paused, false);
+    assert.equal(button.dataset.state, 'playing');
+    assert.equal(button.getAttribute('aria-label'), 'Tạm dừng');
+    assert.equal(button.getAttribute('title'), 'Tạm dừng');
+    click();
+    assert.equal(env.video.paused, true);
+    assert.equal(button.dataset.state, 'paused');
+    assert.equal(button.getAttribute('aria-label'), 'Phát');
+  } finally { env.cleanup(); }
+});
 
 test('relative seek bursts update the UI immediately and commit once', async () => {
   const env = createMockDomEnv();
@@ -499,7 +535,8 @@ test('CC enables when cues exist and Settings gear changes speed and sub mode', 
 test('mini controls expand and close; playlist shuffle preserves queue', async () => {
   let expansions = 0;
   const played = [];
-  const env = createMockDomEnv({ onExpandMini: () => { expansions++; }, onPlayLibraryItem: (...args) => played.push(args) });
+  const savedProgress = [];
+  const env = createMockDomEnv({ onExpandMini: () => { expansions++; }, onPlayLibraryItem: (...args) => played.push(args), onProgressSaved: (...args) => savedProgress.push(args) });
   try {
     const series = { id: 'playlist', episodes: [{ videoId: 'a' }, { videoId: 'b' }, { videoId: 'c' }] };
     await env.controller.openVideo({ videoId: 'a', title: 'A' }, series, { openPlaylistTab: true });
@@ -517,8 +554,19 @@ test('mini controls expand and close; playlist shuffle preserves queue', async (
     env.container.classList.add('tp-mini');
     click('[data-tp-mini-expand]');
     assert.equal(expansions, 1);
+    env.video.src = 'stream';
+    env.video.paused = false;
+    env.container.querySelectorAll = (selector) => selector === 'video' ? [env.video] : [];
+    const loadCount = env.video.loadCount || 0;
     click('[data-tp-mini-close]');
     assert.equal(env.video.paused, true);
+    assert.equal(env.video.muted, true);
+    assert.equal(env.video.src, '');
+    assert.equal(env.video.loadCount, loadCount + 1);
+    assert.equal(env.video.onplay, null);
+    assert.equal(env.controller.getCurrentItem(), null);
+    await Promise.resolve();
+    assert.equal(savedProgress.at(-1)[0], 'a');
     assert.equal(env.container.classList.contains('hidden'), true);
     assert.equal(env.container.classList.contains('tp-mini'), false);
   } finally { env.cleanup(); }

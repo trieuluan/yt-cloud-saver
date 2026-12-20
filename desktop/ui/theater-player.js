@@ -509,6 +509,7 @@ const TheaterPlayer = (() => {
     const persistProgress = async (force = false) => {
       const v = container.querySelector('#tpVideo');
       if (!v || !currentItem?.videoId) return;
+      const item = currentItem;
       const now = Date.now();
       if (!force && now - lastSavedAt < 5000) return;
       const dur = Number(v.duration) || Number(currentItem.durationSec) || 0;
@@ -517,12 +518,12 @@ const TheaterPlayer = (() => {
       lastSavedAt = now;
       try {
         const saved = await invokeCmd('save_playback_progress', {
-          videoId: currentItem.videoId,
+          videoId: item.videoId,
           positionSec: pos,
           durationSec: dur,
         });
-        if (currentItem) currentItem.playback = saved;
-        if (onProgressSaved) onProgressSaved(currentItem.videoId, saved);
+        item.playback = saved;
+        if (onProgressSaved) onProgressSaved(item.videoId, saved);
       } catch {}
     };
 
@@ -694,20 +695,23 @@ const TheaterPlayer = (() => {
         const bufEnd = v.buffered.end(v.buffered.length - 1);
         bufEl.style.width = `${Math.min(100, Math.max(0, (bufEnd / dur) * 100))}%`;
       }
-      if (playBtn) {
+      const state = v.paused ? 'paused' : 'playing';
+      if (playBtn && playBtn.dataset.state !== state) {
         const label = v.paused ? 'Phát (k)' : 'Tạm dừng (k)';
         const svg = v.paused ? ICONS.play : ICONS.pause;
         if (playIcon) playIcon.innerHTML = svg;
         else playBtn.innerHTML = svg;
         if (playTip) playTip.textContent = label;
         playBtn.setAttribute('aria-label', label);
+        playBtn.dataset.state = state;
       }
       const miniPlay = container.querySelector('#tpMiniPlay');
-      if (miniPlay) {
+      if (miniPlay && miniPlay.dataset.state !== state) {
         const label = v.paused ? 'Phát' : 'Tạm dừng';
         miniPlay.innerHTML = v.paused ? ICONS.play : ICONS.pause;
         miniPlay.setAttribute('aria-label', label);
         miniPlay.setAttribute('title', label);
+        miniPlay.dataset.state = state;
       }
       const miniTime = container.querySelector('#tpMiniTime');
       if (miniTime) miniTime.textContent = `${formatTime(pos)} / ${formatTime(dur)}`;
@@ -1465,7 +1469,15 @@ const TheaterPlayer = (() => {
         return;
       }
       if (e.target.closest('[data-tp-mini-expand]')) { onExpandMini?.(); return; }
-      if (e.target.closest('[data-tp-mini-close]')) { pausePlayback(); container.classList.add('hidden'); container.classList.remove('tp-mini'); return; }
+      if (e.target.closest('[data-tp-mini-close]')) {
+        setStagedPaused(true);
+        persistProgress(true);
+        teardownMedia();
+        currentItem = null;
+        container.classList.add('hidden');
+        container.classList.remove('tp-mini');
+        return;
+      }
       if (e.target.closest('#tpMiniPlay')) { togglePlayback(container.querySelector('#tpVideo')); return; }
       if (e.target.closest('[data-tp-back]')) {
         teardownMedia();
