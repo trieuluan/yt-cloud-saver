@@ -1,10 +1,36 @@
 use crate::tools::{build_env_path, find_binary};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::{Mutex, Semaphore};
+
+static THUMB_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static THUMB_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+static THUMB_FFMPEG_SEM: Semaphore = Semaphore::const_new(2);
+
+fn thumb_http_client() -> &'static reqwest::Client {
+    THUMB_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+async fn thumb_lock_for(video_id: &str) -> Arc<Mutex<()>> {
+    let map = THUMB_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().await;
+    guard
+        .entry(video_id.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -176,25 +202,34 @@ pub async fn ensure_video_thumbnail(
     if dest.is_file() {
         return Ok(dest);
     }
+
+    let lock = thumb_lock_for(video_id).await;
+    let _guard = lock.lock().await;
+    if dest.is_file() {
+        return Ok(dest);
+    }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    if local_path.is_none() && is_youtube_id(video_id) {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(4))
-            .build()
-            .map_err(|e| e.to_string())?;
+    let unique_suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    if is_youtube_id(video_id) {
+        let client = thumb_http_client();
         for variant in ["hqdefault.jpg", "mqdefault.jpg"] {
             let url = format!("https://i.ytimg.com/vi/{video_id}/{variant}");
             if let Ok(resp) = client.get(&url).send().await {
                 if resp.status().is_success() {
                     if let Ok(bytes) = resp.bytes().await {
                         if bytes.len() > 1024 {
-                            let tmp = dest.with_extension("jpg.tmp");
+                            let tmp = dest.with_extension(format!("{unique_suffix}.jpg.tmp"));
                             if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &dest).is_ok() {
                                 return Ok(dest);
                             }
+                            let _ = fs::remove_file(&tmp);
                         }
                     }
                 }
@@ -212,33 +247,42 @@ pub async fn ensure_video_thumbnail(
 
     let ffmpeg = find_binary("ffmpeg", bin_dir)
         .ok_or_else(|| "ffmpeg is not installed".to_string())?;
-    let tmp = dest.with_extension("tmp.jpg");
-    let out = Command::new(ffmpeg)
-        .args([
-            "-y",
-            "-ss",
-            "5",
-            "-i",
-            &source_input,
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=480:-2",
-            "-q:v",
-            "4",
-        ])
-        .arg(&tmp)
-        .env("PATH", build_env_path(bin_dir))
-        .output()
+    let _permit = THUMB_FFMPEG_SEM
+        .acquire()
         .await
-        .map_err(|e| format!("Failed to extract video thumbnail: {e}"))?;
+        .map_err(|e| format!("Thumbnail semaphore closed: {e}"))?;
+    let tmp = dest.with_extension(format!("{unique_suffix}.tmp.jpg"));
 
-    if !out.status.success() || !tmp.is_file() {
+    for seek_sec in ["2", "0"] {
         let _ = fs::remove_file(&tmp);
-        return Err("Failed to generate thumbnail frame".to_string());
+        let out = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-ss",
+                seek_sec,
+                "-i",
+                &source_input,
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=480:-2",
+                "-q:v",
+                "4",
+            ])
+            .arg(&tmp)
+            .env("PATH", build_env_path(bin_dir))
+            .output()
+            .await
+            .map_err(|e| format!("Failed to extract video thumbnail: {e}"))?;
+
+        if out.status.success() && tmp.is_file() && fs::metadata(&tmp).is_ok_and(|m| m.len() > 256) {
+            fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+            return Ok(dest);
+        }
     }
-    fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
-    Ok(dest)
+
+    let _ = fs::remove_file(&tmp);
+    Err("Failed to generate thumbnail frame".to_string())
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@
     <title>YT Cloud Saver</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
-  <body data-window-mode="widescreen">
+  <body>
     <div class="app-shell">
       <header class="header">
         <div class="brand">
@@ -20,7 +20,6 @@
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
-          <button id="windowModeBtn" class="pill-btn" type="button" title="Chuyển giữa chế độ Rộng (1240×800) và Thu gọn (500×680)">◧ Chế độ thu gọn</button>
           <button id="sysBtn" class="pill-btn" type="button">Công cụ: Đang kiểm tra… ▾</button>
         </div>
       </header>
@@ -58,13 +57,14 @@
                 <span class="nav-btn-left"><span>▶ Trình phát Theater</span></span>
               </button>
               <button id="navImport" class="nav-btn" type="button" data-nav-tab="import">
-                <span class="nav-btn-left"><span>📥 Nhập Video Máy</span></span>
+                <span class="nav-btn-left"><span>📥 Nhập từ máy tính</span></span>
               </button>
             </div>
             <div class="nav-group">
               <div class="nav-group-label">Xử lý &amp; Hệ thống</div>
               <button id="navActivity" class="nav-btn" type="button" data-nav-tab="activity">
                 <span class="nav-btn-left"><span>⚡ Hàng chờ &amp; Phụ đề</span></span>
+                <span id="navActivityCount" class="nav-count live hidden">0</span>
               </button>
               <button id="navSettings" class="nav-btn" type="button" data-nav-tab="settings">
                 <span class="nav-btn-left"><span>☁ Cloud &amp; Cài đặt</span></span>
@@ -83,18 +83,15 @@
               <div id="sidebarDriveMeta" class="quota-meta">
                 <span>—</span>
               </div>
+              <div class="quota-sync-row">
+                <span id="sidebarDriveSyncTime">Lần cuối: —</span>
+                <button id="syncDriveBtn" class="btn-ghost btn-xs" type="button" style="height:22px;padding:0 7px;font-size:10.5px;">↻ Đồng bộ</button>
+              </div>
             </div>
           </div>
         </aside>
 
         <div class="main-col">
-          <nav class="tabs">
-            <button id="tabGallery" class="tab" type="button">Thư viện</button>
-            <button id="tabActivity" class="tab active" type="button">Hoạt động</button>
-            <button id="tabSettings" class="tab" type="button">Cloud &amp; Cài đặt</button>
-            <button id="tabAi" class="tab" type="button">AI &amp; Dịch sub</button>
-          </nav>
-
           <div id="toast" class="toast hidden"></div>
 
           <!-- GALLERY VIEW (P2) -->
@@ -139,55 +136,51 @@
         </form>
         <p id="quickSaveError" class="error-text hidden"></p>
 
-        <div class="sync-bar sync-strip">
-          <span id="syncStatusText" class="muted">Trên Drive: <strong>0</strong> video · Lần cuối: —</span>
-          <div class="sync-actions menu-anchor">
-            <button id="syncDriveBtn" class="btn-ghost btn-xs" type="button">↻ Đồng bộ</button>
-            <button
-              id="syncMoreBtn"
-              class="btn-more"
-              type="button"
-              aria-label="Tuỳ chọn sao lưu &amp; đồng bộ"
-              aria-expanded="false"
-              aria-haspopup="menu"
-            >⋯</button>
-            <div id="syncMoreMenu" class="more-popover hidden" role="menu" aria-label="Tuỳ chọn sao lưu &amp; đồng bộ">
-              <button id="backupSubsBtn" class="menu-item" type="button" role="menuitem">
-                <span class="menu-item-left">↑ Sao lưu tất cả sub lên Drive</span>
-              </button>
-              <button id="restoreSubsBtn" class="menu-item" type="button" role="menuitem">
-                <span class="menu-item-left">↓ Khôi phục sub từ backup</span>
-              </button>
-              <div id="syncMoreSep" class="menu-sep"></div>
-              <button id="openSubFolderMenuBtn" class="menu-item" type="button" role="menuitem">
-                <span class="menu-item-left">📁 Mở thư mục sub local</span>
-              </button>
-            </div>
-          </div>
-        </div>
         <div id="syncBannerSlot" class="hidden"></div>
 
         <div class="toolbar">
           <div class="filter-bar">
             <button type="button" class="flt-btn active" data-filter="all">Tất cả <span class="cnt" data-count-for="all">0</span></button>
-            <button type="button" class="flt-btn" data-filter="cloud">Cloud <span class="cnt" data-count-for="cloud">0</span></button>
-            <button type="button" class="flt-btn" data-filter="translate">Dịch &amp; OCR <span class="cnt" data-count-for="translate">0</span></button>
-            <span class="filter-divider" aria-hidden="true"></span>
-            <button type="button" class="flt-btn is-view-chip" data-filter="library" title="Chuyển sang danh sách video đã lưu trên Google Drive">Thư viện Cloud <span class="cnt" data-count-for="library">0</span></button>
+            <button type="button" class="flt-btn" data-filter="cloud">Tải &amp; Lưu Drive <span class="cnt" data-count-for="cloud">0</span></button>
+            <button type="button" class="flt-btn" data-filter="translate">Dịch &amp; Phụ đề AI <span class="cnt" data-count-for="translate">0</span></button>
           </div>
-          <div id="toolbarSortWrap" class="sort-wrap" data-sort-wrap>
-            <button
-              id="toolbarSortBtn"
-              class="sort-select"
-              type="button"
-              data-sort-toggle
-              aria-label="Sắp xếp hoạt động"
-              aria-haspopup="menu"
-              aria-expanded="false"
-            >
-              <span id="toolbarSortLabel">⇅ Mới nhất ▾</span>
-            </button>
-            <div id="toolbarSortMenu" class="sort-menu" role="menu" aria-label="Sắp xếp hoạt động"></div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <div class="menu-anchor">
+              <button
+                id="syncMoreBtn"
+                class="btn-ghost btn-xs"
+                type="button"
+                aria-label="Tuỳ chọn sao lưu &amp; đồng bộ"
+                aria-expanded="false"
+                aria-haspopup="menu"
+              >☁ Sao lưu &amp; Thư mục sub ▾</button>
+              <div id="syncMoreMenu" class="more-popover hidden" role="menu" aria-label="Tuỳ chọn sao lưu &amp; đồng bộ">
+                <button id="backupSubsBtn" class="menu-item" type="button" role="menuitem">
+                  <span class="menu-item-left">↑ Sao lưu tất cả sub lên Drive</span>
+                </button>
+                <button id="restoreSubsBtn" class="menu-item" type="button" role="menuitem">
+                  <span class="menu-item-left">↓ Khôi phục sub từ backup</span>
+                </button>
+                <div id="syncMoreSep" class="menu-sep"></div>
+                <button id="openSubFolderMenuBtn" class="menu-item" type="button" role="menuitem">
+                  <span class="menu-item-left">📁 Mở thư mục sub local</span>
+                </button>
+              </div>
+            </div>
+            <div id="toolbarSortWrap" class="sort-wrap" data-sort-wrap>
+              <button
+                id="toolbarSortBtn"
+                class="sort-select"
+                type="button"
+                data-sort-toggle
+                aria-label="Sắp xếp hoạt động"
+                aria-haspopup="menu"
+                aria-expanded="false"
+              >
+                <span id="toolbarSortLabel">⇅ Mới nhất ▾</span>
+              </button>
+              <div id="toolbarSortMenu" class="sort-menu" role="menu" aria-label="Sắp xếp hoạt động"></div>
+            </div>
           </div>
         </div>
         <p id="activityHint" class="hint-text hidden" style="margin-top:-4px"></p>

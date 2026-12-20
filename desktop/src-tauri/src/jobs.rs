@@ -5107,6 +5107,9 @@ pub struct CloudLibraryItem {
     pub title: String,
     /// Cloud location; `None` = only known locally (jobs / subtitle cache).
     pub remote_path: Option<String>,
+    /// Channel / subfolder under `rclone_remote` (or job's channel name fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_folder: Option<String>,
     pub size: Option<u64>,
     /// RFC3339 cloud modtime; `None` for local-only rows or pre-B1 caches.
     pub modified_at: Option<String>,
@@ -5119,15 +5122,18 @@ pub fn build_cloud_library(
     jobs: &[Job],
     subs: &[crate::translate::SubtitleSummary],
     subtitled: Option<&HashSet<String>>,
+    remote_root: &str,
 ) -> Vec<CloudLibraryItem> {
     let mut items: HashMap<String, CloudLibraryItem> = HashMap::new();
     for (vid, info) in saved_files {
+        let channel_folder = crate::library_meta::extract_channel_folder(remote_root, &info.remote_path);
         items.insert(
             vid.clone(),
             CloudLibraryItem {
                 video_id: vid.clone(),
                 title: info.title.clone(),
                 remote_path: Some(info.remote_path.clone()),
+                channel_folder,
                 size: Some(info.size),
                 modified_at: info.modified_at.clone(),
                 has_sub: None,
@@ -5146,6 +5152,15 @@ pub fn build_cloud_library(
         };
         if !job.title.is_empty() && titled.insert(vid.to_string()) {
             entry.title = job.title.clone();
+        }
+        if entry.channel_folder.is_none() {
+            let ch = job.channel_name.trim();
+            if !ch.is_empty()
+                && !ch.eq_ignore_ascii_case("unknown channel")
+                && !ch.eq_ignore_ascii_case("local imports")
+            {
+                entry.channel_folder = Some(ch.to_string());
+            }
         }
     }
     for sub in subs {
@@ -5255,7 +5270,7 @@ mod library_tests {
         let jobs = vec![job("abc123XY", "Job title"), job("abc123XY", "Older job")];
         let subs = vec![sub("abc123XY", "Sub title vi"), sub("abc123XY", "Sub title en")];
 
-        let items = build_cloud_library(&saved, &jobs, &subs, None);
+        let items = build_cloud_library(&saved, &jobs, &subs, None, "gdrive:Saved");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].video_id, "abc123XY");
         assert_eq!(items[0].title, "Job title");
@@ -5277,7 +5292,7 @@ mod library_tests {
         saved.insert(
             "driveSubTitle1".to_string(),
             CloudFileInfo {
-                remote_path: "gdrive:Saved/y [driveSubTitle1].mp4".to_string(),
+                remote_path: "gdrive:Saved/ChannelX/y [driveSubTitle1].mp4".to_string(),
                 size: 9,
                 modified_at: Some("2026-11-30T00:00:00Z".to_string()),
                 title: "Drive filename title".to_string(),
@@ -5293,19 +5308,21 @@ mod library_tests {
         ];
 
         let subtitled: HashSet<String> = ["abc123XY".to_string()].into_iter().collect();
-        let items = build_cloud_library(&saved, &jobs, &subs, Some(&subtitled));
+        let items = build_cloud_library(&saved, &jobs, &subs, Some(&subtitled), "gdrive:Saved");
         assert_eq!(items.len(), 2);
 
         // Newest cloud modtime first; job title wins over filename title; local-only rows excluded.
         assert_eq!(items[0].video_id, "abc123XY");
         assert_eq!(items[0].title, "Job title");
         assert_eq!(items[0].remote_path.as_deref(), Some("gdrive:Saved/x [abc123XY].mp4"));
+        assert_eq!(items[0].channel_folder, None);
         assert_eq!(items[0].size, Some(5));
         assert_eq!(items[0].modified_at.as_deref(), Some("2026-12-01T00:00:00Z"));
         assert_eq!(items[0].has_sub, Some(true));
 
         assert_eq!(items[1].video_id, "driveSubTitle1");
         assert_eq!(items[1].title, "Sub fallback title");
+        assert_eq!(items[1].channel_folder.as_deref(), Some("ChannelX"));
         assert_eq!(items[1].has_sub, Some(false));
         assert!(items.iter().all(|i| i.video_id != "localOnly1" && i.video_id != "subOnly1"));
     }
@@ -5322,7 +5339,7 @@ mod library_tests {
                 title: "t".to_string(),
             },
         );
-        let items = build_cloud_library(&saved, &[], &[], None);
+        let items = build_cloud_library(&saved, &[], &[], None, "gdrive:Saved");
         assert_eq!(items[0].has_sub, None);
     }
 

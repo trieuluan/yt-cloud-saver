@@ -13,9 +13,6 @@ const sysBtn = document.getElementById('sysBtn');
 const sysDrawer = document.getElementById('sysDrawer');
 const toolsRow = document.getElementById('toolsRow');
 const installToolsBtn = document.getElementById('installToolsBtn');
-const tabActivity = document.getElementById('tabActivity');
-const tabSettings = document.getElementById('tabSettings');
-const tabAi = document.getElementById('tabAi');
 const viewActivity = document.getElementById('viewActivity');
 const viewSettings = document.getElementById('viewSettings');
 const viewAi = document.getElementById('viewAi');
@@ -23,12 +20,10 @@ const viewGallery = document.getElementById('viewGallery');
 const viewSeries = document.getElementById('viewSeries');
 const viewPlayer = document.getElementById('viewPlayer');
 const viewImport = document.getElementById('viewImport');
-const tabGallery = document.getElementById('tabGallery');
-const windowModeBtn = document.getElementById('windowModeBtn');
+const navActivityCount = document.getElementById('navActivityCount');
 
 let latestLibraryMeta = { series: {}, videos: {}, playback: {}, dismissedSuggestions: [] };
 let latestPlayerPrefs = {};
-let latestWindowMode = 'widescreen';
 let currentMainTab = 'gallery';
 
 const setupBanner = document.getElementById('setupBanner');
@@ -37,8 +32,8 @@ const quickSaveForm = document.getElementById('quickSaveForm');
 const quickUrlInput = document.getElementById('quickUrlInput');
 const quickSaveBtn = document.getElementById('quickSaveBtn');
 const quickSaveError = document.getElementById('quickSaveError');
-const syncStatusText = document.getElementById('syncStatusText');
 const syncDriveBtn = document.getElementById('syncDriveBtn');
+const sidebarDriveSyncTime = document.getElementById('sidebarDriveSyncTime');
 const syncMoreBtn = document.getElementById('syncMoreBtn');
 const syncMoreMenu = document.getElementById('syncMoreMenu');
 const backupSubsBtn = document.getElementById('backupSubsBtn');
@@ -175,7 +170,7 @@ let defaultSubtitleMode = 'skip';
 let quickSubOverridden = false;
 
 let latestServerHost = '127.0.0.1';
-let latestServerPort = 47392;
+let latestServerPort = 4873;
 
 const guideBtn = document.getElementById('guideBtn');
 const guideModal = document.getElementById('guideModal');
@@ -755,7 +750,11 @@ let aiProfiles = {
 const aiModelLists = { gemini: [], openai: [], ollama: [] };
 
 function switchTab(tab) {
+  const prevTab = currentMainTab;
   currentMainTab = tab;
+  if (prevTab === 'player' && tab !== 'player' && typeof theaterCtrl !== 'undefined' && theaterCtrl) {
+    theaterCtrl.pausePlayback();
+  }
   if (viewGallery) viewGallery.classList.toggle('hidden', tab !== 'gallery');
   if (viewSeries) viewSeries.classList.toggle('hidden', tab !== 'series');
   if (viewPlayer) viewPlayer.classList.toggle('hidden', tab !== 'player');
@@ -764,11 +763,6 @@ function switchTab(tab) {
   viewSettings.classList.toggle('hidden', tab !== 'settings');
   viewAi.classList.toggle('hidden', tab !== 'ai');
 
-  if (tabGallery) tabGallery.classList.toggle('active', tab === 'gallery');
-  tabActivity.classList.toggle('active', tab === 'activity');
-  tabSettings.classList.toggle('active', tab === 'settings');
-  tabAi.classList.toggle('active', tab === 'ai');
-
   document.querySelectorAll('.sidebar .nav-btn[data-nav-tab]').forEach((btn) => {
     btn.classList.toggle('active', btn.getAttribute('data-nav-tab') === tab);
   });
@@ -776,6 +770,9 @@ function switchTab(tab) {
   if (tab === 'settings') refreshBackupStats();
   if (tab === 'gallery' && typeof renderMediaWorkspaces === 'function') renderMediaWorkspaces();
   if (tab === 'series' && typeof renderMediaWorkspaces === 'function') renderMediaWorkspaces();
+  if (tab === 'player' && typeof theaterCtrl !== 'undefined' && theaterCtrl && typeof getMergedGalleryItems === 'function') {
+    theaterCtrl.ensureDefaultVideo(getMergedGalleryItems(), findSeriesForVideo);
+  }
   if (tab === 'import' && localImportCtrl) localImportCtrl.render();
 }
 
@@ -1072,7 +1069,7 @@ function updateToolbarControls(jobs = [], translations = [], hasVisibleItems = f
     }).join('');
   }
   if (toolbarSortWrap) {
-    toolbarSortWrap.classList.toggle('hidden', activityFilter === 'library' || !hasVisibleItems);
+    toolbarSortWrap.classList.toggle('hidden', !hasVisibleItems);
   }
 }
 
@@ -2073,14 +2070,14 @@ function renderJobs(jobs = [], translations = []) {
   latestJobs = jobs;
   latestTranslations = translations;
   const activeCount = jobs.filter((j) => ACTIVE_STATUSES.has(j.status)).length;
-  tabActivity.innerHTML = activeCount > 0
-    ? `Hoạt động <span class="tab-count">${activeCount}</span>`
-    : 'Hoạt động';
-
-  if (activityFilter === 'library') {
-    updateToolbarControls(jobs, translations, false);
-    renderCloudLibraryView();
-    return;
+  if (typeof navActivityCount !== 'undefined' && navActivityCount) {
+    navActivityCount.textContent = String(activeCount);
+    navActivityCount.classList.toggle('hidden', activeCount === 0);
+  }
+  if (typeof tabActivity !== 'undefined' && tabActivity) {
+    tabActivity.innerHTML = activeCount > 0
+      ? `Hoạt động <span class="tab-count">${activeCount}</span>`
+      : 'Hoạt động';
   }
 
   const filteredJobs = jobs.filter((j) => {
@@ -2645,18 +2642,11 @@ async function loadState() {
 
     if (data.config) {
       latestServerHost = data.config.host || '127.0.0.1';
-      latestServerPort = Number(data.config.port) || 47392;
+      latestServerPort = Number(data.serverPort || data.config.port) || 4873;
       latestMaxSubtitleBackups = Number(data.config.maxSubtitleBackups ?? 3) || 3;
       syncBackupLimitSegment(latestMaxSubtitleBackups);
       defaultSubtitleMode = data.config.subtitleMode === 'always' ? 'always' : 'skip';
       if (data.config.playerPrefs) latestPlayerPrefs = data.config.playerPrefs;
-      if (data.config.windowMode) {
-        const nextMode = data.config.windowMode === 'compact' ? 'compact' : 'widescreen';
-        if (nextMode !== latestWindowMode) {
-          latestWindowMode = nextMode;
-          applyWindowModeUi(latestWindowMode);
-        }
-      }
       if (quickSubtitleModeSelect && !quickSubOverridden && document.activeElement !== quickSubtitleModeSelect) {
         quickSubtitleModeSelect.value = defaultSubtitleMode;
       }
@@ -2734,7 +2724,9 @@ async function loadState() {
     const lastSyncLabel = latestLastSyncedAt
       ? TranslateQueue.relativeTime(latestLastSyncedAt) || 'vừa xong'
       : '—';
-    syncStatusText.innerHTML = `Trên Drive: <strong>${latestSavedCount}</strong> video · Lần cuối: ${escapeHtml(lastSyncLabel)}`;
+    if (sidebarDriveSyncTime) {
+      sidebarDriveSyncTime.textContent = `Đồng bộ: ${lastSyncLabel}`;
+    }
     renderSyncBanner();
 
     renderSecretsBackend(data.secretsBackend);
@@ -2742,15 +2734,15 @@ async function loadState() {
       showToast(`✓ Đã chuyển ${data.migratedKeys} key vào kho an toàn`);
     }
     renderJobs(data.jobs, data.translations || []);
+    if (typeof renderMediaWorkspaces === 'function') {
+      renderMediaWorkspaces();
+    }
   } catch (err) {
     connectHint.classList.remove('hidden');
     connectHint.textContent = String(err);
   }
 }
 
-tabActivity.addEventListener('click', () => switchTab('activity'));
-tabSettings.addEventListener('click', () => switchTab('settings'));
-tabAi.addEventListener('click', () => switchTab('ai'));
 sysBtn.addEventListener('click', () => sysDrawer.classList.toggle('hidden'));
 
 provBtns.forEach((btn) => {
@@ -4011,16 +4003,6 @@ setTimeout(() => runUpdateCheck(true), 3500);
 
 if (typeof AppTooltip !== 'undefined') AppTooltip.init();
 
-function applyWindowModeUi(mode) {
-  document.body.setAttribute('data-window-mode', mode);
-  if (windowModeBtn) {
-    windowModeBtn.textContent = mode === 'compact' ? '⤢ Mở rộng Gallery' : '◧ Chế độ thu gọn';
-  }
-  if (mode === 'compact' && ['gallery', 'series', 'player', 'import'].includes(currentMainTab)) {
-    switchTab('activity');
-  }
-}
-
 function getMergedGalleryItems() {
   return CloudLibrary.mergeLibraryItems(latestLibraryItems, {
     translations: latestTranslations,
@@ -4056,6 +4038,13 @@ const theaterCtrl = viewPlayer && typeof TheaterPlayer !== 'undefined'
         }
       },
       onBackToGallery: () => switchTab('gallery'),
+      onPlayLibraryItem: (videoId, currentSer) => {
+        const item = getMergedGalleryItems().find((i) => i.videoId === videoId);
+        if (item && theaterCtrl) {
+          const ser = currentSer || findSeriesForVideo(videoId);
+          theaterCtrl.openVideo(item, ser, { autoPlay: true });
+        }
+      },
       onOpenSeries: (seriesId, nextVideoId) => {
         const ser = latestLibraryMeta?.series?.[seriesId] || null;
         if (nextVideoId) {
@@ -4095,6 +4084,7 @@ const galleryCtrl = viewGallery && typeof GalleryView !== 'undefined'
         if (seriesCtrl) seriesCtrl.selectSeries(seriesId);
         switchTab('series');
       },
+      onSyncDrive: () => runSyncDrive(),
       escapeHtml,
     })
   : null;
@@ -4135,17 +4125,24 @@ const localImportCtrl = viewImport && typeof LocalImportView !== 'undefined'
 function renderMediaWorkspaces() {
   const merged = getMergedGalleryItems();
   const activeSeriesCount = Object.values(latestLibraryMeta?.series || {}).filter((s) => s && !s.deleted).length;
+  const channelGroups = typeof SeriesGrouping !== 'undefined' ? SeriesGrouping.groupByChannel(merged) : [];
+  const collectionCount = activeSeriesCount + channelGroups.length;
   const gCountEl = document.getElementById('navGalleryCount');
   const sCountEl = document.getElementById('navSeriesCount');
   const dMetaEl = document.getElementById('sidebarDriveMeta');
   if (gCountEl) gCountEl.textContent = String(merged.length);
-  if (sCountEl) sCountEl.textContent = String(activeSeriesCount);
+  if (sCountEl) {
+    sCountEl.textContent = String(collectionCount);
+    sCountEl.title = `${activeSeriesCount} Series · ${channelGroups.length} Kênh & Thư mục`;
+  }
   if (dMetaEl) {
     const localCnt = merged.filter((i) => i.localPath).length;
-    dMetaEl.innerHTML = `<span>${merged.length} video</span><span>${localCnt} trên máy</span>`;
+    dMetaEl.innerHTML = `<span>${merged.length} video</span><span>${localCnt} offline</span>`;
   }
+  if (theaterCtrl) theaterCtrl.syncLibraryContext(merged, findSeriesForVideo);
   if (currentMainTab === 'gallery' && galleryCtrl) galleryCtrl.render(merged);
   if (currentMainTab === 'series' && seriesCtrl) seriesCtrl.render(merged, latestLibraryMeta);
+  if (currentMainTab === 'player' && theaterCtrl) theaterCtrl.ensureDefaultVideo(merged, findSeriesForVideo);
 }
 
 async function refreshLibraryMeta() {
@@ -4164,20 +4161,6 @@ document.querySelectorAll('.sidebar .nav-btn[data-nav-tab]').forEach((btn) => {
   });
 });
 
-if (tabGallery) {
-  tabGallery.addEventListener('click', () => switchTab('gallery'));
-}
-
-if (windowModeBtn) {
-  windowModeBtn.addEventListener('click', async () => {
-    const next = latestWindowMode === 'compact' ? 'widescreen' : 'compact';
-    try {
-      latestWindowMode = await invoke('set_window_mode', { mode: next });
-      applyWindowModeUi(latestWindowMode);
-    } catch {}
-  });
-}
-
 if (window.__TAURI__?.event?.listen && localImportCtrl) {
   window.__TAURI__.event.listen('tauri://drag-drop', (event) => {
     const paths = event?.payload?.paths;
@@ -4188,7 +4171,6 @@ if (window.__TAURI__?.event?.listen && localImportCtrl) {
   });
 }
 
-applyWindowModeUi(latestWindowMode);
 switchTab('gallery');
 refreshLibraryMeta();
 setInterval(refreshLibraryMeta, 4000);

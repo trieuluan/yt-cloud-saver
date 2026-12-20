@@ -197,7 +197,7 @@ const sampleLibrary = [
   },
 ];
 
-test('switching all -> library -> all restores Activity cards instead of staying stuck on Cloud Library', () => {
+test('switching all -> cloud -> translate -> all restores Activity cards cleanly', () => {
   const h = createHarness();
   h.context.latestJobs = [];
   h.context.latestTranslations = sampleTranslations;
@@ -208,14 +208,13 @@ test('switching all -> library -> all restores Activity cards instead of staying
   assert.match(h.jobsList.innerHTML, /sub-v2-card/);
   assert.equal(h.toolbarSortWrap.classList.contains('hidden'), false);
 
-  h.switchFilter('library');
-  assert.match(h.jobsList.innerHTML, /id="libListWrap"/);
-  assert.match(h.getLibEl('libListWrap').innerHTML, /lib-row/);
+  h.switchFilter('cloud');
+  assert.match(h.jobsList.innerHTML, /Chưa có tác vụ Cloud nào/);
   assert.equal(h.toolbarSortWrap.classList.contains('hidden'), true);
 
   h.switchFilter('all');
   assert.match(h.jobsList.innerHTML, /sub-v2-card/);
-  assert.doesNotMatch(h.jobsList.innerHTML, /id="libListWrap"/);
+  assert.doesNotMatch(h.jobsList.innerHTML, /Chưa có tác vụ Cloud nào/);
   assert.equal(h.toolbarSortWrap.classList.contains('hidden'), false);
 });
 
@@ -246,24 +245,20 @@ test('switching all -> empty cloud -> translate / all restores non-empty cards i
   assert.doesNotMatch(h.jobsList.innerHTML, /Chưa có tác vụ Cloud nào/);
 });
 
-test('rapid round-trip transitions across all four filters always render matching content', () => {
+test('rapid round-trip transitions across all three queue filters always render matching content', () => {
   const h = createHarness();
   h.context.latestJobs = [];
   h.context.latestTranslations = sampleTranslations;
   h.context.latestLibraryItems = sampleLibrary;
   h.context.latestSavedCount = 1;
 
-  const sequence = ['all', 'library', 'cloud', 'library', 'translate', 'cloud', 'all', 'translate', 'library', 'all'];
+  const sequence = ['all', 'cloud', 'translate', 'cloud', 'all', 'translate', 'cloud', 'all'];
   for (const filter of sequence) {
     h.switchFilter(filter);
-    if (filter === 'library') {
-      assert.match(h.jobsList.innerHTML, /id="libListWrap"/);
-      assert.match(h.getLibEl('libListWrap').innerHTML, /lib-row/);
-    } else if (filter === 'cloud') {
+    if (filter === 'cloud') {
       assert.match(h.jobsList.innerHTML, /Chưa có tác vụ Cloud nào/);
     } else {
       assert.match(h.jobsList.innerHTML, /sub-v2-card/);
-      assert.doesNotMatch(h.jobsList.innerHTML, /id="libListWrap"/);
       assert.doesNotMatch(h.jobsList.innerHTML, /Chưa có tác vụ Cloud nào/);
     }
   }
@@ -293,20 +288,6 @@ test('2s polling renderJobs calls with unchanged data do not rewrite DOM nodes',
     h.context.renderJobs(h.context.latestJobs, h.context.latestTranslations);
   }
   assert.equal(h.jobsList.writes, cloudWritesAfterEnter);
-
-  // 3. Cloud Library view
-  h.switchFilter('library');
-  const libWrap = h.getLibEl('libListWrap');
-  const libSortMenu = h.getLibEl('libSortMenu');
-  const jobsWritesOnLibEnter = h.jobsList.writes;
-  const wrapWritesOnLibEnter = libWrap.writes;
-  const libMenuWritesOnEnter = libSortMenu.writes;
-  for (let i = 0; i < 4; i += 1) {
-    h.context.renderJobs(h.context.latestJobs, h.context.latestTranslations);
-  }
-  assert.equal(h.jobsList.writes, jobsWritesOnLibEnter);
-  assert.equal(libWrap.writes, wrapWritesOnLibEnter);
-  assert.equal(libSortMenu.writes, libMenuWritesOnEnter);
 });
 
 test('YTCL-70: single row per video (no .job-banner), orphan done translate hidden, and single primary CTA', () => {
@@ -526,22 +507,9 @@ test('YTCL-70: places Cần rà soát above Hàng chờ & lỗi and Đã xong g�
   assert.ok(htmlNoRun.indexOf('Cần rà soát') < htmlNoRun.indexOf('Đã xong gần đây'));
 });
 
-test('YTCL-70: Thư viện Cloud chip counts only Drive items (remotePath != null) and view filters local-only', () => {
-  const h = createHarness();
-  h.context.latestJobs = [];
-  h.context.latestTranslations = sampleTranslations;
-  h.context.latestSavedCount = 1;
-  h.context.latestLibraryItems = [
-    ...sampleLibrary,
-    { videoId: 'localOnly1', title: 'Local Only Item', remotePath: null, size: null, modifiedAt: null, hasSub: true },
-  ];
-
-  h.switchFilter('all');
-  const libCountEl = h.countEls.find((el) => el.getAttribute('data-count-for') === 'library');
-  assert.equal(libCountEl.textContent, '1');
-
-  h.switchFilter('library');
-  const libWrapHtml = h.getLibEl('libListWrap').innerHTML;
-  assert.match(libWrapHtml, /Sample Sub Video/);
-  assert.doesNotMatch(libWrapHtml, /Local Only Item/);
+test('YTCL-141: Queue & Subtitles excludes redundant Thư viện Cloud filter chip from index.html', () => {
+  const indexHtml = fs.readFileSync(require.resolve('./index.html'), 'utf8');
+  assert.doesNotMatch(indexHtml, /data-filter="library"/);
+  assert.doesNotMatch(indexHtml, /id="windowModeBtn"/);
+  assert.doesNotMatch(indexHtml, /class="tabs"/);
 });

@@ -38,3 +38,14 @@ test('getNextSeriesEpisode returns next episode or null at end', () => {
   assert.equal(TheaterPlayer.getNextSeriesEpisode(series, 'ep1').videoId, 'ep2');
   assert.equal(TheaterPlayer.getNextSeriesEpisode(series, 'ep2'), null);
 });
+
+test('pickDefaultLibraryItem prioritizes most recent in-progress video', () => {
+  const items = [
+    { videoId: 'v1', title: 'Done', playback: { positionSec: 90, durationSec: 100, completed: true, lastWatchedAt: '2026-12-20T12:00:00Z' } },
+    { videoId: 'v2', title: 'Older Progress', playback: { positionSec: 40, durationSec: 100, completed: false, lastWatchedAt: '2026-12-20T10:00:00Z' } },
+    { videoId: 'v3', title: 'Recent Progress', playback: { positionSec: 25, durationSec: 100, completed: false, lastWatchedAt: '2026-12-20T13:00:00Z' } },
+  ];
+  assert.equal(TheaterPlayer.pickDefaultLibraryItem(items).videoId, 'v3');
+  assert.equal(TheaterPlayer.pickDefaultLibraryItem([{ videoId: 'v0' }]).videoId, 'v0');
+  assert.equal(TheaterPlayer.pickDefaultLibraryItem([]), null);
+});

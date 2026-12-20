@@ -7,10 +7,16 @@ const SeriesGrouping = (() => {
     /\b(?:tập|tap)\s*(\d{1,4})\b/i,
     // EP.05, Ep 12, Episode 4
     /\b(?:episode|ep)\.?\s*(\d{1,4})\b/i,
+    // Phần 2, Part 2, Pt. 2, Bài 3, Chương 4, Hồi 5, Kỳ 6
+    /\b(?:phần|phan|part|pt|bài|bai|chương|chuong|hồi|hoi|kỳ|ky)\.?\s*(\d{1,4})\b/i,
     // 第104集, 第12话
     /第\s*(\d{1,4})\s*[集话話]/,
+    // (1/5) or [2/6]
+    /(?:\(|\[)(\d{1,3})\s*\/\s*\d{1,3}(?:\)|\])/,
     // [08] or #08
     /(?:\[|#)(\d{1,4})(?:\]|\b)/,
+    // Trailing "- 01" or "| 02"
+    /\s[-–—|]\s*(\d{1,3})\s*$/,
   ];
 
   const normalizeStem = (raw) =>
@@ -104,7 +110,7 @@ const SeriesGrouping = (() => {
     const map = new Map();
     for (const item of Array.isArray(items) ? items : []) {
       if (!item) continue;
-      const name = item.channelFolder || (item.origin === 'local' ? 'Video nhập từ máy' : 'Thư mục gốc');
+      const name = item.channelFolder || (item.origin === 'local' ? 'Nhập từ máy tính' : 'Thư mục gốc');
       const group = map.get(name) || { name, items: [], totalSize: 0 };
       group.items.push(item);
       if (Number.isFinite(Number(item.size))) {

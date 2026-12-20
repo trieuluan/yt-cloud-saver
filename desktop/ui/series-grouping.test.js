@@ -19,6 +19,14 @@ test('extractEpisodePattern parses Vietnamese, English, SxxExx, and CJK episode 
   const cjk = SeriesGrouping.extractEpisodePattern('凡人修仙传 第104集 虚天殿');
   assert.equal(cjk.baseStem, '凡人修仙传');
   assert.equal(cjk.episodeNumber, 104);
+
+  const part = SeriesGrouping.extractEpisodePattern('Rust Async Internals - Part 3');
+  assert.equal(part.baseStem, 'Rust Async Internals');
+  assert.equal(part.episodeNumber, 3);
+
+  const ratio = SeriesGrouping.extractEpisodePattern('Tiên Nghịch (2/5) Hoá Thần');
+  assert.equal(ratio.baseStem, 'Tiên Nghịch');
+  assert.equal(ratio.episodeNumber, 2);
 });
 
 test('suggestSeriesGroups groups ungrouped multi-episode videos and skips dismissed/assigned', () => {

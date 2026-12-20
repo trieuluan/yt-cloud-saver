@@ -125,6 +125,14 @@ test('P2-P4: extractChannelFolder, formatDuration, libraryMeta merge, filter chi
     CloudLibrary.extractChannelFolder('gdrive:YouTube Saved/Direct [abc].mp4', 'gdrive:YouTube Saved'),
     null,
   );
+  assert.equal(
+    CloudLibrary.extractChannelFolder('gdrive:YouTube Saved/Direct [abc].mp4', ''),
+    null,
+  );
+  assert.equal(
+    CloudLibrary.extractChannelFolder('gdrive:/YouTube Saved/ChanB/Ep2 [def].mp4', 'gdrive:YouTube Saved'),
+    'ChanB',
+  );
   assert.equal(CloudLibrary.formatDuration(1452), '24:12');
   assert.equal(CloudLibrary.formatDuration(3665), '1:01:05');
 

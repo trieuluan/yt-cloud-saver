@@ -4,8 +4,8 @@ const GalleryView = (() => {
     { id: 'progress', label: 'Đang xem dở' },
     { id: 'vietsub', label: 'Có Vietsub' },
     { id: 'ocr', label: 'OCR Hardsub' },
-    { id: 'local', label: 'Đã tải máy' },
-    { id: 'imported', label: 'Video máy' },
+    { id: 'local', label: 'Sẵn sàng offline' },
+    { id: 'imported', label: 'Nhập từ máy tính' },
   ];
 
   const FALLBACK_THUMB_SVG = `
@@ -30,12 +30,17 @@ const GalleryView = (() => {
     onOpenOcrReview,
     onOpenTranslate,
     onOpenSeries,
+    onSyncDrive,
     escapeHtml = (s) => String(s || '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])),
   }) {
     let activeFilter = 'all';
     let searchQuery = '';
     let activeSort = 'recent_watched';
     let latestItems = [];
+    let shellMounted = false;
+    let lastHeroSig = '';
+    let lastToolbarSig = '';
+    let lastEmptySig = '';
 
     const countByFilter = (items) => {
       const counts = { all: items.length, progress: 0, vietsub: 0, ocr: 0, local: 0, imported: 0 };
@@ -50,9 +55,23 @@ const GalleryView = (() => {
       return counts;
     };
 
-    const renderCard = (item) => {
+    const cardSignature = (item, thumbUrl) => JSON.stringify([
+      thumbUrl,
+      item.title,
+      item.channelFolder,
+      item.size,
+      item.durationSec,
+      item.hasSub,
+      item.localPath ? 1 : 0,
+      item.origin,
+      item.pendingCount,
+      item.subCache?.source || '',
+      Math.floor(Number(item.playback?.positionSec || 0)),
+      Boolean(item.playback?.completed),
+    ]);
+
+    const buildCardHtml = (item, thumbUrl) => {
       const vid = item.videoId;
-      const thumbUrl = `${getServerBase()}/thumb/${encodeURIComponent(vid)}`;
       const durText = CloudLibrary.formatDuration(item.durationSec);
       const sizeText = CloudLibrary.formatBytes(item.size);
       const pos = Number(item.playback?.positionSec || 0);
@@ -70,9 +89,10 @@ const GalleryView = (() => {
         badges.push('<span class="m-badge ocr">OCR</span>');
       }
       if (item.origin === 'local') {
-        badges.push('<span class="m-badge local">Video máy</span>');
-      } else if (item.localPath) {
-        badges.push('<span class="m-badge local">Đã tải máy</span>');
+        badges.push('<span class="m-badge imported">Nhập từ máy</span>');
+      }
+      if (item.localPath) {
+        badges.push('<span class="m-badge local">✓ Đã lưu về máy</span>');
       }
       if (item.pendingCount > 0) {
         badges.push(`<span class="m-badge warn">Cần duyệt ${item.pendingCount}</span>`);
@@ -92,39 +112,88 @@ const GalleryView = (() => {
       const secondaryBtn = item.pendingCount > 0 && item.subCache
         ? `<button class="mini-act-btn" type="button" data-gal-ocr="${escapeHtml(item.subCache.fileName)}">✎ Duyệt ${item.pendingCount}</button>`
         : item.localPath
-          ? `<button class="mini-act-btn" type="button" data-gal-reveal="${escapeHtml(item.localPath)}">Finder</button>`
+          ? `<button class="mini-act-btn" type="button" data-gal-reveal="${escapeHtml(item.localPath)}">Mở Finder</button>`
           : item.remotePath
-            ? `<button class="mini-act-btn" type="button" data-gal-dl="${escapeHtml(vid)}">↓ Tải máy</button>`
+            ? `<button class="mini-act-btn" type="button" data-gal-dl="${escapeHtml(vid)}">↓ Lưu về máy</button>`
             : `<button class="mini-act-btn" type="button" data-gal-tr="${escapeHtml(vid)}">+ Dịch AI</button>`;
 
+      const playBtnLabel = pos > 3 && !isDone
+        ? (item.localPath ? '▶ Xem tiếp · Offline' : '▶ Xem tiếp · Drive')
+        : (item.localPath ? '▶ Xem ngay · Offline' : '▶ Xem ngay · Drive');
+
       return `
-        <article class="media-card" data-gal-vid="${escapeHtml(vid)}">
-          <div class="thumb-box" data-gal-play="${escapeHtml(vid)}">
-            ${FALLBACK_THUMB_SVG}
-            <img class="thumb-img" src="${escapeHtml(thumbUrl)}" alt="" loading="lazy" onerror="this.style.display='none'" />
-            <div class="thumb-top-badges"><div class="badge-group">${badges.slice(0, 3).join('')}</div></div>
-            ${resumeLabel}
-            ${durText ? `<span class="thumb-duration">${escapeHtml(durText)}</span>` : ''}
-            ${progressBar}
+        <div class="thumb-box" data-gal-play="${escapeHtml(vid)}">
+          ${FALLBACK_THUMB_SVG}
+          <img class="thumb-img" data-thumb-vid="${escapeHtml(vid)}" src="${escapeHtml(thumbUrl)}" alt="" loading="lazy" />
+          <div class="thumb-top-badges"><div class="badge-group">${badges.slice(0, 3).join('')}</div></div>
+          ${resumeLabel}
+          ${durText ? `<span class="thumb-duration">${escapeHtml(durText)}</span>` : ''}
+          ${progressBar}
+        </div>
+        <div class="card-body">
+          <h3 class="card-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</h3>
+          <div class="card-submeta">
+            <span class="card-channel">${escapeHtml(item.channelFolder ? `📁 ${item.channelFolder}` : '📁 Thư mục gốc')}</span>
+            <span class="card-size">${escapeHtml(sizeText || '—')}</span>
           </div>
-          <div class="card-body">
-            <h3 class="card-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</h3>
-            <div class="card-submeta">
-              <span class="card-channel">${escapeHtml(item.channelFolder || 'Thư mục gốc')}</span>
-              <span class="card-size">${escapeHtml(sizeText || '—')}</span>
-            </div>
-            <div class="card-foot">
-              <button class="play-inline-btn" type="button" data-gal-play="${escapeHtml(vid)}">${pos > 3 && !isDone ? '▶ Phát tiếp' : item.localPath ? '▶ Phát máy' : '▶ Phát Cloud'}</button>
-              <div class="card-mini-actions">
-                ${secondaryBtn}
-              </div>
+          <div class="card-foot">
+            <button class="play-inline-btn" type="button" data-gal-play="${escapeHtml(vid)}">${playBtnLabel}</button>
+            <div class="card-mini-actions">
+              ${secondaryBtn}
             </div>
           </div>
-        </article>`;
+        </div>`;
+    };
+
+    const wireThumbImage = (imgEl) => {
+      if (!imgEl || imgEl.dataset.wired === '1') return;
+      imgEl.dataset.wired = '1';
+      imgEl.addEventListener('load', () => {
+        imgEl.dataset.loaded = '1';
+        imgEl.style.display = 'block';
+      });
+      imgEl.addEventListener('error', () => {
+        if (!imgEl.dataset.retried) {
+          imgEl.dataset.retried = '1';
+          const baseSrc = imgEl.getAttribute('src') || '';
+          setTimeout(() => {
+            if (imgEl.isConnected && imgEl.dataset.loaded !== '1') {
+              const sep = baseSrc.includes('?') ? '&' : '?';
+              imgEl.src = `${baseSrc}${sep}r=${Date.now()}`;
+            }
+          }, 1500);
+          return;
+        }
+        imgEl.style.display = 'none';
+      });
+    };
+
+    const ensureShell = () => {
+      if (shellMounted && container.querySelector('#galGridSlot')) return;
+      shellMounted = true;
+      lastHeroSig = '';
+      lastToolbarSig = '';
+      lastEmptySig = '';
+      const sortOptionsHtml = CloudLibrary.SORTS.map((s) => `
+        <option value="${s.id}"${activeSort === s.id ? ' selected' : ''}>${escapeHtml(s.label)}</option>`).join('');
+      container.innerHTML = `
+        <div id="galHeroSlot"></div>
+        <div class="gallery-toolbar">
+          <div id="galChipsSlot" class="filter-chips"></div>
+          <div class="gallery-search-sort">
+            <input id="galSearchInput" class="search-input" type="search" value="${escapeHtml(searchQuery)}" placeholder="Tìm tên phim, kênh, mã ID..." aria-label="Tìm video" />
+            <select id="galSortSelect" class="app-select" aria-label="Sắp xếp thư viện">${sortOptionsHtml}</select>
+            <button id="galSyncBtn" class="btn-ghost btn-xs" type="button" title="Đồng bộ lại danh sách video trên Google Drive">↻ Đồng bộ</button>
+          </div>
+        </div>
+        <div id="galGridSlot"></div>
+      `;
     };
 
     const render = (items = latestItems) => {
       latestItems = Array.isArray(items) ? items : [];
+      ensureShell();
+
       const counts = countByFilter(latestItems);
       const sorted = CloudLibrary.filterAndSort(latestItems, {
         query: searchQuery,
@@ -136,48 +205,110 @@ const GalleryView = (() => {
         .filter((i) => Number(i.playback?.positionSec || 0) > 3 && !i.playback?.completed)
         .sort((a, b) => Date.parse(b.playback?.lastWatchedAt || 0) - Date.parse(a.playback?.lastWatchedAt || 0))[0] || null;
 
-      const heroHtml = recentInProgress
-        ? `
-          <div class="resume-hero-strip">
-            <div class="rh-left">
-              <span class="rh-tag">Đang xem gần nhất</span>
-              <span class="rh-title">${escapeHtml(recentInProgress.title)}</span>
-              <span class="rh-sub">· ${TheaterPlayer.formatTime(recentInProgress.playback.positionSec)}${recentInProgress.durationSec ? ` / ${TheaterPlayer.formatTime(recentInProgress.durationSec)}` : ''}</span>
-            </div>
-            <div style="display:flex;gap:7px;">
-              <button class="play-inline-btn" type="button" data-gal-play="${escapeHtml(recentInProgress.videoId)}">▶ Phát tiếp</button>
-              ${recentInProgress.seriesRefs?.[0] ? `<button class="btn-ghost btn-xs" type="button" data-gal-series="${escapeHtml(recentInProgress.seriesRefs[0].id)}">Mở Series</button>` : ''}
-            </div>
-          </div>`
-        : '';
+      const heroSig = recentInProgress
+        ? `${recentInProgress.videoId}:${Math.floor(recentInProgress.playback?.positionSec || 0)}:${recentInProgress.seriesRefs?.[0]?.id || ''}`
+        : 'none';
+      const heroSlot = container.querySelector('#galHeroSlot');
+      if (heroSlot && heroSig !== lastHeroSig) {
+        lastHeroSig = heroSig;
+        heroSlot.innerHTML = recentInProgress
+          ? `
+            <div class="resume-hero-strip">
+              <div class="rh-left">
+                <span class="rh-tag">Đang xem gần nhất</span>
+                <span class="rh-title">${escapeHtml(recentInProgress.title)}</span>
+                <span class="rh-sub">· ${TheaterPlayer.formatTime(recentInProgress.playback.positionSec)}${recentInProgress.durationSec ? ` / ${TheaterPlayer.formatTime(recentInProgress.durationSec)}` : ''}</span>
+              </div>
+              <div style="display:flex;gap:7px;">
+                <button class="play-inline-btn" type="button" data-gal-play="${escapeHtml(recentInProgress.videoId)}">▶ Xem tiếp ${TheaterPlayer.formatTime(recentInProgress.playback.positionSec)}</button>
+                ${recentInProgress.seriesRefs?.[0] ? `<button class="btn-ghost btn-xs" type="button" data-gal-series="${escapeHtml(recentInProgress.seriesRefs[0].id)}">Mở Series</button>` : ''}
+              </div>
+            </div>`
+          : '';
+      }
 
-      const chipsHtml = FILTERS.map((f) => `
-        <button class="chip${activeFilter === f.id ? ' active' : ''}" type="button" data-gal-filter="${f.id}">
-          ${escapeHtml(f.label)} <span class="chip-num">${counts[f.id] ?? 0}</span>
-        </button>`).join('');
+      const toolbarSig = `${activeFilter}:${JSON.stringify(counts)}`;
+      const chipsSlot = container.querySelector('#galChipsSlot');
+      if (chipsSlot && toolbarSig !== lastToolbarSig) {
+        lastToolbarSig = toolbarSig;
+        chipsSlot.innerHTML = FILTERS.map((f) => `
+          <button class="chip${activeFilter === f.id ? ' active' : ''}" type="button" data-gal-filter="${f.id}">
+            ${escapeHtml(f.label)} <span class="chip-num">${counts[f.id] ?? 0}</span>
+          </button>`).join('');
+      }
 
-      const sortOptionsHtml = CloudLibrary.SORTS.map((s) => `
-        <option value="${s.id}"${activeSort === s.id ? ' selected' : ''}>${escapeHtml(s.label)}</option>`).join('');
+      const gridSlot = container.querySelector('#galGridSlot');
+      if (!gridSlot) return;
 
-      const gridHtml = sorted.length
-        ? `<div class="video-grid">${sorted.map(renderCard).join('')}</div>`
-        : `
-          <div class="empty-card">
-            <p class="empty-title">${latestItems.length ? 'Không có video khớp bộ lọc' : 'Thư viện Cloud đang trống'}</p>
-            <p class="empty-desc">${latestItems.length ? 'Thử xoá bộ lọc hoặc đổi từ khoá tìm kiếm.' : 'Dán link YouTube phía trên hoặc nhập video từ máy để bắt đầu.'}</p>
-          </div>`;
+      if (!sorted.length) {
+        const emptySig = latestItems.length ? 'no_match' : 'empty';
+        if (lastEmptySig !== emptySig || !gridSlot.querySelector('.empty-card')) {
+          lastEmptySig = emptySig;
+          gridSlot.innerHTML = `
+            <div class="empty-card">
+              <p class="empty-title">${latestItems.length ? 'Không có video khớp bộ lọc' : 'Thư viện Cloud đang trống'}</p>
+              <p class="empty-desc">${latestItems.length ? 'Thử xoá bộ lọc hoặc đổi từ khoá tìm kiếm.' : 'Dán link YouTube ở mục Hàng chờ &amp; Phụ đề hoặc nhập video từ máy tính để bắt đầu.'}</p>
+            </div>`;
+        }
+        return;
+      }
 
-      container.innerHTML = `
-        ${heroHtml}
-        <div class="gallery-toolbar">
-          <div class="filter-chips">${chipsHtml}</div>
-          <div class="gallery-search-sort">
-            <input id="galSearchInput" class="search-input" type="search" value="${escapeHtml(searchQuery)}" placeholder="Tìm tên phim, kênh, mã ID..." aria-label="Tìm video" />
-            <select id="galSortSelect" class="app-select" aria-label="Sắp xếp thư viện">${sortOptionsHtml}</select>
-          </div>
-        </div>
-        ${gridHtml}
-      `;
+      lastEmptySig = '';
+      let gridEl = gridSlot.querySelector('.video-grid');
+      if (!gridEl) {
+        gridSlot.innerHTML = '<div class="video-grid"></div>';
+        gridEl = gridSlot.querySelector('.video-grid');
+      }
+
+      const existingMap = new Map();
+      Array.from(gridEl.children).forEach((el) => {
+        const vid = el.getAttribute('data-gal-vid');
+        if (vid) existingMap.set(vid, el);
+      });
+
+      const base = getServerBase();
+      const nextChildren = [];
+      for (const item of sorted) {
+        const vid = item.videoId;
+        const thumbUrl = `${base}/thumb/${encodeURIComponent(vid)}`;
+        const sig = cardSignature(item, thumbUrl);
+        let cardEl = existingMap.get(vid);
+
+        if (!cardEl) {
+          cardEl = document.createElement('article');
+          cardEl.className = 'media-card';
+          cardEl.setAttribute('data-gal-vid', vid);
+          cardEl.dataset.sig = sig;
+          cardEl.innerHTML = buildCardHtml(item, thumbUrl);
+          wireThumbImage(cardEl.querySelector('img.thumb-img'));
+        } else if (cardEl.dataset.sig !== sig) {
+          const prevImg = cardEl.querySelector('img.thumb-img');
+          const preserveLoadedImg = prevImg
+            && prevImg.dataset.loaded === '1'
+            && prevImg.getAttribute('src')?.startsWith(thumbUrl);
+          cardEl.dataset.sig = sig;
+          cardEl.innerHTML = buildCardHtml(item, thumbUrl);
+          const newImg = cardEl.querySelector('img.thumb-img');
+          if (preserveLoadedImg && newImg && newImg.parentNode) {
+            newImg.parentNode.replaceChild(prevImg, newImg);
+          } else {
+            wireThumbImage(newImg);
+          }
+        }
+        nextChildren.push(cardEl);
+      }
+
+      // Reconcile order and remove stale cards without disturbing loaded <img> elements.
+      const keepSet = new Set(nextChildren);
+      Array.from(gridEl.children).forEach((el) => {
+        if (!keepSet.has(el)) el.remove();
+      });
+      nextChildren.forEach((el, idx) => {
+        const cur = gridEl.children[idx];
+        if (cur !== el) {
+          gridEl.insertBefore(el, cur || null);
+        }
+      });
     };
 
     container.addEventListener('click', (e) => {
@@ -185,6 +316,10 @@ const GalleryView = (() => {
       if (fBtn) {
         activeFilter = fBtn.getAttribute('data-gal-filter') || 'all';
         render(latestItems);
+        return;
+      }
+      if (e.target.closest('#galSyncBtn') && onSyncDrive) {
+        onSyncDrive();
         return;
       }
       const playEl = e.target.closest('[data-gal-play]');

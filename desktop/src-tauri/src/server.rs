@@ -13,6 +13,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -24,6 +25,7 @@ const EXTENSION_ORIGIN: &str = "chrome-extension://ecjeiiecjfebbocebenanhekaacib
 /// Allow only the desktop webview, dev server, and pinned Chrome extension.
 fn is_trusted_origin(origin: &str) -> bool {
     origin == "tauri://localhost"
+        || origin == "https://tauri.localhost"
         || origin == "http://tauri.localhost"
         || origin == "http://localhost:1420"
         || origin == "http://127.0.0.1:1420"
@@ -73,6 +75,7 @@ pub struct ServerState {
     pub jobs: Arc<JobManager>,
     pub rclone_serve: Arc<RcloneServeManager>,
     pub library_meta: Arc<LibraryMetaManager>,
+    pub server_port: Arc<AtomicU16>,
     pub app_handle: tauri::AppHandle,
 }
 
@@ -530,7 +533,9 @@ async fn get_thumb(
 ) -> Response {
     let local_path = resolve_local_video_path(&st, &video_id).await;
     let cfg = load_config(&st.data_dir);
-    let loopback_stream = format!("http://{}:{}/stream/{}", cfg.host, cfg.port, video_id);
+    let actual_port = st.server_port.load(Ordering::Relaxed);
+    let port = if actual_port > 0 { actual_port } else { cfg.port };
+    let loopback_stream = format!("http://{}:{}/stream/{}", cfg.host, port, video_id);
     let stream_opt = if local_path.is_none() && st.jobs.get_saved_file(&video_id).await.is_some() {
         Some(loopback_stream.as_str())
     } else {
@@ -783,11 +788,22 @@ pub async fn start_server(state: ServerState) {
         .route("/show", post(show_app))
         .layer(axum::middleware::from_fn(reject_foreign_origin))
         .layer(cors_layer())
-        .with_state(state);
+        .with_state(state.clone());
 
-    if let Ok(listener) = tokio::net::TcpListener::bind(&addr).await {
-        let _ = axum::serve(listener, app).await;
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(_) => {
+            let fallback_addr = format!("{}:0", cfg.host);
+            match tokio::net::TcpListener::bind(&fallback_addr).await {
+                Ok(l) => l,
+                Err(_) => return,
+            }
+        }
+    };
+    if let Ok(local_addr) = listener.local_addr() {
+        state.server_port.store(local_addr.port(), Ordering::Relaxed);
     }
+    let _ = axum::serve(listener, app).await;
 }
 
 #[cfg(test)]

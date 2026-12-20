@@ -24,6 +24,7 @@ use rclone_stream::RcloneServeManager;
 use serde::Serialize;
 use server::{is_valid_youtube_url, start_server, ServerState};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -54,6 +55,7 @@ pub struct AppState {
     pub jobs: Arc<JobManager>,
     pub rclone_serve: Arc<RcloneServeManager>,
     pub library_meta: Arc<LibraryMetaManager>,
+    pub server_port: Arc<AtomicU16>,
 }
 
 #[derive(Serialize)]
@@ -66,6 +68,7 @@ pub struct DashboardState {
     pub vieneu: VieneuStatus,
     pub remotes: Vec<String>,
     pub config: AppConfig,
+    pub server_port: u16,
     pub jobs: Vec<Job>,
     pub translations: Vec<SubtitleSummary>,
     pub subtitles_dir: String,
@@ -75,70 +78,6 @@ pub struct DashboardState {
     pub secrets_backend: String,
     /// One-shot migration notice: N keys moved into the secrets store at startup.
     pub migrated_keys: Option<usize>,
-}
-
-#[tauri::command]
-async fn set_window_mode(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    mode: String,
-) -> Result<String, String> {
-    let clean = if mode.trim() == "compact" {
-        "compact".to_string()
-    } else {
-        "widescreen".to_string()
-    };
-    let patch = ConfigPatch {
-        download_dir: None,
-        rclone_remote: None,
-        group_by_channel: None,
-        quality: None,
-        cookies_browser: None,
-        ai_provider: None,
-        ai_base_url: None,
-        ai_api_key: None,
-        ai_model: None,
-        ai_profiles: None,
-        gemini_thinking_budget: None,
-        target_lang: None,
-        use_whisper_fallback: None,
-        whisper_model: None,
-        whisper_language: None,
-        whisper_mode: None,
-        whisper_cloud_provider: None,
-        whisper_cloud_base_url: None,
-        whisper_cloud_api_key: None,
-        whisper_cloud_model: None,
-        prefer_whisper_over_auto_cc: None,
-        ocr_mode: None,
-        ocr_region: None,
-        ocr_suggestions: None,
-        ocr_translate_signs: None,
-        prefer_ocr_over_auto_cc: None,
-        ocr_gap_fill_whisper: None,
-        skip_music_whisper: None,
-        yamnet_sensitivity: None,
-        use_speaker_diarization: None,
-        embed_subtitles: None,
-        subtitle_mode: None,
-        ask_subtitle_mode: None,
-        tts_mode: None,
-        vieneu_model: None,
-        vieneu_voice: None,
-        vieneu_ref_audio: None,
-        custom_voices: None,
-        max_concurrent: None,
-        keep_local: None,
-        max_subtitle_backups: None,
-        window_mode: Some(clean.clone()),
-        player_prefs: None,
-    };
-    let _ = save_config(&state.data_dir, patch)?;
-    if let Some(win) = app.get_webview_window("main") {
-        let (w, h) = if clean == "compact" { (500.0, 680.0) } else { (1240.0, 800.0) };
-        let _ = win.set_size(tauri::LogicalSize::new(w, h));
-    }
-    Ok(clean)
 }
 
 #[tauri::command]
@@ -408,6 +347,7 @@ async fn get_dashboard_state(state: State<'_, AppState>) -> Result<DashboardStat
         ocr,
         vieneu,
         remotes,
+        server_port: state.server_port.load(Ordering::Relaxed),
         config,
         jobs,
         translations,
@@ -502,7 +442,14 @@ async fn get_cloud_library(state: State<'_, AppState>) -> Result<Vec<CloudLibrar
     let (saved, job_list) = tokio::join!(state.jobs.get_saved_ids(), state.jobs.list());
     let subs = translate::list_cached_subtitles(&state.data_dir);
     let subtitled = state.jobs.subtitled_ids().await;
-    Ok(build_cloud_library(&saved.files, &job_list, &subs, subtitled.as_ref()))
+    let cfg = load_config(&state.data_dir);
+    Ok(build_cloud_library(
+        &saved.files,
+        &job_list,
+        &subs,
+        subtitled.as_ref(),
+        &cfg.rclone_remote,
+    ))
 }
 
 #[tauri::command]
@@ -1210,12 +1157,14 @@ pub fn run() {
             let jobs = JobManager::new(data_dir.clone(), bin_dir.clone());
             let rclone_serve = Arc::new(RcloneServeManager::new());
             let library_meta = Arc::new(LibraryMetaManager::new(data_dir.clone()));
+            let initial_cfg = load_config(&data_dir);
+            let server_port = Arc::new(AtomicU16::new(initial_cfg.port));
 
-            {
-                let cfg = load_config(&data_dir);
-                if cfg.window_mode == "compact" {
-                    if let Some(win) = app.get_webview_window("main") {
-                        let _ = win.set_size(tauri::LogicalSize::new(500.0, 680.0));
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_min_size(Some(tauri::LogicalSize::new(1080.0, 700.0)));
+                if let Ok(sz) = win.inner_size() {
+                    if sz.width < 1080 || sz.height < 700 {
+                        let _ = win.set_size(tauri::LogicalSize::new(1280.0, 820.0));
                     }
                 }
             }
@@ -1242,6 +1191,7 @@ pub fn run() {
                 jobs: Arc::clone(&jobs),
                 rclone_serve: Arc::clone(&rclone_serve),
                 library_meta: Arc::clone(&library_meta),
+                server_port: Arc::clone(&server_port),
                 app_handle: app.handle().clone(),
             };
             tauri::async_runtime::spawn(async move {
@@ -1254,6 +1204,7 @@ pub fn run() {
                 jobs,
                 rclone_serve,
                 library_meta,
+                server_port,
             });
 
             let show_i = MenuItem::with_id(app, "show", "Open YT Cloud Saver", true, None::<&str>)?;
@@ -1304,7 +1255,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_dashboard_state,
-            set_window_mode,
             get_library_meta,
             save_playback_progress,
             update_video_meta,

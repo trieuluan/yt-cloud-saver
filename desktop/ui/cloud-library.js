@@ -20,20 +20,27 @@ const CloudLibrary = (() => {
   const extractChannelFolder = (remotePath, remoteRoot = '') => {
     const rp = String(remotePath || '').trim();
     if (!rp) return null;
-    const root = String(remoteRoot || '').trim().replace(/\/+$/, '');
+    const normalizeRemote = (s) => {
+      const trimmed = String(s || '').trim().replace(/\/+$/, '');
+      const colon = trimmed.indexOf(':');
+      if (colon < 0) return trimmed;
+      return `${trimmed.slice(0, colon + 1)}${trimmed.slice(colon + 1).replace(/^\/+/, '')}`;
+    };
+    const normRp = normalizeRemote(rp);
+    const normRoot = normalizeRemote(remoteRoot);
     let rel = '';
-    if (root && rp.startsWith(root)) {
-      rel = rp.slice(root.length).replace(/^\/+/, '');
-    } else if (rp.includes(':')) {
-      const afterColon = rp.slice(rp.indexOf(':') + 1).replace(/^\/+/, '');
+    if (normRoot && normRp.startsWith(normRoot)) {
+      rel = normRp.slice(normRoot.length).replace(/^\/+/, '');
+    } else if (normRp.includes(':')) {
+      const afterColon = normRp.slice(normRp.indexOf(':') + 1).replace(/^\/+/, '');
       const parts = afterColon.split('/').filter(Boolean);
       if (parts.length >= 3) {
         rel = parts.slice(1).join('/');
       } else {
-        rel = afterColon;
+        return null;
       }
     } else {
-      rel = rp.replace(/^\/+/, '');
+      rel = normRp.replace(/^\/+/, '');
     }
     const segs = rel.split('/').filter(Boolean);
     if (segs.length < 2) return null;
@@ -141,6 +148,8 @@ const CloudLibrary = (() => {
       const isOldVersion = Boolean(primarySub && primarySub.isOldVersion);
       const origin = vMeta?.origin || (String(raw.videoId).startsWith('loc_') ? 'local' : 'youtube');
       const channelFolder = vMeta?.channelOverride
+        || raw.channelFolder
+        || prev?.channelFolder
         || extractChannelFolder(raw.remotePath ?? prev?.remotePath, remoteRoot)
         || (origin === 'local' ? 'Video nhập từ máy' : null);
 
