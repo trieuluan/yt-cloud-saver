@@ -184,7 +184,7 @@ pub fn parse_subtitle_video_ids(json: &[u8]) -> Result<std::collections::HashSet
         .map_err(|e| format!("Failed to parse rclone output: {e}"))?;
     Ok(items
         .into_iter()
-        .filter(|i| !i.is_dir)
+        .filter(|i| !i.is_dir && i.name != "library_meta.json")
         .filter_map(|i| i.name.strip_suffix(".json").map(str::to_string))
         .filter(|stem| !stem.ends_with("_raw"))
         .filter_map(|stem| stem.rsplit_once('_').map(|(id, _)| id.to_string()))

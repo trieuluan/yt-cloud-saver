@@ -3165,7 +3165,7 @@ async fn run_progressive_ocr_and_translate<F>(
     data_dir: &Path,
     bin_dir: &Path,
     config: &AppConfig,
-    ytdlp: &Path,
+    ytdlp: Option<&Path>,
     ffmpeg: &Path,
     url: &str,
     video_id: &str,
@@ -3173,24 +3173,25 @@ async fn run_progressive_ocr_and_translate<F>(
     tmp_dir: &Path,
     force_ocr: bool,
     allow_auto_skip_same_lang: bool,
+    local_media_path: Option<&Path>,
     translation_failed: &mut bool,
     on_event: &F,
 ) -> Result<Option<ExtractedRawBundle>, String>
 where
     F: Fn(TranslateEvent),
 {
-    let session = match crate::ocr::pipeline::prepare_video_ocr_session(
-        data_dir,
-        bin_dir,
-        config,
-        url,
-        video_id,
-        tmp_dir,
-        force_ocr,
-        on_event,
-    )
-    .await
-    {
+    let session_res = if let Some(lp) = local_media_path {
+        crate::ocr::pipeline::prepare_video_ocr_session_local(
+            data_dir, bin_dir, config, lp, video_id, tmp_dir, force_ocr, on_event,
+        )
+        .await
+    } else {
+        crate::ocr::pipeline::prepare_video_ocr_session(
+            data_dir, bin_dir, config, url, video_id, tmp_dir, force_ocr, on_event,
+        )
+        .await
+    };
+    let session = match session_res {
         Ok(Some(s)) => s,
         Ok(None) => return Ok(None),
         Err(err) => {
@@ -3220,8 +3221,29 @@ where
             "download_audio",
             "Fetching compressed audio for WeSpeaker...",
         ));
-        let audio = download_compressed_audio_for_ocr(ytdlp, ffmpeg, bin_dir, config, url, video_id, tmp_dir)
-            .await;
+        let audio = if let Some(lp) = local_media_path {
+            let out_audio = tmp_dir.join("ocr_audio.m4a");
+            let ok = Command::new(ffmpeg)
+                .args(["-y", "-i"])
+                .arg(lp)
+                .args(["-vn", "-c:a", "aac", "-b:a", "96k"])
+                .arg(&out_audio)
+                .env("PATH", build_env_path(bin_dir))
+                .output()
+                .await
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok && out_audio.is_file() {
+                Some(out_audio)
+            } else {
+                None
+            }
+        } else if let Some(yt) = ytdlp {
+            download_compressed_audio_for_ocr(yt, ffmpeg, bin_dir, config, url, video_id, tmp_dir)
+                .await
+        } else {
+            None
+        };
         if audio.is_none() && config.ocr_gap_fill_whisper && config.use_whisper_fallback {
             gap_failure = Some("Whisper gap-fill audio download failed".to_string());
         }
@@ -3897,13 +3919,20 @@ async fn extract_raw_cues<F>(
     video_id: &str,
     title: &str,
     allow_auto_skip_same_lang: bool,
+    local_media_path: Option<&Path>,
     on_event: &F,
 ) -> Result<ExtractedRawBundle, String>
 where
     F: Fn(TranslateEvent),
 {
-    let ytdlp =
-        find_binary("yt-dlp", bin_dir).ok_or_else(|| "yt-dlp is not installed".to_string())?;
+    let ytdlp = if local_media_path.is_some() {
+        find_binary("yt-dlp", bin_dir)
+    } else {
+        Some(
+            find_binary("yt-dlp", bin_dir)
+                .ok_or_else(|| "yt-dlp is not installed".to_string())?,
+        )
+    };
     let force_source = take_source_override(data_dir, video_id);
     let tmp_dir = PathBuf::from(&config.temp_dir).join(format!("sub_{video_id}"));
     let existing_raw = if force_source.is_some() {
@@ -3921,16 +3950,57 @@ where
     let skip_auto_cc_for_ocr =
         config.prefer_ocr_over_auto_cc && config.ocr_mode != "off" && ocr_ready;
     let prefer_whisper = config.prefer_whisper_over_auto_cc && config.use_whisper_fallback;
-    let can_fetch_yt_captions = existing_raw.is_none() && force_source.is_none();
+    let can_fetch_yt_captions =
+        local_media_path.is_none() && existing_raw.is_none() && force_source.is_none();
     let mut yt_meta: Option<(String, String)> = None;
 
+    if let Some(lp) = local_media_path.filter(|_| existing_raw.is_none() && force_source.is_none()) {
+        if let Ok(probe) = crate::media_probe::probe_media_file(bin_dir, lp).await {
+            if let Some(sub_stream) = probe.subtitle_streams.iter().find(|s| {
+                matches!(
+                    s.codec.as_str(),
+                    "subrip" | "ass" | "ssa" | "webvtt" | "mov_text" | "srt"
+                ) && s
+                    .language
+                    .as_deref()
+                    .is_none_or(|lang| !languages_match(lang, &config.target_lang))
+            }) {
+                let srt_path = tmp_dir.join("embedded.srt");
+                if crate::media_probe::extract_embedded_subtitle_srt(
+                    bin_dir,
+                    lp,
+                    sub_stream.index,
+                    &srt_path,
+                )
+                .await
+                .is_ok()
+                {
+                    if let Ok(raw_srt) = fs::read_to_string(&srt_path) {
+                        let cues = parse_vtt_or_srt(&raw_srt);
+                        if !cues.is_empty() {
+                            return Ok(ExtractedRawBundle {
+                                source: "embedded-sub".to_string(),
+                                ocr_engine: None,
+                                hardsub_box: None,
+                                cues,
+                                signs: Vec::new(),
+                                memory: TranslationMemory::default(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if can_fetch_yt_captions {
+        let ytdlp_bin = ytdlp.as_deref().ok_or_else(|| "yt-dlp is not installed".to_string())?;
         let mut info_args = vec!["--dump-single-json", "--skip-download", "--no-playlist"];
         if !config.cookies_browser.is_empty() {
             info_args.extend(["--cookies-from-browser", &config.cookies_browser]);
         }
         info_args.push(url);
-        let info = ytdlp_command(&ytdlp, bin_dir, &tmp_dir)?.args(&info_args)
+        let info = ytdlp_command(ytdlp_bin, bin_dir, &tmp_dir)?.args(&info_args)
             .output().await.ok().filter(|out| out.status.success())
             .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok()).unwrap_or_default();
         let video_language = info.get("language").and_then(Value::as_str).unwrap_or("").to_string();
@@ -3938,7 +4008,7 @@ where
 
         // 1. Always try YT Manual CC first
         if let Some(bundle) = fetch_yt_vtt_bundle(
-            &ytdlp,
+            ytdlp_bin,
             bin_dir,
             &config.cookies_browser,
             url,
@@ -3962,7 +4032,7 @@ where
             config.use_whisper_fallback,
         ) {
             if let Some(bundle) = fetch_yt_vtt_bundle(
-                &ytdlp,
+                ytdlp_bin,
                 bin_dir,
                 &config.cookies_browser,
                 url,
@@ -4005,7 +4075,7 @@ where
             data_dir,
             bin_dir,
             config,
-            &ytdlp,
+            ytdlp.as_deref(),
             &ffmpeg_for_ocr,
             url,
             video_id,
@@ -4013,6 +4083,7 @@ where
             &tmp_dir,
             force_ocr,
             allow_auto_skip_same_lang,
+            local_media_path,
             &mut translation_failed,
             on_event,
         )
@@ -4049,9 +4120,11 @@ where
             config.use_whisper_fallback,
         )
     {
-        if let Some((ref video_language, ref sub_langs)) = yt_meta {
+        if let (Some(ytdlp_bin), Some((ref video_language, ref sub_langs))) =
+            (ytdlp.as_deref(), yt_meta.as_ref())
+        {
             if let Some(bundle) = fetch_yt_vtt_bundle(
-                &ytdlp,
+                ytdlp_bin,
                 bin_dir,
                 &config.cookies_browser,
                 url,
@@ -4089,13 +4162,14 @@ where
         data_dir,
         bin_dir,
         config,
-        &ytdlp,
+        ytdlp.as_deref(),
         url,
         video_id,
         title,
         &tmp_dir,
         existing_raw,
         allow_auto_skip_same_lang,
+        local_media_path,
         on_event,
     )
     .await
@@ -4107,9 +4181,11 @@ where
                 return Err(whisper_err);
             }
             if can_fetch_yt_captions && prefer_whisper {
-                if let Some((ref video_language, ref sub_langs)) = yt_meta {
+                if let (Some(ytdlp_bin), Some((ref video_language, ref sub_langs))) =
+                    (ytdlp.as_deref(), yt_meta.as_ref())
+                {
                     if let Some(bundle) = fetch_yt_vtt_bundle(
-                        &ytdlp,
+                        ytdlp_bin,
                         bin_dir,
                         &config.cookies_browser,
                         url,
@@ -4141,13 +4217,14 @@ async fn extract_whisper_cues<F>(
     data_dir: &Path,
     bin_dir: &Path,
     config: &AppConfig,
-    ytdlp: &Path,
+    ytdlp: Option<&Path>,
     url: &str,
     video_id: &str,
     title: &str,
     tmp_dir: &Path,
     existing_raw: Option<RawCuesCache>,
     allow_auto_skip_same_lang: bool,
+    local_media_path: Option<&Path>,
     on_event: &F,
 ) -> Result<ExtractedRawBundle, String>
 where
@@ -4197,69 +4274,96 @@ where
 
     if chunk_files.is_empty() {
         let audio_raw = tmp_dir.join("audio.m4a");
-        let mut dl_args = vec![
-            "--newline".to_string(),
-            "--no-playlist".to_string(),
-            "-f".to_string(),
-            "ba[ext=m4a]/ba".to_string(),
-            "-o".to_string(),
-            audio_raw.to_string_lossy().to_string(),
-        ];
-        if !config.cookies_browser.is_empty() {
-            dl_args.push("--cookies-from-browser".to_string());
-            dl_args.push(config.cookies_browser.clone());
-        }
-        dl_args.push(url.to_string());
+        let (dl_ok, dl_stderr) = if let Some(lp) = local_media_path {
+            on_event(TranslateEvent::stage(
+                8,
+                "prepare",
+                "downloading_audio",
+                "download_audio",
+                "Extracting audio from local video...",
+            ));
+            let out = Command::new(&ffmpeg)
+                .args(["-y", "-i"])
+                .arg(lp)
+                .args(["-vn", "-c:a", "aac", "-b:a", "128k"])
+                .arg(&audio_raw)
+                .env("PATH", build_env_path(bin_dir))
+                .output()
+                .await;
+            match out {
+                Ok(o) => (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned()),
+                Err(e) => (false, e.to_string()),
+            }
+        } else {
+            let ytdlp_bin = ytdlp.ok_or_else(|| "yt-dlp is not installed".to_string())?;
+            let mut dl_args = vec![
+                "--newline".to_string(),
+                "--no-playlist".to_string(),
+                "-f".to_string(),
+                "ba[ext=m4a]/ba".to_string(),
+                "-o".to_string(),
+                audio_raw.to_string_lossy().to_string(),
+            ];
+            if !config.cookies_browser.is_empty() {
+                dl_args.push("--cookies-from-browser".to_string());
+                dl_args.push(config.cookies_browser.clone());
+            }
+            dl_args.push(url.to_string());
 
-        on_event(TranslateEvent::stage(
-            6,
-            "prepare",
-            "downloading_audio",
-            "download_audio",
-            "Downloading audio...",
-        ));
-        let mut dl_child = ytdlp_command(ytdlp, bin_dir, tmp_dir)?
-            .args(&dl_args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("Failed to download audio: {e}"))?;
+            on_event(TranslateEvent::stage(
+                6,
+                "prepare",
+                "downloading_audio",
+                "download_audio",
+                "Downloading audio...",
+            ));
+            let mut dl_child = ytdlp_command(ytdlp_bin, bin_dir, tmp_dir)?
+                .args(&dl_args)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| format!("Failed to download audio: {e}"))?;
 
-        if let Some(stdout) = dl_child.stdout.take() {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(idx) = line.find("[download]") {
-                    if let Some(pct_idx) = line[idx + 10..].find('%') {
-                        if let Some(num) = line[idx + 10..idx + 10 + pct_idx]
-                            .trim()
-                            .split_whitespace()
-                            .last()
-                        {
-                            if let Ok(val) = num.parse::<f64>() {
-                                let p = 6 + ((val.clamp(0.0, 100.0) * 0.14) as u8);
-                                on_event(TranslateEvent::stage(
-                                    p,
-                                    "prepare",
-                                    "downloading_audio",
-                                    "download_audio",
-                                    format!("Downloading audio {}%", val.round() as u8),
-                                ));
+            if let Some(stdout) = dl_child.stdout.take() {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(idx) = line.find("[download]") {
+                        if let Some(pct_idx) = line[idx + 10..].find('%') {
+                            if let Some(num) = line[idx + 10..idx + 10 + pct_idx]
+                                .trim()
+                                .split_whitespace()
+                                .last()
+                            {
+                                if let Ok(val) = num.parse::<f64>() {
+                                    let p = 6 + ((val.clamp(0.0, 100.0) * 0.14) as u8);
+                                    on_event(TranslateEvent::stage(
+                                        p,
+                                        "prepare",
+                                        "downloading_audio",
+                                        "download_audio",
+                                        format!("Downloading audio {}%", val.round() as u8),
+                                    ));
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        let dl_out = dl_child
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("Failed to download audio: {e}"))?;
+            let dl_out = dl_child
+                .wait_with_output()
+                .await
+                .map_err(|e| format!("Failed to download audio: {e}"))?;
+            (
+                dl_out.status.success(),
+                String::from_utf8_lossy(&dl_out.stderr).into_owned(),
+            )
+        };
 
         let mut drive_fallback_ok = false;
 
-        if dl_out.status.success() && audio_raw.is_file() {
+        if dl_ok && audio_raw.is_file() {
             if let Ok(probe) = Command::new(&ffmpeg)
                 .args(["-hide_banner", "-i", &audio_raw.to_string_lossy()])
                 .output()
@@ -4335,7 +4439,7 @@ where
             }
         } else {
             let _ = fs::remove_file(&audio_raw);
-            let ytdlp_err = String::from_utf8_lossy(&dl_out.stderr);
+            let ytdlp_err = dl_stderr.as_str();
             let ytdlp_detail = ytdlp_err
                 .lines()
                 .rev()
@@ -5219,6 +5323,63 @@ pub async fn translate_video_subtitles_with_options<F>(
 where
     F: Fn(TranslateEvent),
 {
+    translate_video_subtitles_inner(
+        data_dir,
+        bin_dir,
+        config,
+        url,
+        video_id,
+        title,
+        allow_auto_skip_same_lang,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_video_subtitles_with_local<F>(
+    data_dir: &Path,
+    bin_dir: &Path,
+    config: &AppConfig,
+    local_media_path: &Path,
+    video_id: &str,
+    title: &str,
+    allow_auto_skip_same_lang: bool,
+    on_progress: F,
+) -> Result<SubtitleBundle, String>
+where
+    F: Fn(TranslateEvent),
+{
+    translate_video_subtitles_inner(
+        data_dir,
+        bin_dir,
+        config,
+        "",
+        video_id,
+        title,
+        allow_auto_skip_same_lang,
+        Some(local_media_path),
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn translate_video_subtitles_inner<F>(
+    data_dir: &Path,
+    bin_dir: &Path,
+    config: &AppConfig,
+    url: &str,
+    video_id: &str,
+    title: &str,
+    allow_auto_skip_same_lang: bool,
+    local_media_path: Option<&Path>,
+    on_progress: F,
+) -> Result<SubtitleBundle, String>
+where
+    F: Fn(TranslateEvent),
+{
     let callback = &on_progress;
     let last_text = std::sync::Mutex::new(String::new());
     let emit = |mut event: TranslateEvent| {
@@ -5249,7 +5410,11 @@ where
             return Ok(cached);
         }
     }
-    let resolved_title = resolve_youtube_title_if_missing(video_id, title.to_string()).await;
+    let resolved_title = if local_media_path.is_some() {
+        title.to_string()
+    } else {
+        resolve_youtube_title_if_missing(video_id, title.to_string()).await
+    };
     let title = resolved_title.as_str();
 
     let target_cache = cache_path(data_dir, video_id, &config.target_lang);
@@ -5297,6 +5462,7 @@ where
                     video_id,
                     title,
                     allow_auto_skip_same_lang,
+                    local_media_path,
                     &emit,
                 )
                 .await

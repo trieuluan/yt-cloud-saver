@@ -1,9 +1,46 @@
 const CloudLibrary = (() => {
   const SORTS = [
     { id: 'newest', label: 'Mới nhất' },
+    { id: 'recent_watched', label: 'Xem gần đây' },
     { id: 'name', label: 'Tên A–Z' },
     { id: 'size', label: 'Dung lượng' },
+    { id: 'duration', label: 'Thời lượng' },
   ];
+
+  const formatDuration = (sec) => {
+    const total = Math.floor(Number(sec) || 0);
+    if (total <= 0) return '';
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  };
+
+  const extractChannelFolder = (remotePath, remoteRoot = '') => {
+    const rp = String(remotePath || '').trim();
+    if (!rp) return null;
+    const root = String(remoteRoot || '').trim().replace(/\/+$/, '');
+    let rel = '';
+    if (root && rp.startsWith(root)) {
+      rel = rp.slice(root.length).replace(/^\/+/, '');
+    } else if (rp.includes(':')) {
+      const afterColon = rp.slice(rp.indexOf(':') + 1).replace(/^\/+/, '');
+      const parts = afterColon.split('/').filter(Boolean);
+      if (parts.length >= 3) {
+        rel = parts.slice(1).join('/');
+      } else {
+        rel = afterColon;
+      }
+    } else {
+      rel = rp.replace(/^\/+/, '');
+    }
+    const segs = rel.split('/').filter(Boolean);
+    if (segs.length < 2) return null;
+    const first = segs[0].trim();
+    if (!first || first.startsWith('_ytcs_')) return null;
+    return first;
+  };
 
   const sortLabel = (sortId) => {
     const found = SORTS.find((s) => s.id === sortId);
@@ -60,7 +97,10 @@ const CloudLibrary = (() => {
     return vid || 'Video không tên';
   };
 
-  const mergeLibraryItems = (items = [], { translations = [], localDownloads = {} } = {}) => {
+  const mergeLibraryItems = (
+    items = [],
+    { translations = [], localDownloads = {}, libraryMeta = null, remoteRoot = '' } = {},
+  ) => {
     const subsByVideo = new Map();
     for (const sub of Array.isArray(translations) ? translations : []) {
       if (!sub || !sub.videoId) continue;
@@ -69,11 +109,27 @@ const CloudLibrary = (() => {
       subsByVideo.set(sub.videoId, list);
     }
 
+    const metaVideos = libraryMeta?.videos || {};
+    const metaPlayback = libraryMeta?.playback || {};
+    const metaSeries = libraryMeta?.series || {};
+    const seriesByVideo = new Map();
+    for (const ser of Object.values(metaSeries)) {
+      if (!ser || ser.deleted) continue;
+      for (const ep of ser.episodes || []) {
+        if (!ep?.videoId) continue;
+        const list = seriesByVideo.get(ep.videoId) || [];
+        list.push({ id: ser.id, title: ser.title, episodeNumber: ep.episodeNumber });
+        seriesByVideo.set(ep.videoId, list);
+      }
+    }
+
     const deduped = new Map();
-    for (const raw of Array.isArray(items) ? items : []) {
-      if (!raw || !raw.videoId) continue;
+    const upsertRaw = (raw) => {
+      if (!raw || !raw.videoId) return;
       const prev = deduped.get(raw.videoId);
-      const localPath = localDownloads[raw.videoId] || prev?.localPath || null;
+      const vMeta = metaVideos[raw.videoId] || null;
+      const playback = metaPlayback[raw.videoId] || null;
+      const localPath = localDownloads[raw.videoId] || vMeta?.localSourcePath || prev?.localPath || null;
       const subs = subsByVideo.get(raw.videoId) || [];
       const primarySub = subs.find((s) => !s.isOldVersion) || subs[0] || null;
       const pendingCount = primarySub
@@ -83,21 +139,49 @@ const CloudLibrary = (() => {
         : 0;
       const isDraft = Boolean(primarySub && (primarySub.isDraft || pendingCount > 0));
       const isOldVersion = Boolean(primarySub && primarySub.isOldVersion);
+      const origin = vMeta?.origin || (String(raw.videoId).startsWith('loc_') ? 'local' : 'youtube');
+      const channelFolder = vMeta?.channelOverride
+        || extractChannelFolder(raw.remotePath ?? prev?.remotePath, remoteRoot)
+        || (origin === 'local' ? 'Video nhập từ máy' : null);
 
       const merged = {
         videoId: raw.videoId,
-        title: fallbackTitle({ ...prev, ...raw, title: raw.title || prev?.title || primarySub?.title }),
+        title: fallbackTitle({
+          ...prev,
+          ...raw,
+          title: vMeta?.customTitle || raw.title || prev?.title || primarySub?.title,
+        }),
         remotePath: raw.remotePath ?? prev?.remotePath ?? null,
         size: raw.size ?? prev?.size ?? (primarySub?.sizeBytes ? Number(primarySub.sizeBytes) : null),
-        modifiedAt: raw.modifiedAt ?? prev?.modifiedAt ?? primarySub?.updatedAt ?? null,
-        hasSub: raw.hasSub !== undefined ? raw.hasSub : (prev?.hasSub ?? null),
+        modifiedAt: raw.modifiedAt ?? prev?.modifiedAt ?? vMeta?.updatedAt ?? primarySub?.updatedAt ?? null,
+        hasSub: raw.hasSub !== undefined ? raw.hasSub : (prev?.hasSub ?? (primarySub ? true : null)),
         localPath,
         subCache: primarySub,
         pendingCount,
         isDraft,
         isOldVersion,
+        origin,
+        channelFolder,
+        durationSec: vMeta?.durationSec ?? playback?.durationSec ?? prev?.durationSec ?? null,
+        playback,
+        seriesRefs: seriesByVideo.get(raw.videoId) || [],
       };
       deduped.set(raw.videoId, merged);
+    };
+
+    for (const raw of Array.isArray(items) ? items : []) {
+      upsertRaw(raw);
+    }
+    for (const [vid, vMeta] of Object.entries(metaVideos)) {
+      if (!deduped.has(vid) && vMeta && (vMeta.origin === 'local' || vMeta.localSourcePath)) {
+        upsertRaw({
+          videoId: vid,
+          title: vMeta.customTitle || vid,
+          remotePath: null,
+          modifiedAt: vMeta.updatedAt,
+          hasSub: subsByVideo.has(vid) ? true : false,
+        });
+      }
     }
     return Array.from(deduped.values());
   };
@@ -108,15 +192,30 @@ const CloudLibrary = (() => {
     return Number.isFinite(t) ? t : 0;
   };
 
-  const filterAndSort = (items = [], { query = '', sort = 'newest' } = {}) => {
+  const filterAndSort = (items = [], { query = '', filter = 'all', sort = 'newest' } = {}) => {
     const q = String(query || '').trim().toLowerCase();
-    const filtered = q
-      ? items.filter((item) => {
-          const title = String(item.title || '').toLowerCase();
-          const vid = String(item.videoId || '').toLowerCase();
-          return title.includes(q) || vid.includes(q);
-        })
-      : [...items];
+    const filtered = items.filter((item) => {
+      if (filter === 'progress') {
+        const pos = Number(item.playback?.positionSec || 0);
+        if (!(pos > 0 && !item.playback?.completed)) return false;
+      } else if (filter === 'vietsub') {
+        if (item.hasSub !== true && !item.subCache) return false;
+      } else if (filter === 'ocr') {
+        if (!String(item.subCache?.source || '').includes('ocr')) return false;
+      } else if (filter === 'local') {
+        if (!item.localPath) return false;
+      } else if (filter === 'imported') {
+        if (item.origin !== 'local') return false;
+      } else if (filter === 'nosub') {
+        if (item.hasSub === true || item.subCache) return false;
+      }
+
+      if (!q) return true;
+      const title = String(item.title || '').toLowerCase();
+      const vid = String(item.videoId || '').toLowerCase();
+      const ch = String(item.channelFolder || '').toLowerCase();
+      return title.includes(q) || vid.includes(q) || ch.includes(q);
+    });
 
     if (sort === 'name') {
       filtered.sort((a, b) =>
@@ -129,6 +228,15 @@ const CloudLibrary = (() => {
         const sa = Number.isFinite(Number(a.size)) ? Number(a.size) : -1;
         const sb = Number.isFinite(Number(b.size)) ? Number(b.size) : -1;
         if (sb !== sa) return sb - sa;
+        return timeMs(b.modifiedAt) - timeMs(a.modifiedAt);
+      });
+    } else if (sort === 'duration') {
+      filtered.sort((a, b) => (Number(b.durationSec) || -1) - (Number(a.durationSec) || -1));
+    } else if (sort === 'recent_watched') {
+      filtered.sort((a, b) => {
+        const wa = timeMs(a.playback?.lastWatchedAt);
+        const wb = timeMs(b.playback?.lastWatchedAt);
+        if (wb !== wa) return wb - wa;
         return timeMs(b.modifiedAt) - timeMs(a.modifiedAt);
       });
     } else {
@@ -266,6 +374,8 @@ const CloudLibrary = (() => {
   return {
     SORTS,
     sortLabel,
+    formatDuration,
+    extractChannelFolder,
     formatBytes,
     truncateMiddlePath,
     fallbackTitle,

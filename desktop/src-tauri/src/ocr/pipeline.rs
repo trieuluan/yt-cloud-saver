@@ -877,6 +877,34 @@ where
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_video_ocr_session_local<F>(
+    data_dir: &Path,
+    bin_dir: &Path,
+    config: &AppConfig,
+    local_video: &Path,
+    video_id: &str,
+    tmp_dir: &Path,
+    force_ocr: bool,
+    on_event: &F,
+) -> Result<Option<OcrVideoSession>, String>
+where
+    F: Fn(crate::translate::TranslateEvent),
+{
+    prepare_video_ocr_session_inner(
+        data_dir,
+        bin_dir,
+        config,
+        "",
+        video_id,
+        tmp_dir,
+        force_ocr,
+        on_event,
+        Some(local_video),
+    )
+    .await
+}
+
 async fn prepare_video_ocr_session_inner<F>(
     data_dir: &Path,
     bin_dir: &Path,

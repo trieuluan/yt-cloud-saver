@@ -519,6 +519,22 @@ pub struct Job {
     pub error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default = "default_job_origin")]
+    pub origin: String, // "youtube" | "local"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_source_path: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub upload_to_cloud: bool,
+    #[serde(default)]
+    pub remux_to_mp4: bool,
+}
+
+fn default_job_origin() -> String {
+    "youtube".to_string()
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 fn execution_config(job: &Job, current: &AppConfig) -> AppConfig {
@@ -3376,6 +3392,14 @@ impl JobManager {
         self.inner.lock().await.saved_files.get(video_id).cloned()
     }
 
+    pub async fn update_saved_remote_path(&self, video_id: &str, new_remote_path: String) {
+        let mut state = self.inner.lock().await;
+        if let Some(info) = state.saved_files.get_mut(video_id) {
+            info.remote_path = new_remote_path;
+            self.persist_saved_cache_locked(&state.saved_ids, &state.saved_files, &state.last_synced_at);
+        }
+    }
+
     pub async fn remove_saved_video(&self, video_id: &str) -> Result<(), String> {
         let file_info = self.get_saved_file(video_id).await;
         if let Some(info) = file_info {
@@ -3579,6 +3603,91 @@ impl JobManager {
             error: None,
             created_at: now.clone(),
             updated_at: now,
+            origin: "youtube".to_string(),
+            local_source_path: None,
+            upload_to_cloud: true,
+            remux_to_mp4: false,
+        };
+
+        state.jobs.insert(0, job.clone());
+        self.persist_locked(&state.jobs);
+        drop(state);
+
+        self.pump().await;
+        job
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_local_import(
+        self: &Arc<Self>,
+        source_path: String,
+        video_id: String,
+        title: String,
+        subtitle_mode: SubtitleEmbedMode,
+        remux_to_mp4: bool,
+        upload_to_cloud: bool,
+        target_folder: Option<String>,
+    ) -> Job {
+        let config = load_config(&self.data_dir);
+        let mut state = self.inner.lock().await;
+        if let Some(existing) = state
+            .jobs
+            .iter()
+            .find(|j| j.video_id.as_deref() == Some(video_id.as_str()) && is_active(&j.status))
+        {
+            return existing.clone();
+        }
+        let folder = target_folder
+            .map(|s| s.trim().trim_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Local Imports".to_string());
+        let target_remote = join_remote(&config.rclone_remote, &folder);
+        let now = Utc::now().to_rfc3339();
+        let job = Job {
+            id: Uuid::new_v4().to_string(),
+            kind: "cloud".to_string(),
+            url: format!("local://{video_id}"),
+            video_id: Some(video_id),
+            title,
+            channel_name: folder,
+            channel_id: None,
+            timestamp: 0,
+            quality: "local".to_string(),
+            remote: target_remote,
+            status: "queued".to_string(),
+            progress: 0,
+            stage_text: String::new(),
+            stage_code: Some("queued".to_string()),
+            file_name: None,
+            size_text: None,
+            speed_text: None,
+            phase: None,
+            step: None,
+            subtitle_mode: Some(subtitle_mode),
+            subtitle_decision: None,
+            subtitle_source: None,
+            subtitle_reason: None,
+            detected_audio_lang: None,
+            has_foreign_hardsub: None,
+            config_snapshot: Some(JobConfigSnapshot {
+                subtitle_mode: Some(subtitle_mode),
+                ..JobConfigSnapshot::from(&config)
+            }),
+            phases: None,
+            tracks: None,
+            steps: None,
+            providers: None,
+            phase_progress: 0,
+            phase_total_bytes: None,
+            retrying: false,
+            error_phase: None,
+            error: None,
+            created_at: now.clone(),
+            updated_at: now,
+            origin: "local".to_string(),
+            local_source_path: Some(source_path),
+            upload_to_cloud,
+            remux_to_mp4,
         };
 
         state.jobs.insert(0, job.clone());
@@ -3651,6 +3760,10 @@ impl JobManager {
             error: None,
             created_at: now.clone(),
             updated_at: now,
+            origin: "youtube".to_string(),
+            local_source_path: None,
+            upload_to_cloud: true,
+            remux_to_mp4: false,
         };
 
         state.jobs.insert(0, job.clone());
@@ -4303,9 +4416,43 @@ impl JobManager {
     }
 
     async fn execute_pipeline(&self, job: &Job, job_dir: &Path, config: &AppConfig) -> Result<(), String> {
-        verify_remote_ready(&self.bin_dir, &job.remote).await?;
+        let is_local = job.origin == "local";
+        if !is_local || job.upload_to_cloud {
+            verify_remote_ready(&self.bin_dir, &job.remote).await?;
+        }
         let retained = job.file_name.as_ref().map(|name| job_dir.join(name)).filter(|p| p.is_file());
-        let file_path = match retained { Some(path) => path, None => self.download_video(job, job_dir, &config.cookies_browser).await? };
+        let file_path = match retained {
+            Some(path) => path,
+            None if is_local => {
+                let src_raw = job
+                    .local_source_path
+                    .as_deref()
+                    .ok_or_else(|| "Missing local source path".to_string())?;
+                let vid = job
+                    .video_id
+                    .as_deref()
+                    .ok_or_else(|| "Missing local video ID".to_string())?;
+                self.update_job(
+                    &job.id,
+                    Some("downloading"),
+                    Some(20),
+                    Some(JobStage::Code("preparing")),
+                    None,
+                    None,
+                )
+                .await;
+                crate::local_import::stage_or_remux_local_video(
+                    &self.bin_dir,
+                    Path::new(src_raw),
+                    job_dir,
+                    &job.title,
+                    vid,
+                    job.remux_to_mp4,
+                )
+                .await?
+            }
+            None => self.download_video(job, job_dir, &config.cookies_browser).await?,
+        };
         let early_file_name = file_path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -4370,7 +4517,36 @@ impl JobManager {
                     let mux_res = match &video_id {
                         Some(vid) => {
                             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TranslateEvent>();
-                            let pipeline = translate_video_subtitles(&self.data_dir, &self.bin_dir, config, &job.url, vid, &job.title, |event| { let _ = tx.send(event); });
+                            let pipeline = async {
+                                if is_local {
+                                    crate::translate::translate_video_subtitles_with_local(
+                                        &self.data_dir,
+                                        &self.bin_dir,
+                                        config,
+                                        &file_path,
+                                        vid,
+                                        &job.title,
+                                        false,
+                                        |event| {
+                                            let _ = tx.send(event);
+                                        },
+                                    )
+                                    .await
+                                } else {
+                                    translate_video_subtitles(
+                                        &self.data_dir,
+                                        &self.bin_dir,
+                                        config,
+                                        &job.url,
+                                        vid,
+                                        &job.title,
+                                        |event| {
+                                            let _ = tx.send(event);
+                                        },
+                                    )
+                                    .await
+                                }
+                            };
                             tokio::pin!(pipeline);
                             let result = loop {
                                 tokio::select! {
@@ -4403,6 +4579,19 @@ impl JobManager {
                 entry.subtitle_decision = Some(decision.into()); entry.subtitle_source = source; entry.subtitle_reason = reason;
             }
             self.persist_locked(&state.jobs);
+        }
+
+        if is_local && !job.upload_to_cloud {
+            self.update_job(
+                &job.id,
+                Some("done"),
+                Some(100),
+                Some(JobStage::Code("done")),
+                Some(early_file_name),
+                None,
+            )
+            .await;
+            return Ok(());
         }
 
         let upload_step = if mode == SubtitleEmbedMode::Skip { "2/2" } else { "3/3" };
@@ -5020,6 +5209,10 @@ mod library_tests {
             error: None,
             created_at: "2026-12-01T00:00:00Z".to_string(),
             updated_at: "2026-12-01T00:00:00Z".to_string(),
+            origin: "youtube".to_string(),
+            local_source_path: None,
+            upload_to_cloud: true,
+            remux_to_mp4: false,
         }
     }
 

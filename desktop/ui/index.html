@@ -6,7 +6,7 @@
     <title>YT Cloud Saver</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
-  <body>
+  <body data-window-mode="widescreen">
     <div class="app-shell">
       <header class="header">
         <div class="brand">
@@ -19,7 +19,10 @@
             </div>
           </div>
         </div>
-        <button id="sysBtn" class="pill-btn" type="button">Công cụ: Đang kiểm tra… ▾</button>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button id="windowModeBtn" class="pill-btn" type="button" title="Chuyển giữa chế độ Rộng (1240×800) và Thu gọn (500×680)">◧ Chế độ thu gọn</button>
+          <button id="sysBtn" class="pill-btn" type="button">Công cụ: Đang kiểm tra… ▾</button>
+        </div>
       </header>
 
       <div id="sysDrawer" class="sys-drawer hidden">
@@ -38,16 +41,76 @@
         <button id="installUpdateBtn" class="btn-primary btn-xs" type="button">Cập nhật &amp; Khởi động lại</button>
       </div>
 
-      <nav class="tabs">
-        <button id="tabActivity" class="tab active" type="button">Hoạt động</button>
-        <button id="tabSettings" class="tab" type="button">Cloud &amp; Cài đặt</button>
-        <button id="tabAi" class="tab" type="button">AI &amp; Dịch sub</button>
-      </nav>
+      <div class="workspace-body">
+        <aside id="appSidebar" class="sidebar" aria-label="Điều hướng chính">
+          <div class="sidebar-top">
+            <div class="nav-group">
+              <div class="nav-group-label">Không gian Media</div>
+              <button id="navGallery" class="nav-btn active" type="button" data-nav-tab="gallery">
+                <span class="nav-btn-left"><span>🖼 Thư viện Cloud</span></span>
+                <span id="navGalleryCount" class="nav-count">0</span>
+              </button>
+              <button id="navSeries" class="nav-btn" type="button" data-nav-tab="series">
+                <span class="nav-btn-left"><span>🎬 Series &amp; Kênh</span></span>
+                <span id="navSeriesCount" class="nav-count">0</span>
+              </button>
+              <button id="navPlayer" class="nav-btn" type="button" data-nav-tab="player">
+                <span class="nav-btn-left"><span>▶ Trình phát Theater</span></span>
+              </button>
+              <button id="navImport" class="nav-btn" type="button" data-nav-tab="import">
+                <span class="nav-btn-left"><span>📥 Nhập Video Máy</span></span>
+              </button>
+            </div>
+            <div class="nav-group">
+              <div class="nav-group-label">Xử lý &amp; Hệ thống</div>
+              <button id="navActivity" class="nav-btn" type="button" data-nav-tab="activity">
+                <span class="nav-btn-left"><span>⚡ Hàng chờ &amp; Phụ đề</span></span>
+              </button>
+              <button id="navSettings" class="nav-btn" type="button" data-nav-tab="settings">
+                <span class="nav-btn-left"><span>☁ Cloud &amp; Cài đặt</span></span>
+              </button>
+              <button id="navAi" class="nav-btn" type="button" data-nav-tab="ai">
+                <span class="nav-btn-left"><span>✨ AI &amp; Dịch sub</span></span>
+              </button>
+            </div>
+          </div>
+          <div class="sidebar-foot">
+            <div class="drive-quota-card">
+              <div class="quota-head">
+                <span>Google Drive</span>
+                <span id="sidebarDriveStatus" style="color:#4ade80">● Sẵn sàng</span>
+              </div>
+              <div id="sidebarDriveMeta" class="quota-meta">
+                <span>—</span>
+              </div>
+            </div>
+          </div>
+        </aside>
 
-      <div id="toast" class="toast hidden"></div>
+        <div class="main-col">
+          <nav class="tabs">
+            <button id="tabGallery" class="tab" type="button">Thư viện</button>
+            <button id="tabActivity" class="tab active" type="button">Hoạt động</button>
+            <button id="tabSettings" class="tab" type="button">Cloud &amp; Cài đặt</button>
+            <button id="tabAi" class="tab" type="button">AI &amp; Dịch sub</button>
+          </nav>
 
-      <!-- ACTIVITY VIEW -->
-      <section id="viewActivity" class="view">
+          <div id="toast" class="toast hidden"></div>
+
+          <!-- GALLERY VIEW (P2) -->
+          <section id="viewGallery" class="view hidden"></section>
+
+          <!-- SERIES & CHANNEL VIEW (P3) -->
+          <section id="viewSeries" class="view hidden"></section>
+
+          <!-- IN-APP THEATER PLAYER VIEW (P2) -->
+          <section id="viewPlayer" class="view hidden"></section>
+
+          <!-- LOCAL VIDEO IMPORT VIEW (P4) -->
+          <section id="viewImport" class="view hidden"></section>
+
+          <!-- ACTIVITY VIEW -->
+          <section id="viewActivity" class="view">
         <div id="setupBanner" class="setup-banner hidden">
           <div>
             <div class="banner-title">Kết nối Google Drive để bắt đầu</div>
@@ -649,6 +712,8 @@
 
         <div id="aiSettingsMsg" class="save-indicator"></div>
       </section>
+        </div>
+      </div>
 
       <footer class="footer">
         <span>Đóng cửa sổ để tiếp tục chạy ở Menu Bar</span>
@@ -721,6 +786,11 @@
     <script src="ocr-review.js"></script>
     <script src="translate-queue.js"></script>
     <script src="cloud-library.js"></script>
+    <script src="series-grouping.js"></script>
+    <script src="theater-player.js"></script>
+    <script src="gallery-view.js"></script>
+    <script src="series-view.js"></script>
+    <script src="local-import.js"></script>
     <script src="tooltip.js"></script>
     <script src="app.js"></script>
   </body>

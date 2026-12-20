@@ -1,4 +1,6 @@
-const { invoke } = window.__TAURI__.core;
+const invoke = window.__TAURI__?.core?.invoke
+  ? (...args) => window.__TAURI__.core.invoke(...args)
+  : async () => null;
 
 document.addEventListener('click', (event) => {
   const link = event.target.closest('a[target="_blank"]');
@@ -17,6 +19,17 @@ const tabAi = document.getElementById('tabAi');
 const viewActivity = document.getElementById('viewActivity');
 const viewSettings = document.getElementById('viewSettings');
 const viewAi = document.getElementById('viewAi');
+const viewGallery = document.getElementById('viewGallery');
+const viewSeries = document.getElementById('viewSeries');
+const viewPlayer = document.getElementById('viewPlayer');
+const viewImport = document.getElementById('viewImport');
+const tabGallery = document.getElementById('tabGallery');
+const windowModeBtn = document.getElementById('windowModeBtn');
+
+let latestLibraryMeta = { series: {}, videos: {}, playback: {}, dismissedSuggestions: [] };
+let latestPlayerPrefs = {};
+let latestWindowMode = 'widescreen';
+let currentMainTab = 'gallery';
 
 const setupBanner = document.getElementById('setupBanner');
 const bannerConnectBtn = document.getElementById('bannerConnectBtn');
@@ -742,13 +755,28 @@ let aiProfiles = {
 const aiModelLists = { gemini: [], openai: [], ollama: [] };
 
 function switchTab(tab) {
+  currentMainTab = tab;
+  if (viewGallery) viewGallery.classList.toggle('hidden', tab !== 'gallery');
+  if (viewSeries) viewSeries.classList.toggle('hidden', tab !== 'series');
+  if (viewPlayer) viewPlayer.classList.toggle('hidden', tab !== 'player');
+  if (viewImport) viewImport.classList.toggle('hidden', tab !== 'import');
   viewActivity.classList.toggle('hidden', tab !== 'activity');
   viewSettings.classList.toggle('hidden', tab !== 'settings');
   viewAi.classList.toggle('hidden', tab !== 'ai');
+
+  if (tabGallery) tabGallery.classList.toggle('active', tab === 'gallery');
   tabActivity.classList.toggle('active', tab === 'activity');
   tabSettings.classList.toggle('active', tab === 'settings');
   tabAi.classList.toggle('active', tab === 'ai');
+
+  document.querySelectorAll('.sidebar .nav-btn[data-nav-tab]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-nav-tab') === tab);
+  });
+
   if (tab === 'settings') refreshBackupStats();
+  if (tab === 'gallery' && typeof renderMediaWorkspaces === 'function') renderMediaWorkspaces();
+  if (tab === 'series' && typeof renderMediaWorkspaces === 'function') renderMediaWorkspaces();
+  if (tab === 'import' && localImportCtrl) localImportCtrl.render();
 }
 
 let pendingBackupSettingsAction = null;
@@ -2596,6 +2624,7 @@ async function handleConnectDrive(triggerBtn) {
 async function loadState() {
   try {
     const data = await invoke('get_dashboard_state');
+    if (!data) return;
     if (data.appVersion && appVersionBadge) {
       appVersionBadge.textContent = `v${data.appVersion}`;
     }
@@ -2620,6 +2649,14 @@ async function loadState() {
       latestMaxSubtitleBackups = Number(data.config.maxSubtitleBackups ?? 3) || 3;
       syncBackupLimitSegment(latestMaxSubtitleBackups);
       defaultSubtitleMode = data.config.subtitleMode === 'always' ? 'always' : 'skip';
+      if (data.config.playerPrefs) latestPlayerPrefs = data.config.playerPrefs;
+      if (data.config.windowMode) {
+        const nextMode = data.config.windowMode === 'compact' ? 'compact' : 'widescreen';
+        if (nextMode !== latestWindowMode) {
+          latestWindowMode = nextMode;
+          applyWindowModeUi(latestWindowMode);
+        }
+      }
       if (quickSubtitleModeSelect && !quickSubOverridden && document.activeElement !== quickSubtitleModeSelect) {
         quickSubtitleModeSelect.value = defaultSubtitleMode;
       }
@@ -3973,6 +4010,188 @@ if (window.__TAURI__?.event?.listen) {
 setTimeout(() => runUpdateCheck(true), 3500);
 
 if (typeof AppTooltip !== 'undefined') AppTooltip.init();
+
+function applyWindowModeUi(mode) {
+  document.body.setAttribute('data-window-mode', mode);
+  if (windowModeBtn) {
+    windowModeBtn.textContent = mode === 'compact' ? '⤢ Mở rộng Gallery' : '◧ Chế độ thu gọn';
+  }
+  if (mode === 'compact' && ['gallery', 'series', 'player', 'import'].includes(currentMainTab)) {
+    switchTab('activity');
+  }
+}
+
+function getMergedGalleryItems() {
+  return CloudLibrary.mergeLibraryItems(latestLibraryItems, {
+    translations: latestTranslations,
+    localDownloads: latestLocalDownloads,
+    libraryMeta: latestLibraryMeta,
+    remoteRoot: remoteInput?.value || '',
+  });
+}
+
+function findSeriesForVideo(videoId) {
+  const all = Object.values(latestLibraryMeta?.series || {});
+  return all.find((s) => s && !s.deleted && (s.episodes || []).some((ep) => ep.videoId === videoId)) || null;
+}
+
+const theaterCtrl = viewPlayer && typeof TheaterPlayer !== 'undefined'
+  ? TheaterPlayer.createController({
+      container: viewPlayer,
+      getServerBase: () => `http://${latestServerHost}:${latestServerPort}`,
+      invokeCmd: (cmd, args) => invoke(cmd, args),
+      getPlayerPrefs: () => latestPlayerPrefs,
+      onSavePrefs: (patch) => {
+        latestPlayerPrefs = { ...latestPlayerPrefs, ...patch };
+        invoke('save_app_config', { patch: { playerPrefs: latestPlayerPrefs } }).catch(() => {});
+      },
+      onProgressSaved: (videoId, prog) => {
+        if (!latestLibraryMeta.playback) latestLibraryMeta.playback = {};
+        latestLibraryMeta.playback[videoId] = prog;
+      },
+      onOpenOcrReview: (fileName) => {
+        switchTab('activity');
+        if (typeof OcrReview !== 'undefined' && OcrReview.open) {
+          OcrReview.open(fileName);
+        }
+      },
+      onBackToGallery: () => switchTab('gallery'),
+      onOpenSeries: (seriesId, nextVideoId) => {
+        const ser = latestLibraryMeta?.series?.[seriesId] || null;
+        if (nextVideoId) {
+          const item = getMergedGalleryItems().find((i) => i.videoId === nextVideoId);
+          if (item) {
+            theaterCtrl.openVideo(item, ser);
+            return;
+          }
+        }
+        if (seriesCtrl) seriesCtrl.selectSeries(seriesId);
+        switchTab('series');
+      },
+      escapeHtml,
+    })
+  : null;
+
+const galleryCtrl = viewGallery && typeof GalleryView !== 'undefined'
+  ? GalleryView.createController({
+      container: viewGallery,
+      getServerBase: () => `http://${latestServerHost}:${latestServerPort}`,
+      onPlayVideo: (item) => {
+        if (!theaterCtrl) return;
+        switchTab('player');
+        theaterCtrl.openVideo(item, findSeriesForVideo(item.videoId));
+      },
+      onDownloadVideo: (videoId) => startCloudDownload(videoId),
+      onRevealLocal: (path) => invoke('reveal_in_finder', { path }).catch(() => {}),
+      onOpenOcrReview: (fileName) => {
+        switchTab('activity');
+        if (typeof OcrReview !== 'undefined' && OcrReview.open) OcrReview.open(fileName);
+      },
+      onOpenTranslate: (item) => {
+        switchTab('activity');
+        if (quickUrlInput) quickUrlInput.value = `https://youtu.be/${item.videoId}`;
+      },
+      onOpenSeries: (seriesId) => {
+        if (seriesCtrl) seriesCtrl.selectSeries(seriesId);
+        switchTab('series');
+      },
+      escapeHtml,
+    })
+  : null;
+
+const seriesCtrl = viewSeries && typeof SeriesView !== 'undefined'
+  ? SeriesView.createController({
+      container: viewSeries,
+      invokeCmd: (cmd, args) => invoke(cmd, args),
+      onPlayEpisode: (videoId, ser) => {
+        const item = getMergedGalleryItems().find((i) => i.videoId === videoId);
+        if (item && theaterCtrl) {
+          switchTab('player');
+          theaterCtrl.openVideo(item, ser);
+        }
+      },
+      onMetaUpdated: (meta) => {
+        latestLibraryMeta = meta;
+        renderMediaWorkspaces();
+      },
+      onToast: (msg) => showToast(msg),
+      escapeHtml,
+    })
+  : null;
+
+const localImportCtrl = viewImport && typeof LocalImportView !== 'undefined'
+  ? LocalImportView.createController({
+      container: viewImport,
+      invokeCmd: (cmd, args) => invoke(cmd, args),
+      onEnqueued: () => {
+        loadState();
+        switchTab('activity');
+      },
+      onToast: (msg) => showToast(msg),
+      escapeHtml,
+    })
+  : null;
+
+function renderMediaWorkspaces() {
+  const merged = getMergedGalleryItems();
+  const activeSeriesCount = Object.values(latestLibraryMeta?.series || {}).filter((s) => s && !s.deleted).length;
+  const gCountEl = document.getElementById('navGalleryCount');
+  const sCountEl = document.getElementById('navSeriesCount');
+  const dMetaEl = document.getElementById('sidebarDriveMeta');
+  if (gCountEl) gCountEl.textContent = String(merged.length);
+  if (sCountEl) sCountEl.textContent = String(activeSeriesCount);
+  if (dMetaEl) {
+    const localCnt = merged.filter((i) => i.localPath).length;
+    dMetaEl.innerHTML = `<span>${merged.length} video</span><span>${localCnt} trên máy</span>`;
+  }
+  if (currentMainTab === 'gallery' && galleryCtrl) galleryCtrl.render(merged);
+  if (currentMainTab === 'series' && seriesCtrl) seriesCtrl.render(merged, latestLibraryMeta);
+}
+
+async function refreshLibraryMeta() {
+  try {
+    const meta = await invoke('get_library_meta');
+    if (meta) {
+      latestLibraryMeta = meta;
+      renderMediaWorkspaces();
+    }
+  } catch {}
+}
+
+document.querySelectorAll('.sidebar .nav-btn[data-nav-tab]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    switchTab(btn.getAttribute('data-nav-tab'));
+  });
+});
+
+if (tabGallery) {
+  tabGallery.addEventListener('click', () => switchTab('gallery'));
+}
+
+if (windowModeBtn) {
+  windowModeBtn.addEventListener('click', async () => {
+    const next = latestWindowMode === 'compact' ? 'widescreen' : 'compact';
+    try {
+      latestWindowMode = await invoke('set_window_mode', { mode: next });
+      applyWindowModeUi(latestWindowMode);
+    } catch {}
+  });
+}
+
+if (window.__TAURI__?.event?.listen && localImportCtrl) {
+  window.__TAURI__.event.listen('tauri://drag-drop', (event) => {
+    const paths = event?.payload?.paths;
+    if (Array.isArray(paths) && paths.length > 0) {
+      switchTab('import');
+      localImportCtrl.handleDroppedPaths(paths);
+    }
+  });
+}
+
+applyWindowModeUi(latestWindowMode);
+switchTab('gallery');
+refreshLibraryMeta();
+setInterval(refreshLibraryMeta, 4000);
 
 loadState();
 setInterval(loadState, 2000);

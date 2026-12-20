@@ -73,6 +73,67 @@ pub enum SubtitleEmbedMode {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PlayerPrefs {
+    #[serde(default = "default_player_sub_mode")]
+    pub sub_mode: String,
+    #[serde(default = "default_player_font_size")]
+    pub font_size: u8,
+    #[serde(default)]
+    pub dub_enabled: bool,
+    #[serde(default = "default_player_dub_voice")]
+    pub dub_voice: String,
+    #[serde(default)]
+    pub multi_voice: bool,
+    #[serde(default = "default_player_dub_speed")]
+    pub dub_speed: f32,
+    #[serde(default = "default_player_dub_volume")]
+    pub dub_volume: f32,
+    #[serde(default = "default_player_hardsub_cover")]
+    pub hardsub_cover: String,
+    #[serde(default = "default_true")]
+    pub show_signs: bool,
+}
+
+fn default_player_sub_mode() -> String {
+    "bilingual".to_string()
+}
+fn default_player_font_size() -> u8 {
+    18
+}
+fn default_player_dub_voice() -> String {
+    "vi-VN-HoaiMyNeural".to_string()
+}
+fn default_player_dub_speed() -> f32 {
+    1.0
+}
+fn default_player_dub_volume() -> f32 {
+    0.15
+}
+fn default_player_hardsub_cover() -> String {
+    "blur".to_string()
+}
+fn default_window_mode() -> String {
+    "widescreen".to_string()
+}
+
+impl Default for PlayerPrefs {
+    fn default() -> Self {
+        Self {
+            sub_mode: default_player_sub_mode(),
+            font_size: default_player_font_size(),
+            dub_enabled: false,
+            dub_voice: default_player_dub_voice(),
+            multi_voice: false,
+            dub_speed: default_player_dub_speed(),
+            dub_volume: default_player_dub_volume(),
+            hardsub_cover: default_player_hardsub_cover(),
+            show_signs: true,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     #[serde(default)]
     pub config_version: u32,
@@ -164,6 +225,12 @@ pub struct AppConfig {
     /// Rolling `.bak` snapshots kept per subtitle file (1, 3 or 5). See `normalize_max_subtitle_backups`.
     #[serde(default = "default_max_subtitle_backups")]
     pub max_subtitle_backups: u8,
+    /// Desktop window layout mode: `"widescreen"` (1240x800) or `"compact"` (500x680).
+    #[serde(default = "default_window_mode")]
+    pub window_mode: String,
+    /// In-App Theater Player preferences.
+    #[serde(default)]
+    pub player_prefs: PlayerPrefs,
 }
 
 pub const DEFAULT_MAX_SUBTITLE_BACKUPS: u8 = 3;
@@ -284,6 +351,8 @@ impl Default for AppConfig {
             temp_dir,
             download_dir: String::new(),
             max_subtitle_backups: DEFAULT_MAX_SUBTITLE_BACKUPS,
+            window_mode: default_window_mode(),
+            player_prefs: PlayerPrefs::default(),
         }
     }
 }
@@ -332,6 +401,8 @@ pub struct ConfigPatch {
     pub max_concurrent: Option<usize>,
     pub keep_local: Option<bool>,
     pub max_subtitle_backups: Option<u8>,
+    pub window_mode: Option<String>,
+    pub player_prefs: Option<PlayerPrefs>,
 }
 
 fn config_path(data_dir: &Path) -> PathBuf {
@@ -735,6 +806,16 @@ pub fn save_config(data_dir: &Path, patch: ConfigPatch) -> Result<AppConfig, Str
     }
     if let Some(max) = patch.max_subtitle_backups {
         cfg.max_subtitle_backups = normalize_max_subtitle_backups(max);
+    }
+    if let Some(wm) = patch.window_mode {
+        cfg.window_mode = if wm.trim() == "compact" {
+            "compact".to_string()
+        } else {
+            "widescreen".to_string()
+        };
+    }
+    if let Some(pp) = patch.player_prefs {
+        cfg.player_prefs = pp;
     }
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     write_config_atomic(&config_path(data_dir), &json)?;

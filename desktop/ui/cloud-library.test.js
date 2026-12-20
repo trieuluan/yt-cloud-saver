@@ -115,3 +115,53 @@ test('paginate, truncateMiddlePath, classifySyncError, syncStepText, computeSync
   assert.equal(diff.removed, 1);
   assert.equal(diff.text, '+3 mới · 1 đã xoá trên Drive');
 });
+
+test('P2-P4: extractChannelFolder, formatDuration, libraryMeta merge, filter chips, and duration/recent sort', () => {
+  assert.equal(
+    CloudLibrary.extractChannelFolder('gdrive:YouTube Saved/Bilibili/Ep1 [abc].mp4', 'gdrive:YouTube Saved'),
+    'Bilibili',
+  );
+  assert.equal(
+    CloudLibrary.extractChannelFolder('gdrive:YouTube Saved/Direct [abc].mp4', 'gdrive:YouTube Saved'),
+    null,
+  );
+  assert.equal(CloudLibrary.formatDuration(1452), '24:12');
+  assert.equal(CloudLibrary.formatDuration(3665), '1:01:05');
+
+  const merged = CloudLibrary.mergeLibraryItems(
+    [
+      { videoId: 'yt1', title: 'Ep 1', remotePath: 'gdrive:YT/ChanA/Ep1 [yt1].mp4', size: 100 },
+    ],
+    {
+      remoteRoot: 'gdrive:YT',
+      libraryMeta: {
+        videos: {
+          loc_1234567890: {
+            origin: 'local',
+            localSourcePath: '/tmp/movie.mkv',
+            durationSec: 3200,
+            customTitle: 'Local Movie',
+            updatedAt: '2026-12-20T12:00:00Z',
+          },
+        },
+        playback: {
+          yt1: { positionSec: 200, durationSec: 1000, completed: false, lastWatchedAt: '2026-12-20T13:00:00Z' },
+        },
+        series: {},
+      },
+    },
+  );
+  assert.equal(merged.length, 2);
+  assert.deepEqual(
+    CloudLibrary.filterAndSort(merged, { filter: 'progress' }).map((i) => i.videoId),
+    ['yt1'],
+  );
+  assert.deepEqual(
+    CloudLibrary.filterAndSort(merged, { filter: 'imported' }).map((i) => i.videoId),
+    ['loc_1234567890'],
+  );
+  assert.deepEqual(
+    CloudLibrary.filterAndSort(merged, { sort: 'duration' }).map((i) => i.videoId),
+    ['loc_1234567890', 'yt1'],
+  );
+});

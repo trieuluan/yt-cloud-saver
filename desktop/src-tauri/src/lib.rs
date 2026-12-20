@@ -1,7 +1,11 @@
 mod config;
 mod diarize;
 mod download;
+mod drive_organize;
 mod jobs;
+mod library_meta;
+mod local_import;
+mod media_probe;
 mod ocr;
 mod rclone_stream;
 mod secrets;
@@ -15,6 +19,7 @@ mod yamnet;
 
 use config::{load_config, save_config, AppConfig, ConfigPatch, SubtitleEmbedMode};
 use jobs::{build_cloud_library, CloudLibraryItem, EnqueueRequest, Job, JobManager, SavedIdsCache};
+use library_meta::{LibraryMeta, LibraryMetaManager, PlaybackProgress, SeriesInput, VideoMetaEntry};
 use rclone_stream::RcloneServeManager;
 use serde::Serialize;
 use server::{is_valid_youtube_url, start_server, ServerState};
@@ -48,6 +53,7 @@ pub struct AppState {
     pub bin_dir: PathBuf,
     pub jobs: Arc<JobManager>,
     pub rclone_serve: Arc<RcloneServeManager>,
+    pub library_meta: Arc<LibraryMetaManager>,
 }
 
 #[derive(Serialize)]
@@ -69,6 +75,317 @@ pub struct DashboardState {
     pub secrets_backend: String,
     /// One-shot migration notice: N keys moved into the secrets store at startup.
     pub migrated_keys: Option<usize>,
+}
+
+#[tauri::command]
+async fn set_window_mode(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<String, String> {
+    let clean = if mode.trim() == "compact" {
+        "compact".to_string()
+    } else {
+        "widescreen".to_string()
+    };
+    let patch = ConfigPatch {
+        download_dir: None,
+        rclone_remote: None,
+        group_by_channel: None,
+        quality: None,
+        cookies_browser: None,
+        ai_provider: None,
+        ai_base_url: None,
+        ai_api_key: None,
+        ai_model: None,
+        ai_profiles: None,
+        gemini_thinking_budget: None,
+        target_lang: None,
+        use_whisper_fallback: None,
+        whisper_model: None,
+        whisper_language: None,
+        whisper_mode: None,
+        whisper_cloud_provider: None,
+        whisper_cloud_base_url: None,
+        whisper_cloud_api_key: None,
+        whisper_cloud_model: None,
+        prefer_whisper_over_auto_cc: None,
+        ocr_mode: None,
+        ocr_region: None,
+        ocr_suggestions: None,
+        ocr_translate_signs: None,
+        prefer_ocr_over_auto_cc: None,
+        ocr_gap_fill_whisper: None,
+        skip_music_whisper: None,
+        yamnet_sensitivity: None,
+        use_speaker_diarization: None,
+        embed_subtitles: None,
+        subtitle_mode: None,
+        ask_subtitle_mode: None,
+        tts_mode: None,
+        vieneu_model: None,
+        vieneu_voice: None,
+        vieneu_ref_audio: None,
+        custom_voices: None,
+        max_concurrent: None,
+        keep_local: None,
+        max_subtitle_backups: None,
+        window_mode: Some(clean.clone()),
+        player_prefs: None,
+    };
+    let _ = save_config(&state.data_dir, patch)?;
+    if let Some(win) = app.get_webview_window("main") {
+        let (w, h) = if clean == "compact" { (500.0, 680.0) } else { (1240.0, 800.0) };
+        let _ = win.set_size(tauri::LogicalSize::new(w, h));
+    }
+    Ok(clean)
+}
+
+#[tauri::command]
+async fn get_library_meta(state: State<'_, AppState>) -> Result<LibraryMeta, String> {
+    Ok(state.library_meta.snapshot().await)
+}
+
+#[tauri::command]
+async fn save_playback_progress(
+    state: State<'_, AppState>,
+    video_id: String,
+    position_sec: f64,
+    duration_sec: f64,
+) -> Result<PlaybackProgress, String> {
+    state
+        .library_meta
+        .save_playback_progress(&video_id, position_sec, duration_sec)
+        .await
+}
+
+#[tauri::command]
+async fn update_video_meta(
+    state: State<'_, AppState>,
+    video_id: String,
+    custom_title: Option<String>,
+    channel_override: Option<String>,
+) -> Result<VideoMetaEntry, String> {
+    state
+        .library_meta
+        .upsert_video_meta(
+            &video_id,
+            "",
+            None,
+            None,
+            None,
+            None,
+            custom_title,
+            channel_override,
+        )
+        .await
+}
+
+#[tauri::command]
+async fn upsert_series(state: State<'_, AppState>, series: SeriesInput) -> Result<LibraryMeta, String> {
+    state.library_meta.upsert_series(series).await
+}
+
+#[tauri::command]
+async fn delete_series(state: State<'_, AppState>, series_id: String) -> Result<LibraryMeta, String> {
+    state.library_meta.delete_series(&series_id).await
+}
+
+#[tauri::command]
+async fn reorder_series_episodes(
+    state: State<'_, AppState>,
+    series_id: String,
+    episode_ids: Vec<String>,
+) -> Result<LibraryMeta, String> {
+    state
+        .library_meta
+        .reorder_series_episodes(&series_id, episode_ids)
+        .await
+}
+
+#[tauri::command]
+async fn dismiss_series_suggestion(state: State<'_, AppState>, signature: String) -> Result<(), String> {
+    state.library_meta.dismiss_suggestion(&signature).await
+}
+
+#[tauri::command]
+async fn sync_library_meta(state: State<'_, AppState>) -> Result<LibraryMeta, String> {
+    let cfg = load_config(&state.data_dir);
+    library_meta::sync_library_meta_cloud(
+        &state.data_dir,
+        &state.bin_dir,
+        &cfg.rclone_remote,
+        &state.library_meta,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn preview_drive_reorg(
+    state: State<'_, AppState>,
+    requests: Vec<drive_organize::DriveMoveRequest>,
+) -> Result<Vec<drive_organize::DriveMovePreview>, String> {
+    let cfg = load_config(&state.data_dir);
+    drive_organize::preview_drive_reorg(&state.jobs, &cfg.rclone_remote, requests).await
+}
+
+#[tauri::command]
+async fn execute_drive_reorg(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    moves: Vec<drive_organize::DriveMovePreview>,
+) -> Result<drive_organize::DriveReorgReport, String> {
+    let cfg = load_config(&state.data_dir);
+    drive_organize::execute_drive_reorg(
+        &state.bin_dir,
+        &cfg.rclone_remote,
+        &state.jobs,
+        &state.rclone_serve,
+        moves,
+        |prog| {
+            let _ = app.emit("drive-reorg-progress", prog);
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn pick_local_video_files(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<local_import::LocalVideoProbe>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = app
+        .dialog()
+        .file()
+        .add_filter("Video files", &["mp4", "mkv", "mov", "webm", "m4v"])
+        .blocking_pick_files();
+    let Some(files) = picked else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for fp in files {
+        if let Ok(path) = fp.into_path() {
+            if let Ok(probed) =
+                local_import::probe_local_video_file(&state.bin_dir, &path.to_string_lossy()).await
+            {
+                out.push(probed);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn probe_dropped_video_files(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<Vec<local_import::LocalVideoProbe>, String> {
+    let mut out = Vec::new();
+    for p in paths {
+        if let Ok(probed) = local_import::probe_local_video_file(&state.bin_dir, &p).await {
+            out.push(probed);
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn enqueue_local_imports(
+    state: State<'_, AppState>,
+    items: Vec<local_import::LocalImportRequest>,
+) -> Result<Vec<Job>, String> {
+    let mut queued = Vec::new();
+    for req in items {
+        let probed = local_import::probe_local_video_file(&state.bin_dir, &req.path).await?;
+        let title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&probed.title)
+            .to_string();
+        let sub_mode = match req.subtitle_mode.as_deref() {
+            Some("skip") => SubtitleEmbedMode::Skip,
+            _ => SubtitleEmbedMode::Always,
+        };
+        let remux = req.remux_to_mp4.unwrap_or(probed.needs_remux);
+        let upload = req.upload_to_cloud.unwrap_or(true);
+
+        let _ = state
+            .library_meta
+            .upsert_video_meta(
+                &probed.video_id,
+                "local",
+                Some(probed.path.clone()),
+                Some(probed.probe.duration_sec),
+                probed.probe.width,
+                probed.probe.height,
+                Some(title.clone()),
+                req.target_folder.clone(),
+            )
+            .await;
+
+        let _ = media_probe::ensure_video_thumbnail(
+            &state.data_dir,
+            &state.bin_dir,
+            &probed.video_id,
+            Some(std::path::Path::new(&probed.path)),
+            None,
+        )
+        .await;
+
+        if let Some(series_title) = req
+            .series_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let meta = state.library_meta.snapshot().await;
+            let existing = req
+                .series_id
+                .as_deref()
+                .and_then(|sid| meta.series.get(sid).cloned());
+            let mut episodes = existing
+                .as_ref()
+                .map(|s| s.episodes.clone())
+                .unwrap_or_default();
+            if !episodes.iter().any(|e| e.video_id == probed.video_id) {
+                let next_ep = (episodes.len() + 1) as u32;
+                episodes.push(library_meta::SeriesEpisode {
+                    video_id: probed.video_id.clone(),
+                    episode_number: next_ep,
+                    custom_title: Some(title.clone()),
+                });
+            }
+            let _ = state
+                .library_meta
+                .upsert_series(SeriesInput {
+                    id: existing.map(|s| s.id),
+                    title: series_title.to_string(),
+                    cover_video_id: Some(probed.video_id.clone()),
+                    channel_folder: req.target_folder.clone(),
+                    auto_next: Some(true),
+                    episodes,
+                })
+                .await;
+        }
+
+        let job = state
+            .jobs
+            .enqueue_local_import(
+                probed.path,
+                probed.video_id,
+                title,
+                sub_mode,
+                remux,
+                upload,
+                req.target_folder,
+            )
+            .await;
+        queued.push(job);
+    }
+    Ok(queued)
 }
 
 #[tauri::command]
@@ -892,10 +1209,31 @@ pub fn run() {
 
             let jobs = JobManager::new(data_dir.clone(), bin_dir.clone());
             let rclone_serve = Arc::new(RcloneServeManager::new());
+            let library_meta = Arc::new(LibraryMetaManager::new(data_dir.clone()));
+
+            {
+                let cfg = load_config(&data_dir);
+                if cfg.window_mode == "compact" {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.set_size(tauri::LogicalSize::new(500.0, 680.0));
+                    }
+                }
+            }
 
             let jobs_for_sync = Arc::clone(&jobs);
+            let meta_for_sync = Arc::clone(&library_meta);
+            let data_for_sync = data_dir.clone();
+            let bin_for_sync = bin_dir.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = jobs_for_sync.sync_from_cloud(|_, _| {}).await;
+                let cfg = load_config(&data_for_sync);
+                let _ = library_meta::sync_library_meta_cloud(
+                    &data_for_sync,
+                    &bin_for_sync,
+                    &cfg.rclone_remote,
+                    &meta_for_sync,
+                )
+                .await;
             });
 
             let server_state = ServerState {
@@ -903,6 +1241,7 @@ pub fn run() {
                 bin_dir: bin_dir.clone(),
                 jobs: Arc::clone(&jobs),
                 rclone_serve: Arc::clone(&rclone_serve),
+                library_meta: Arc::clone(&library_meta),
                 app_handle: app.handle().clone(),
             };
             tauri::async_runtime::spawn(async move {
@@ -914,6 +1253,7 @@ pub fn run() {
                 bin_dir,
                 jobs,
                 rclone_serve,
+                library_meta,
             });
 
             let show_i = MenuItem::with_id(app, "show", "Open YT Cloud Saver", true, None::<&str>)?;
@@ -964,6 +1304,20 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_dashboard_state,
+            set_window_mode,
+            get_library_meta,
+            save_playback_progress,
+            update_video_meta,
+            upsert_series,
+            delete_series,
+            reorder_series_episodes,
+            dismiss_series_suggestion,
+            sync_library_meta,
+            preview_drive_reorg,
+            execute_drive_reorg,
+            pick_local_video_files,
+            probe_dropped_video_files,
+            enqueue_local_imports,
             save_app_config,
             delete_api_key,
             connect_gdrive,

@@ -1,11 +1,12 @@
 use crate::config::{load_config, save_config, ConfigPatch};
 use crate::jobs::{EnqueueRequest, JobManager};
+use crate::library_meta::LibraryMetaManager;
 use crate::rclone_stream::RcloneServeManager;
 use crate::tools::{check_tools, create_remote_dir, list_remote_dirs, list_remotes};
 use crate::translate::load_cached_subtitles;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -13,6 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use url::Url;
 
@@ -61,6 +63,7 @@ fn cors_layer() -> CorsLayer {
             header::RANGE,
             header::ACCEPT,
         ])
+        .expose_headers([HeaderName::from_static("x-ytcs-stream-source")])
 }
 
 #[derive(Clone)]
@@ -69,6 +72,7 @@ pub struct ServerState {
     pub bin_dir: PathBuf,
     pub jobs: Arc<JobManager>,
     pub rclone_serve: Arc<RcloneServeManager>,
+    pub library_meta: Arc<LibraryMetaManager>,
     pub app_handle: tauri::AppHandle,
 }
 
@@ -326,11 +330,144 @@ fn split_remote_and_rel(remote_path: &str) -> Option<(&str, &str)> {
     Some((root, rel))
 }
 
+async fn resolve_local_video_path(st: &ServerState, video_id: &str) -> Option<PathBuf> {
+    let meta = st.library_meta.snapshot().await;
+    if let Some(entry) = meta.videos.get(video_id) {
+        if let Some(ref lp) = entry.local_source_path {
+            let p = PathBuf::from(lp);
+            if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(file_info) = st.jobs.get_saved_file(video_id).await {
+        let cfg = load_config(&st.data_dir);
+        let dir = crate::download::resolve_dest_dir(None, &cfg.download_dir);
+        if let Some(name) = crate::download::local_file_name(&file_info.remote_path) {
+            let candidate = dir.join(name);
+            if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn content_type_for_video(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("mov") => "video/quicktime",
+        _ => "video/mp4",
+    }
+}
+
+fn parse_byte_range(range_hdr: &str, total_len: u64) -> Option<(u64, u64)> {
+    let spec = range_hdr.trim().strip_prefix("bytes=")?;
+    let (start_s, end_s) = spec.split_once('-')?;
+    if total_len == 0 {
+        return None;
+    }
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+    let start: u64 = start_s.parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_s.is_empty() {
+        total_len - 1
+    } else {
+        end_s.parse::<u64>().ok()?.min(total_len - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+async fn serve_local_file_range(path: &std::path::Path, headers: &HeaderMap) -> Response {
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(f) => f,
+        Err(e) => return (StatusCode::NOT_FOUND, format!("Local file unavailable: {e}")).into_response(),
+    };
+    let meta = match file.metadata().await {
+        Ok(m) => m,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let total_len = meta.len();
+    let mime = content_type_for_video(path);
+
+    let (status, start, end) = if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        match parse_byte_range(range_val, total_len) {
+            Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+            None => {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
+                    .body(Body::empty())
+                    .unwrap();
+            }
+        }
+    } else {
+        (StatusCode::OK, 0, total_len.saturating_sub(1))
+    };
+
+    if total_len > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let len = if total_len == 0 { 0 } else { end - start + 1 };
+
+    let stream = futures_util::stream::unfold((file, len), |(mut f, rem)| async move {
+        if rem == 0 {
+            return None;
+        }
+        let chunk_sz = (rem as usize).min(64 * 1024);
+        let mut buf = vec![0u8; chunk_sz];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), (f, rem - n as u64)))
+            }
+            Err(e) => Some((Err(e), (f, 0))),
+        }
+    });
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header("X-Ytcs-Stream-Source", "local");
+    if status == StatusCode::PARTIAL_CONTENT {
+        builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}"));
+    }
+
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn stream_video(
     State(st): State<ServerState>,
     Path(video_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    if let Some(local_path) = resolve_local_video_path(&st, &video_id).await {
+        return serve_local_file_range(&local_path, &headers).await;
+    }
+
     let Some(file_info) = st.jobs.get_saved_file(&video_id).await else {
         return (StatusCode::NOT_FOUND, "Saved video not found in cloud cache").into_response();
     };
@@ -365,7 +502,9 @@ async fn stream_video(
     };
 
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::OK);
-    let mut builder = Response::builder().status(status);
+    let mut builder = Response::builder()
+        .status(status)
+        .header("X-Ytcs-Stream-Source", "cloud");
     for hdr in [
         header::CONTENT_TYPE,
         header::CONTENT_LENGTH,
@@ -383,6 +522,66 @@ async fn stream_video(
     builder
         .body(Body::from_stream(upstream.bytes_stream()))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn get_thumb(
+    State(st): State<ServerState>,
+    Path(video_id): Path<String>,
+) -> Response {
+    let local_path = resolve_local_video_path(&st, &video_id).await;
+    let cfg = load_config(&st.data_dir);
+    let loopback_stream = format!("http://{}:{}/stream/{}", cfg.host, cfg.port, video_id);
+    let stream_opt = if local_path.is_none() && st.jobs.get_saved_file(&video_id).await.is_some() {
+        Some(loopback_stream.as_str())
+    } else {
+        None
+    };
+
+    match crate::media_probe::ensure_video_thumbnail(
+        &st.data_dir,
+        &st.bin_dir,
+        &video_id,
+        local_path.as_deref(),
+        stream_opt,
+    )
+    .await
+    {
+        Ok(path) => match tokio::fs::read(&path).await {
+            Ok(bytes) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .header(header::CACHE_CONTROL, "public, max-age=604800")
+                .body(Body::from(bytes))
+                .unwrap(),
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        },
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn get_stream_info(
+    State(st): State<ServerState>,
+    Path(video_id): Path<String>,
+) -> impl IntoResponse {
+    let local_path = resolve_local_video_path(&st, &video_id).await;
+    let meta = st.library_meta.snapshot().await;
+    let duration_sec = meta
+        .videos
+        .get(&video_id)
+        .and_then(|v| v.duration_sec)
+        .or_else(|| meta.playback.get(&video_id).map(|p| p.duration_sec));
+    let source = if local_path.is_some() {
+        "local"
+    } else if st.jobs.get_saved_file(&video_id).await.is_some() {
+        "cloud"
+    } else {
+        "missing"
+    };
+    Json(json!({
+        "source": source,
+        "localPath": local_path.map(|p| p.to_string_lossy().into_owned()),
+        "durationSec": duration_sec,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -576,6 +775,8 @@ pub async fn start_server(state: ServerState) {
         .route("/subtitles/{video_id}", get(get_subtitles))
         .route("/subtitles/{video_id}/cast", post(post_subtitles_cast))
         .route("/stream/{video_id}", get(stream_video))
+        .route("/stream-info/{video_id}", get(get_stream_info))
+        .route("/thumb/{video_id}", get(get_thumb))
         .route("/tts", get(get_tts))
         .route("/tts/prepare", post(post_tts_prepare))
         .route("/vieneu/status", get(get_vieneu_status))
@@ -676,6 +877,31 @@ mod http_api_tests {
 
         let _ = crate::secrets::delete(&dir, "ai/gemini");
         let _ = crate::secrets::delete(&dir, "whisper/cloud");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_file_range_serves_206_and_local_header() {
+        let dir = std::env::temp_dir().join(format!("ytcs_stream_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("sample.mp4");
+        std::fs::write(&video, b"0123456789abcdef").unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=2-5".parse().unwrap());
+        let resp = serve_local_file_range(&video, &headers).await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers().get("x-ytcs-stream-source").unwrap().to_str().unwrap(),
+            "local"
+        );
+        assert_eq!(
+            resp.headers().get(header::CONTENT_RANGE).unwrap().to_str().unwrap(),
+            "bytes 2-5/16"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(bytes.as_ref(), b"2345");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
