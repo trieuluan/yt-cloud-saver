@@ -6716,6 +6716,7 @@ body {
 
 .card-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
@@ -6736,6 +6737,8 @@ body {
   align-items: center;
   gap: 5px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .play-inline-btn:hover {
@@ -6744,9 +6747,7 @@ body {
 }
 
 .card-mini-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
+  display: contents;
 }
 
 .mini-act-btn {
@@ -6759,7 +6760,11 @@ body {
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
+
+.card-foot .play-inline-btn, .card-foot .mini-act-btn { padding-inline: 4px; font-size: 10px; }
 
 .mini-act-btn:hover {
   color: #f1f5f9;
@@ -7687,10 +7692,12 @@ body {
 
 /* YouTube-style Save-to-Playlist Popover */
 .save-pl-popover {
-  position: absolute;
-  right: 8px;
-  top: calc(100% + 6px);
-  width: 282px;
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  box-sizing: border-box;
+  width: min(282px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
   padding: 10px;
   border-radius: 10px;
   background: #141925;
@@ -7703,9 +7710,8 @@ body {
   gap: 8px;
 }
 
-.save-pl-popover.open-up { top: auto; bottom: 42px; transform-origin: bottom right; }
 .spp-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; font-weight: 700; color: #ffffff; padding-bottom: 6px; border-bottom: 1px solid #232b3d; }
-.spp-list { display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; }
+.spp-list { display: flex; flex-direction: column; gap: 4px; max-height: 150px; min-height: 0; overflow-y: auto; }
 .spp-item { padding: 6px 8px; border-radius: 6px; background: #192030; border: 1px solid transparent; display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; font-size: 11.5px; }
 .spp-item:hover { border-color: #33415c; }
 .spp-item.checked { background: #152642; border-color: #2f568f; }

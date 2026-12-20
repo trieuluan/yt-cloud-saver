@@ -1,4 +1,9 @@
 const GalleryView = (() => {
+  const popoverPosition = (rect, bounds, width, height) => ({
+    left: Math.max(12, Math.min(rect.right - bounds.width, width - bounds.width - 12)),
+    top: rect.bottom + 6 + bounds.height <= height - 12
+      ? rect.bottom + 6 : Math.max(12, rect.top - bounds.height - 6),
+  });
   const FILTERS = [
     { id: 'all', label: 'Tất cả' },
     { id: 'progress', label: 'Đang xem dở' },
@@ -47,7 +52,6 @@ const GalleryView = (() => {
     let lastEmptySig = '';
     let popoverVideoId = null;
     let popoverNewName = '';
-    let popoverOpenUp = false;
     let multiSelectMode = false;
     let selectedVideoIds = new Set();
     let multiPlName = '';
@@ -153,7 +157,7 @@ const GalleryView = (() => {
 
       const popoverHtml = isPopOpen
         ? `
-          <div class="save-pl-popover${popoverOpenUp ? ' open-up' : ''}" role="dialog" aria-label="Lưu vào Playlist">
+          <div class="save-pl-popover" popover="manual" role="dialog" aria-label="Lưu vào Playlist">
             <div class="spp-head">
               <span>Lưu vào Playlist</span>
               <button class="btn-ghost btn-xs" style="height:22px;padding:0 6px;" type="button" data-gal-pop-close>✕</button>
@@ -420,6 +424,16 @@ const GalleryView = (() => {
           gridEl.insertBefore(el, cur || null);
         }
       });
+      const popover = container.querySelector('.save-pl-popover');
+      if (popover) {
+        const trigger = popover.parentElement.querySelector('[data-gal-pl-pop]');
+        if (!popover.matches(':popover-open')) popover.showPopover();
+        const rect = trigger.getBoundingClientRect();
+        const bounds = popover.getBoundingClientRect();
+        const { left, top } = popoverPosition(rect, bounds, window.innerWidth, window.innerHeight);
+        popover.style.left = `${left}px`;
+        popover.style.top = `${top}px`;
+      }
       renderSelectionBar();
     };
 
@@ -489,8 +503,6 @@ const GalleryView = (() => {
         } else {
           popoverVideoId = vid;
           popoverNewName = '';
-          const rect = popBtn.getBoundingClientRect();
-          popoverOpenUp = rect.bottom + 240 > window.innerHeight;
         }
         render(latestItems);
         return;
@@ -558,6 +570,16 @@ const GalleryView = (() => {
       }
     });
 
+    const closePopover = () => {
+      if (!popoverVideoId) return;
+      popoverVideoId = null;
+      render(latestItems);
+    };
+    window.addEventListener('resize', closePopover);
+    document.addEventListener('scroll', (event) => {
+      if (!event.target.closest?.('.save-pl-popover')) closePopover();
+    }, true);
+
     container.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && popoverVideoId) {
         popoverVideoId = null;
@@ -600,7 +622,7 @@ const GalleryView = (() => {
     return { render };
   }
 
-  return { createController };
+  return { createController, popoverPosition };
 })();
 
 if (typeof module !== 'undefined') module.exports = GalleryView;
