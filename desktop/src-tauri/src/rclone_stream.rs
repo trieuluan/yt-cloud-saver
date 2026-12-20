@@ -65,6 +65,7 @@ impl RcloneServeManager {
         drop(listener);
 
         let addr = format!("127.0.0.1:{port}");
+        let cache_dir = std::env::temp_dir().join("yt-cloud-saver-rclone-cache");
         let mut child = Command::new(rclone)
             .args([
                 "serve",
@@ -73,13 +74,23 @@ impl RcloneServeManager {
                 "--addr",
                 &addr,
                 "--vfs-cache-mode",
-                "off",
+                "reads",
+                "--vfs-read-ahead",
+                "32M",
+                "--vfs-read-chunk-size",
+                "8M",
+                "--vfs-cache-max-size",
+                "1G",
+                "--vfs-cache-max-age",
+                "2h",
                 "--dir-cache-time",
                 "5m",
                 "--no-checksum",
                 "--no-modtime",
                 "--read-only",
             ])
+            .arg("--cache-dir")
+            .arg(cache_dir)
             .env("PATH", build_env_path(bin_dir))
             .stdout(Stdio::null())
             .stderr(Stdio::null())

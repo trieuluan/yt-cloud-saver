@@ -53,7 +53,12 @@ test('double click seeks without toggling playback', async () => {
     assert.equal(env.video.currentTime, 40);
     assert.equal(env.video.paused, false);
     env.handlers.dblclick({ target: env.video, clientX: 145 });
+    await new Promise((resolve) => setTimeout(resolve, 120));
     assert.equal(env.video.currentTime, 50);
+    let fullscreen = 0;
+    env.getNode('#tpFullscreenBtn').click = () => { fullscreen++; };
+    env.handlers.dblclick({ target: env.video, clientX: 125 });
+    assert.equal(fullscreen, 1);
   } finally { env.cleanup(); }
 });
 
@@ -171,7 +176,7 @@ test('pause survives metadata reload and play toggle resumes', async () => {
   }
 });
 
-function createMockDomEnv({ subResponse = null, prefs = {} } = {}) {
+function createMockDomEnv({ subResponse = null, prefs = {}, onExpandMini, onPlayLibraryItem } = {}) {
   const saved = {
     document: global.document,
     window: global.window,
@@ -217,6 +222,7 @@ function createMockDomEnv({ subResponse = null, prefs = {} } = {}) {
   };
   const video = Object.assign(makeEl('tpVideo'), {
     paused: false,
+    readyState: 4,
     duration: 120,
     currentTime: 10,
     volume: 0.85,
@@ -233,6 +239,7 @@ function createMockDomEnv({ subResponse = null, prefs = {} } = {}) {
   stage.contains = () => false;
 
   const container = {
+    classList: makeEl().classList,
     isConnected: true,
     getClientRects: () => [1],
     addEventListener(type, fn) { handlers[type] = fn; },
@@ -264,6 +271,8 @@ function createMockDomEnv({ subResponse = null, prefs = {} } = {}) {
     invokeCmd: async () => ({}),
     getPlayerPrefs: () => prefs,
     onSavePrefs: (patch) => savedPrefs.push(patch),
+    onExpandMini,
+    onPlayLibraryItem,
   });
 
   return {
@@ -273,12 +282,63 @@ function createMockDomEnv({ subResponse = null, prefs = {} } = {}) {
     getNode,
     video,
     savedPrefs,
+    container,
     cleanup() {
       controller.destroy();
       Object.assign(global, saved);
     },
   };
 }
+
+test('relative seek bursts update the UI immediately and commit once', async () => {
+  const env = createMockDomEnv();
+  try {
+    await env.controller.openVideo({ videoId: 'seek' });
+    let position = 50;
+    let writes = 0;
+    Object.defineProperty(env.video, 'currentTime', { configurable: true, get: () => position, set: (value) => { position = value; writes++; } });
+    const press = (key) => env.handlers.keydown({ target: { closest: () => null }, key, preventDefault() {} });
+    press('ArrowRight'); press('ArrowRight'); press('l'); press('ArrowLeft');
+    assert.equal(writes, 0);
+    assert.equal(env.getNode('#tpCurTime').textContent, '1:05');
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(writes, 1);
+    assert.equal(position, 65);
+    assert.equal(env.video.paused, false);
+    press('j'); press('ArrowLeft');
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(writes, 2);
+    assert.equal(position, 50);
+    press('l');
+    env.controller.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(writes, 2);
+  } finally { env.cleanup(); }
+});
+
+test('ready and advancing events recover loading without resuming intentional pauses', async () => {
+  const env = createMockDomEnv();
+  try {
+    await env.controller.openVideo({ videoId: 'recover' });
+    const overlay = env.getNode('#tpLoadingOverlay');
+    for (const event of ['onseeked', 'oncanplay', 'onplaying', 'ontimeupdate']) {
+      env.video.onwaiting();
+      env.video.paused = true;
+      env.video[event]();
+      assert.equal(overlay.classList.contains('hidden'), true, event);
+      assert.equal(env.video.paused, false, event);
+    }
+    env.video.pause();
+    env.video.onseeked();
+    assert.equal(env.video.paused, true);
+    env.video.readyState = 2;
+    env.video.play();
+    env.video.onwaiting();
+    env.video.currentTime += 1;
+    env.video.ontimeupdate();
+    assert.equal(overlay.classList.contains('hidden'), true);
+  } finally { env.cleanup(); }
+});
 
 test('loading overlay follows playback, buffering, pause and retry', async () => {
   const env = createMockDomEnv();
@@ -346,6 +406,12 @@ test('volume pointer drag updates video volume smoothly and wheel adjusts by 5%'
     volArea.closest = (sel) => (sel === '#tpVolArea' ? volArea : null);
     env.handlers.wheel({ target: volArea, deltaY: -100, preventDefault() {} });
     assert.ok(Math.abs(env.video.volume - 0.77) < 0.001);
+    const mute = env.getNode('#tpMuteBtn');
+    mute.closest = (sel) => sel === '#tpMuteBtn' ? mute : null;
+    env.handlers.click({ target: mute });
+    assert.equal(env.video.muted, true);
+    env.handlers.click({ target: mute });
+    assert.equal(env.video.muted, false);
   } finally {
     env.cleanup();
   }
@@ -412,10 +478,48 @@ test('CC enables when cues exist and Settings gear changes speed and sub mode', 
     assert.equal(env.video.playbackRate, 1.5);
     assert.equal(env.getNode('#tpGearBadge').textContent, '1.5×');
 
+    for (const [attribute, value, expected] of [
+      ['data-tp-ssub', 'original', { subMode: 'original' }],
+      ['data-tp-sfont', '20', { fontSize: 20 }],
+      ['data-tp-sdub-toggle', '', { dubEnabled: true }],
+    ]) {
+      const option = { getAttribute: () => value, closest: (selector) => selector === `[${attribute}]` ? option : null };
+      env.handlers.click({ target: option });
+      assert.deepEqual(env.savedPrefs.at(-1), expected);
+    }
+
     // Escape closes Settings menu
     env.handlers.keydown({ target: { closest: () => null }, key: 'Escape', preventDefault() {} });
     assert.equal(env.getNode('#tpSettingsMenu').classList.contains('is-open'), false);
   } finally {
     env.cleanup();
   }
+});
+
+test('mini controls expand and close; playlist shuffle preserves queue', async () => {
+  let expansions = 0;
+  const played = [];
+  const env = createMockDomEnv({ onExpandMini: () => { expansions++; }, onPlayLibraryItem: (...args) => played.push(args) });
+  try {
+    const series = { id: 'playlist', episodes: [{ videoId: 'a' }, { videoId: 'b' }, { videoId: 'c' }] };
+    await env.controller.openVideo({ videoId: 'a', title: 'A' }, series, { openPlaylistTab: true });
+    const click = (selector, value) => {
+      const node = { closest: (query) => query === selector ? node : null, getAttribute: () => value };
+      env.handlers.click({ target: node });
+    };
+    click('#tpShuffleToggleBtn');
+    click('[data-tp-play-next]');
+    assert.equal(played.length, 1);
+    assert.equal(played[0][2].shuffle, true);
+    assert.deepEqual(new Set(played[0][2].customQueueIds), new Set(['a', 'b', 'c']));
+    click('[data-tp-pick]', 'c');
+    assert.equal(played[1][0], 'c');
+    env.container.classList.add('tp-mini');
+    click('[data-tp-mini-expand]');
+    assert.equal(expansions, 1);
+    click('[data-tp-mini-close]');
+    assert.equal(env.video.paused, true);
+    assert.equal(env.container.classList.contains('hidden'), true);
+    assert.equal(env.container.classList.contains('tp-mini'), false);
+  } finally { env.cleanup(); }
 });

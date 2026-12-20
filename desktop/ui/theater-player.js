@@ -166,6 +166,8 @@ const TheaterPlayer = (() => {
     let isMuted = false;
     let isDucked = false;
     let isStagedPaused = false;
+    let pendingSeekTarget = null;
+    let seekTimer = null;
     let activeDrawerTab = 'cues'; // 'cues' | 'playlist'
     let cueSearchQuery = '';
     let autoScrollCues = true;
@@ -461,6 +463,8 @@ const TheaterPlayer = (() => {
 
     const teardownMedia = () => {
       mediaLoadSeq += 1;
+      clearTimeout(seekTimer);
+      pendingSeekTarget = null;
       clearTimeout(videoClickTimer);
       clearTimeout(controlsTimer);
       clearTimeout(feedbackTimer);
@@ -482,6 +486,7 @@ const TheaterPlayer = (() => {
           v.onpause = null;
           v.onloadstart = v.onwaiting = v.onstalled = null;
           v.oncanplay = v.onseeked = v.onplaying = v.onerror = null;
+          v.ontimeupdate = null;
           v.onseeking = null;
           v.onended = null;
           v.pause();
@@ -671,7 +676,7 @@ const TheaterPlayer = (() => {
       const playTip = container.querySelector('#tpPlayTip');
       const timeline = container.querySelector('#tpTimeline');
       const dur = Number(v.duration) || Number(currentItem.durationSec) || 0;
-      const pos = Number(v.currentTime) || 0;
+      const pos = pendingSeekTarget ?? (Number(v.currentTime) || 0);
 
       if (timeline) {
         timeline.setAttribute('aria-valuemax', String(Math.floor(dur)));
@@ -1082,9 +1087,20 @@ const TheaterPlayer = (() => {
           if (!failed && (!v.paused || !isStagedPaused)) setLoading(true);
         };
         const finishLoading = () => { if (!failed) setLoading(false); };
+        let lastTime = Number(v.currentTime) || 0;
+        const recoverLoading = () => {
+          const time = Number(v.currentTime) || 0;
+          const advanced = time > lastTime && !v.seeking;
+          lastTime = time;
+          if (!failed && (v.readyState >= 3 || advanced)) {
+            finishLoading();
+            if (!isStagedPaused && v.paused && !v.ended) v.play().catch(() => {});
+          }
+        };
         v.onloadstart = v.onwaiting = v.onstalled = startLoading;
-        v.oncanplay = v.onseeked = finishLoading;
-        v.onplaying = finishLoading;
+        v.oncanplay = v.onseeked = recoverLoading;
+        v.onplaying = () => { finishLoading(); recoverLoading(); };
+        v.ontimeupdate = recoverLoading;
         v.onerror = () => {
           failed = true;
           loading.classList.add('tp-loading-error');
@@ -1178,6 +1194,8 @@ const TheaterPlayer = (() => {
       const dur = Number(v.duration) || Number(currentItem?.durationSec) || 0;
       if (dur <= 0) return;
       const clamped = Math.max(0, Math.min(1, frac));
+      clearTimeout(seekTimer);
+      pendingSeekTarget = null;
       v.currentTime = clamped * dur;
       syncTransportUi(v);
     };
@@ -1277,6 +1295,19 @@ const TheaterPlayer = (() => {
     container.addEventListener('mouseenter', showControls, true);
     container.addEventListener('focusin', (event) => { if (event.target.closest('#tpStage')) showControls(); });
     container.addEventListener('focusout', (event) => { if (event.target.closest('#tpStage')) showControls(); });
+    const queueRelativeSeek = (video, delta) => {
+      const duration = Number(video.duration);
+      pendingSeekTarget = Math.max(0, Math.min(Number.isFinite(duration) && duration > 0 ? duration : Infinity, (pendingSeekTarget ?? (Number(video.currentTime) || 0)) + delta));
+      syncTransportUi(video);
+      clearTimeout(seekTimer);
+      seekTimer = setTimeout(() => {
+        const target = pendingSeekTarget;
+        pendingSeekTarget = null;
+        video.currentTime = target;
+        syncTransportUi(video);
+      }, 90);
+    };
+
     container.addEventListener('dblclick', (event) => {
       if (event.target.id !== 'tpVideo' || container.classList?.contains('tp-mini')) return;
       clearTimeout(videoClickTimer);
@@ -1285,7 +1316,7 @@ const TheaterPlayer = (() => {
       const zone = seekZone(event.clientX - rect.left, rect.width);
       if (zone === 'center') return container.querySelector('#tpFullscreenBtn')?.click();
       const video = container.querySelector('#tpVideo');
-      video.currentTime = Math.max(0, Math.min(Number.isFinite(video.duration) ? video.duration : Infinity, video.currentTime + (zone === 'left' ? -10 : 10)));
+      queueRelativeSeek(video, zone === 'left' ? -10 : 10);
       const ripple = container.querySelector('#tpSeekRipple');
       if (ripple) {
         ripple.className = `tp-seek-ripple ${zone}`;
@@ -1334,7 +1365,7 @@ const TheaterPlayer = (() => {
       else if (action === 'subtitles') toggleSubtitles();
       else {
         const delta = { back5: -5, back10: -10, forward5: 5, forward10: 10 }[action];
-        video.currentTime = Math.max(0, Math.min(Number(video.duration) || Infinity, (video.currentTime || 0) + delta));
+        queueRelativeSeek(video, delta);
         showFeedback(delta > 0 ? ICONS.seekFwd : ICONS.seekBack, `${delta > 0 ? '+' : '−'}${Math.abs(delta)}s`);
       }
     };
@@ -1450,6 +1481,8 @@ const TheaterPlayer = (() => {
       }
       if (e.target.closest('#tpRestartBtn')) {
         const v = container.querySelector('#tpVideo');
+        clearTimeout(seekTimer);
+        pendingSeekTarget = null;
         setStagedPaused(false);
         if (v) {
           v.currentTime = 0;
@@ -1656,6 +1689,8 @@ const TheaterPlayer = (() => {
       if (cueRow) {
         const v = container.querySelector('#tpVideo');
         if (v) {
+          clearTimeout(seekTimer);
+          pendingSeekTarget = null;
           setStagedPaused(false);
           v.currentTime = Number(cueRow.getAttribute('data-cue-sec')) || 0;
           v.play().catch(() => {});
