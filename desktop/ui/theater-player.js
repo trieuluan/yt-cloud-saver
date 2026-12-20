@@ -64,6 +64,33 @@ const TheaterPlayer = (() => {
     return series.episodes[idx + 1];
   };
 
+  const buildShuffledQueue = (videoIds = [], startVideoId = null, rng = Math.random) => {
+    const unique = [];
+    const seen = new Set();
+    for (const id of Array.isArray(videoIds) ? videoIds : []) {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        unique.push(id);
+      }
+    }
+    const rest = startVideoId ? unique.filter((id) => id !== startVideoId) : unique.slice();
+    for (let i = rest.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(rng() * (i + 1));
+      [rest[i], rest[j]] = [rest[j], rest[i]];
+    }
+    if (startVideoId && seen.has(startVideoId)) {
+      return [startVideoId, ...rest];
+    }
+    return rest;
+  };
+
+  const getNextQueueVideoId = (queueIds = [], currentVideoId = null) => {
+    if (!Array.isArray(queueIds) || !queueIds.length || !currentVideoId) return null;
+    const idx = queueIds.indexOf(currentVideoId);
+    if (idx < 0 || idx + 1 >= queueIds.length) return null;
+    return queueIds[idx + 1];
+  };
+
   const pickDefaultLibraryItem = (items = []) => {
     const list = Array.isArray(items) ? items.filter((i) => i && i.videoId) : [];
     if (!list.length) return null;
@@ -89,6 +116,9 @@ const TheaterPlayer = (() => {
   }) {
     let currentItem = null;
     let currentSeries = null;
+    let activeQueueIds = [];
+    let isShuffleActive = false;
+    let customQueueTitle = null;
     let librarySnapshot = [];
     let subBundle = null;
     let subMode = 'bilingual';
@@ -439,37 +469,51 @@ const TheaterPlayer = (() => {
       activeRaf = requestAnimationFrame(tick);
     };
 
-    const buildPlaylistItems = () => {
+    const getBaseQueueIds = () => {
       if (currentSeries?.episodes?.length) {
-        return currentSeries.episodes.map((ep) => ({
-          videoId: ep.videoId,
-          label: `Tập ${ep.episodeNumber}: ${ep.customTitle || ep.videoId}`,
-          isSeries: true,
-        }));
+        return currentSeries.episodes.map((ep) => ep.videoId);
       }
+      if (activeQueueIds.length) return activeQueueIds;
       const chan = currentItem?.channelFolder;
       const peers = librarySnapshot.filter((i) => i && i.videoId && (!chan || i.channelFolder === chan));
-      return peers.slice(0, 20).map((it) => ({
-        videoId: it.videoId,
-        label: it.title || it.videoId,
-        isSeries: false,
-      }));
+      return peers.slice(0, 25).map((it) => it.videoId);
+    };
+
+    const getNextTargetVideoId = () => {
+      const q = activeQueueIds.length ? activeQueueIds : getBaseQueueIds();
+      return getNextQueueVideoId(q, currentItem?.videoId);
+    };
+
+    const buildPlaylistItems = () => {
+      const q = activeQueueIds.length ? activeQueueIds : getBaseQueueIds();
+      const byId = new Map(librarySnapshot.map((i) => [i.videoId, i]));
+      const epById = new Map((currentSeries?.episodes || []).map((ep) => [ep.videoId, ep]));
+      return q.map((vid) => {
+        const it = byId.get(vid);
+        const ep = epById.get(vid);
+        return {
+          videoId: vid,
+          title: ep?.customTitle || it?.title || vid,
+          channel: it?.channelFolder || currentSeries?.channelFolder || 'Thư viện',
+          durationSec: it?.durationSec || it?.playback?.durationSec || 0,
+        };
+      });
     };
 
     const buildQuickShelfItems = () => {
       if (!currentItem) return [];
       const picked = [currentItem];
       const seen = new Set([currentItem.videoId]);
-      const nextEp = getNextSeriesEpisode(currentSeries, currentItem.videoId);
-      if (nextEp && !seen.has(nextEp.videoId)) {
-        const nextItem = librarySnapshot.find((i) => i.videoId === nextEp.videoId) || {
-          videoId: nextEp.videoId,
-          title: nextEp.customTitle || `Tập ${nextEp.episodeNumber}`,
+      const nextVid = getNextTargetVideoId();
+      if (nextVid && !seen.has(nextVid)) {
+        const nextItem = librarySnapshot.find((i) => i.videoId === nextVid) || {
+          videoId: nextVid,
+          title: nextVid,
           durationSec: 0,
           hasSub: true,
         };
         picked.push({ ...nextItem, _shelfRole: 'next' });
-        seen.add(nextEp.videoId);
+        seen.add(nextVid);
       }
       const others = librarySnapshot.filter((i) => i && i.videoId && !seen.has(i.videoId));
       others.sort((a, b) => Date.parse(b.playback?.lastWatchedAt || 0) - Date.parse(a.playback?.lastWatchedAt || 0));
@@ -507,11 +551,37 @@ const TheaterPlayer = (() => {
       const bodyEl = container.querySelector('#tpDrawerBody');
       if (bodyEl) {
         if (activeDrawerTab === 'playlist') {
+          const base = getServerBase();
+          const curIdx = Math.max(0, playlist.findIndex((p) => p.videoId === currentItem.videoId));
+          const plTitle = currentSeries?.title || customQueueTitle || currentItem.channelFolder || 'Danh sách phát';
           bodyEl.innerHTML = playlist.length
-            ? playlist.map((ep) => `
-                <button class="tp-ep-item${ep.videoId === currentItem.videoId ? ' playing' : ''}" type="button" data-tp-pick="${escapeHtml(ep.videoId)}">
-                  <span>${ep.videoId === currentItem.videoId ? '▶' : '•'} ${escapeHtml(ep.label)}</span>
-                </button>`).join('')
+            ? `
+              <div class="tp-pl-rail-meta">
+                <div style="min-width:0;">
+                  <div class="tp-pl-rail-name" title="${escapeHtml(plTitle)}">${escapeHtml(plTitle)}</div>
+                  <div class="tp-pl-rail-sub">Đang phát ${curIdx + 1}/${playlist.length}${isShuffleActive ? ' · 🔀 Ngẫu nhiên' : ''}</div>
+                </div>
+                <button id="tpShuffleToggleBtn" class="btn-ghost btn-xs${isShuffleActive ? ' is-on' : ''}" type="button" title="Phát ngẫu nhiên">🔀 Trộn</button>
+              </div>
+              <div class="tp-pl-queue">
+                ${playlist.map((ep, idx) => {
+                  const isPlaying = ep.videoId === currentItem.videoId;
+                  const thumbUrl = `${base}/thumb/${encodeURIComponent(ep.videoId)}`;
+                  const durStr = ep.durationSec > 0 ? formatTime(ep.durationSec) : '';
+                  return `
+                    <button class="tp-q-row${isPlaying ? ' playing' : ''}" type="button" data-tp-pick="${escapeHtml(ep.videoId)}">
+                      <span class="tp-q-idx">${isPlaying ? '▶' : idx + 1}</span>
+                      <div class="tp-q-thumb">
+                        <img src="${escapeHtml(thumbUrl)}" alt="" loading="lazy" onerror="this.style.display='none'" />
+                        ${durStr ? `<span class="tp-q-dur">${escapeHtml(durStr)}</span>` : ''}
+                      </div>
+                      <div class="tp-q-info">
+                        <div class="tp-q-title">${escapeHtml(ep.title)}</div>
+                        <div class="tp-q-chan">${escapeHtml(ep.channel)}</div>
+                      </div>
+                    </button>`;
+                }).join('')}
+              </div>`
             : '<p class="empty" style="padding:16px 8px;">Chưa có video khác trong danh sách phát.</p>';
         } else {
           bodyEl.innerHTML = filteredCues.length
@@ -538,7 +608,7 @@ const TheaterPlayer = (() => {
           const sub = isCur
             ? `Đang nạp${pos > 3 ? ` · ${formatTime(pos)}` : ''}${dur > 0 ? ` / ${formatTime(dur)}` : ''}`
             : it._shelfRole === 'next'
-              ? `Tập kế tiếp${dur > 0 ? ` · ${formatTime(dur)}` : ''}`
+              ? `Video kế tiếp${dur > 0 ? ` · ${formatTime(dur)}` : ''}`
               : (pos > 3 && !it.playback?.completed ? `Xem dở · ${formatTime(pos)}` : (dur > 0 ? formatTime(dur) : 'Sẵn sàng phát'));
           return `
             <button class="tp-pick-card${isCur ? ' current' : ''}" type="button" data-tp-pick="${escapeHtml(it.videoId)}">
@@ -573,7 +643,8 @@ const TheaterPlayer = (() => {
       const base = getServerBase();
       const streamUrl = `${base}/stream/${encodeURIComponent(currentItem.videoId)}`;
       const thumbUrl = `${base}/thumb/${encodeURIComponent(currentItem.videoId)}`;
-      const nextEp = getNextSeriesEpisode(currentSeries, currentItem.videoId);
+      const nextVid = getNextTargetVideoId();
+      const nextItem = nextVid ? librarySnapshot.find((i) => i.videoId === nextVid) : null;
       const sourceText = currentItem.localPath
         ? '✓ Đã lưu về máy · Phát offline'
         : '☁ Phát trực tiếp từ Google Drive';
@@ -592,7 +663,7 @@ const TheaterPlayer = (() => {
           </div>
           <div style="display:flex;align-items:center;gap:7px;">
             ${currentItem.subCache ? `<button class="btn-ghost btn-xs" type="button" data-tp-ocr-review>✎ Duyệt &amp; Sửa OCR</button>` : ''}
-            ${currentSeries ? `<button class="btn-ghost btn-xs" type="button" data-tp-series>Mở Series (${currentSeries.episodes?.length || 0} tập)</button>` : ''}
+            ${currentSeries ? `<button class="btn-ghost btn-xs" type="button" data-tp-series>📑 Mở Playlist (${currentSeries.episodes?.length || 0} video)</button>` : ''}
           </div>
         </div>
 
@@ -601,7 +672,7 @@ const TheaterPlayer = (() => {
             <div class="tp-stage" id="tpStage">
               <video id="tpVideo" src="${escapeHtml(streamUrl)}" poster="${escapeHtml(thumbUrl)}" playsinline preload="metadata"></video>
               <div class="tp-top-overlay">
-                <span class="tp-stage-series">${currentSeries ? `Series: ${escapeHtml(currentSeries.title)}` : escapeHtml(currentItem.channelFolder || 'Video đơn lẻ')}</span>
+                <span class="tp-stage-series">${currentSeries ? `📑 Playlist: ${escapeHtml(currentSeries.title)}` : escapeHtml(customQueueTitle || currentItem.channelFolder || 'Video đơn lẻ')}</span>
                 <span id="tpSignPill" class="tp-sign-pill hidden"></span>
               </div>
 
@@ -620,14 +691,14 @@ const TheaterPlayer = (() => {
                 <div class="tp-resume-actions">
                   <button id="tpResumePlayBtn" class="btn-primary" type="button">${canResume ? `▶ Phát tiếp từ ${formatTime(resumePos)}` : '▶ Bắt đầu phát'}</button>
                   ${canResume ? `<button id="tpRestartBtn" class="btn-ghost" type="button">↺ Xem lại từ đầu</button>` : ''}
-                  ${nextEp ? `<button class="btn-ghost btn-xs" style="margin-left:auto;" type="button" data-tp-play-next>⏭ Tập ${nextEp.episodeNumber}</button>` : ''}
+                  ${nextVid ? `<button class="btn-ghost btn-xs" style="margin-left:auto;" type="button" data-tp-play-next>⏭ Video kế</button>` : ''}
                 </div>
               </div>
 
               <div id="tpSubOverlay" class="tp-sub-overlay hidden"></div>
               <div id="tpNextOverlay" class="tp-next-overlay hidden">
                 <div>
-                  <div class="tp-next-title">Tập kế tiếp: ${nextEp ? escapeHtml(nextEp.customTitle || `Tập ${nextEp.episodeNumber}`) : ''}</div>
+                  <div class="tp-next-title">Video kế tiếp: ${nextItem ? escapeHtml(nextItem.title) : escapeHtml(nextVid || '')}</div>
                   <div id="tpNextCountdown" class="tp-next-sub">Tự chuyển sau 5 giây…</div>
                 </div>
                 <div style="display:flex;gap:6px;">
@@ -722,7 +793,8 @@ const TheaterPlayer = (() => {
           stopDub(true);
           persistProgress(true);
           syncTransportUi(v);
-          if (nextEp && currentSeries?.autoNext !== false) {
+          const nextId = getNextTargetVideoId();
+          if (nextId && currentSeries?.autoNext !== false) {
             let secs = 5;
             const overlay = container.querySelector('#tpNextOverlay');
             const cd = container.querySelector('#tpNextCountdown');
@@ -732,7 +804,15 @@ const TheaterPlayer = (() => {
               secs -= 1;
               if (secs <= 0) {
                 clearAutoNextTimer();
-                if (onOpenSeries) onOpenSeries(currentSeries.id, nextEp.videoId);
+                if (onPlayLibraryItem) {
+                  onPlayLibraryItem(nextId, currentSeries, {
+                    shuffle: isShuffleActive,
+                    openPlaylistTab: activeDrawerTab === 'playlist',
+                    customQueueIds: activeQueueIds,
+                  });
+                } else if (onOpenSeries && currentSeries) {
+                  onOpenSeries(currentSeries.id, nextId);
+                }
               } else if (cd) {
                 cd.textContent = `Tự chuyển sau ${secs} giây…`;
               }
@@ -901,11 +981,32 @@ const TheaterPlayer = (() => {
         clearAutoNextTimer();
         return;
       }
+      if (e.target.closest('#tpShuffleToggleBtn')) {
+        isShuffleActive = !isShuffleActive;
+        const baseIds = currentSeries?.episodes?.length
+          ? currentSeries.episodes.map((ep) => ep.videoId)
+          : getBaseQueueIds();
+        activeQueueIds = isShuffleActive
+          ? buildShuffledQueue(baseIds, currentItem?.videoId)
+          : baseIds;
+        updateDynamicPanels();
+        return;
+      }
       const nextBtn = e.target.closest('[data-tp-play-next]');
       if (nextBtn) {
         clearAutoNextTimer();
-        const nextEp = getNextSeriesEpisode(currentSeries, currentItem?.videoId);
-        if (nextEp && onOpenSeries) onOpenSeries(currentSeries.id, nextEp.videoId);
+        const nextId = getNextTargetVideoId();
+        if (nextId) {
+          if (onPlayLibraryItem) {
+            onPlayLibraryItem(nextId, currentSeries, {
+              shuffle: isShuffleActive,
+              openPlaylistTab: activeDrawerTab === 'playlist',
+              customQueueIds: activeQueueIds,
+            });
+          } else if (onOpenSeries && currentSeries) {
+            onOpenSeries(currentSeries.id, nextId);
+          }
+        }
         return;
       }
       const pickBtn = e.target.closest('[data-tp-pick]');
@@ -913,10 +1014,14 @@ const TheaterPlayer = (() => {
         const vid = pickBtn.getAttribute('data-tp-pick');
         if (!vid || vid === currentItem?.videoId) return;
         if (onPlayLibraryItem) {
-          onPlayLibraryItem(vid, currentSeries);
+          onPlayLibraryItem(vid, currentSeries, {
+            shuffle: isShuffleActive,
+            openPlaylistTab: activeDrawerTab === 'playlist',
+            customQueueIds: activeQueueIds,
+          });
         } else {
           const item = librarySnapshot.find((i) => i.videoId === vid);
-          if (item) openVideo(item, currentSeries, { autoPlay: true });
+          if (item) openVideo(item, currentSeries, { autoPlay: true, shuffle: isShuffleActive, openPlaylistTab: activeDrawerTab === 'playlist', customQueueIds: activeQueueIds });
         }
         return;
       }
@@ -941,7 +1046,11 @@ const TheaterPlayer = (() => {
       }
     });
 
-    const openVideo = async (item, series = null, { autoPlay = true } = {}) => {
+    const openVideo = async (
+      item,
+      series = null,
+      { autoPlay = true, shuffle = false, openPlaylistTab = false, customQueueIds = null, customQueueLabel = null } = {},
+    ) => {
       teardownMedia();
       const loadSeq = mediaLoadSeq;
       currentItem = item || null;
@@ -950,6 +1059,20 @@ const TheaterPlayer = (() => {
       preparedUpTo = -1;
       cueSearchQuery = '';
       isStagedPaused = !autoPlay;
+      isShuffleActive = Boolean(shuffle);
+      customQueueTitle = customQueueLabel || null;
+      if (openPlaylistTab) activeDrawerTab = 'playlist';
+
+      const baseIds = currentSeries?.episodes?.length
+        ? currentSeries.episodes.map((ep) => ep.videoId)
+        : (Array.isArray(customQueueIds) && customQueueIds.length ? customQueueIds : []);
+      if (baseIds.length) {
+        activeQueueIds = isShuffleActive
+          ? buildShuffledQueue(baseIds, currentItem?.videoId)
+          : baseIds.slice();
+      } else {
+        activeQueueIds = [];
+      }
 
       const prefs = getPlayerPrefs() || {};
       subMode = prefs.subMode || 'bilingual';
@@ -1043,6 +1166,8 @@ const TheaterPlayer = (() => {
     computeDubRate,
     findActiveCueIndex,
     getNextSeriesEpisode,
+    buildShuffledQueue,
+    getNextQueueVideoId,
     pickDefaultLibraryItem,
     createController,
   };

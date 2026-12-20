@@ -24,12 +24,16 @@ const GalleryView = (() => {
   function createController({
     container,
     getServerBase = () => 'http://127.0.0.1:4873',
+    getLibraryMeta = () => ({ series: {} }),
     onPlayVideo,
+    onPlayVideoList,
     onDownloadVideo,
     onRevealLocal,
     onOpenOcrReview,
     onOpenTranslate,
     onOpenSeries,
+    onToggleVideoInPlaylist,
+    onCreatePlaylistWithVideos,
     onSyncDrive,
     escapeHtml = (s) => String(s || '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])),
   }) {
@@ -41,6 +45,13 @@ const GalleryView = (() => {
     let lastHeroSig = '';
     let lastToolbarSig = '';
     let lastEmptySig = '';
+    let popoverVideoId = null;
+    let popoverNewName = '';
+    let popoverOpenUp = false;
+    let multiSelectMode = false;
+    let selectedVideoIds = new Set();
+    let multiPlName = '';
+    let showMultiAppendMenu = false;
 
     const countByFilter = (items) => {
       const counts = { all: items.length, progress: 0, vietsub: 0, ocr: 0, local: 0, imported: 0 };
@@ -55,20 +66,31 @@ const GalleryView = (() => {
       return counts;
     };
 
-    const cardSignature = (item, thumbUrl) => JSON.stringify([
-      thumbUrl,
-      item.title,
-      item.channelFolder,
-      item.size,
-      item.durationSec,
-      item.hasSub,
-      item.localPath ? 1 : 0,
-      item.origin,
-      item.pendingCount,
-      item.subCache?.source || '',
-      Math.floor(Number(item.playback?.positionSec || 0)),
-      Boolean(item.playback?.completed),
-    ]);
+    const cardSignature = (item, thumbUrl) => {
+      const meta = getLibraryMeta ? getLibraryMeta() : null;
+      const activePls = Object.values(meta?.series || {}).filter((s) => s && !s.deleted);
+      const plSig = popoverVideoId === item.videoId
+        ? activePls.map((p) => `${p.id}:${p.title}:${(p.episodes || []).length}:${(p.episodes || []).some((e) => e.videoId === item.videoId) ? 1 : 0}`)
+        : (item.seriesRefs || []).map((r) => r.id);
+      return JSON.stringify([
+        thumbUrl,
+        item.title,
+        item.channelFolder,
+        item.size,
+        item.durationSec,
+        item.hasSub,
+        item.localPath ? 1 : 0,
+        item.origin,
+        item.pendingCount,
+        item.subCache?.source || '',
+        Math.floor(Number(item.playback?.positionSec || 0)),
+        Boolean(item.playback?.completed),
+        plSig,
+        popoverVideoId === item.videoId ? 1 : 0,
+        multiSelectMode ? 1 : 0,
+        selectedVideoIds.has(item.videoId) ? 1 : 0,
+      ]);
+    };
 
     const buildCardHtml = (item, thumbUrl) => {
       const vid = item.videoId;
@@ -78,6 +100,14 @@ const GalleryView = (() => {
       const dur = Number(item.playback?.durationSec || item.durationSec || 0);
       const pct = dur > 0 ? Math.min(100, Math.round((pos / dur) * 100)) : 0;
       const isDone = Boolean(item.playback?.completed) || pct >= 92;
+
+      const meta = getLibraryMeta ? getLibraryMeta() : null;
+      const activePls = Object.values(meta?.series || {}).filter((s) => s && !s.deleted);
+      const savedCount = activePls.length
+        ? activePls.filter((p) => (p.episodes || []).some((e) => e.videoId === vid)).length
+        : (item.seriesRefs?.length || 0);
+      const isPopOpen = popoverVideoId === vid;
+      const isChecked = selectedVideoIds.has(vid);
 
       const badges = [];
       if (item.hasSub === true || item.subCache) {
@@ -112,20 +142,52 @@ const GalleryView = (() => {
       const secondaryBtn = item.pendingCount > 0 && item.subCache
         ? `<button class="mini-act-btn" type="button" data-gal-ocr="${escapeHtml(item.subCache.fileName)}">✎ Duyệt ${item.pendingCount}</button>`
         : item.localPath
-          ? `<button class="mini-act-btn" type="button" data-gal-reveal="${escapeHtml(item.localPath)}">Mở Finder</button>`
+          ? `<button class="mini-act-btn" type="button" data-gal-reveal="${escapeHtml(item.localPath)}">Finder</button>`
           : item.remotePath
-            ? `<button class="mini-act-btn" type="button" data-gal-dl="${escapeHtml(vid)}">↓ Lưu về máy</button>`
-            : `<button class="mini-act-btn" type="button" data-gal-tr="${escapeHtml(vid)}">+ Dịch AI</button>`;
+            ? `<button class="mini-act-btn" type="button" data-gal-dl="${escapeHtml(vid)}">↓ Lưu</button>`
+            : `<button class="mini-act-btn" type="button" data-gal-tr="${escapeHtml(vid)}">+ Dịch</button>`;
 
       const playBtnLabel = pos > 3 && !isDone
-        ? (item.localPath ? '▶ Xem tiếp · Offline' : '▶ Xem tiếp · Drive')
-        : (item.localPath ? '▶ Xem ngay · Offline' : '▶ Xem ngay · Drive');
+        ? (item.localPath ? '▶ Xem tiếp' : '▶ Xem tiếp')
+        : (item.localPath ? '▶ Xem ngay' : '▶ Xem ngay');
+
+      const popoverHtml = isPopOpen
+        ? `
+          <div class="save-pl-popover${popoverOpenUp ? ' open-up' : ''}" role="dialog" aria-label="Lưu vào Playlist">
+            <div class="spp-head">
+              <span>Lưu vào Playlist</span>
+              <button class="btn-ghost btn-xs" style="height:22px;padding:0 6px;" type="button" data-gal-pop-close>✕</button>
+            </div>
+            <div class="spp-list">
+              ${activePls.length
+                ? activePls.map((pl) => {
+                    const has = (pl.episodes || []).some((e) => e.videoId === vid);
+                    return `
+                      <label class="spp-item${has ? ' checked' : ''}">
+                        <span class="spp-item-left">
+                          <input type="checkbox" data-gal-pop-toggle="${escapeHtml(pl.id)}" data-gal-pop-vid="${escapeHtml(vid)}"${has ? ' checked' : ''} />
+                          <span class="spp-item-title">${escapeHtml(pl.title)}</span>
+                        </span>
+                        <span class="spp-item-cnt">${pl.episodes?.length || 0}</span>
+                      </label>`;
+                  }).join('')
+                : '<p class="empty" style="padding:6px 4px;">Chưa có Playlist nào. Tạo mới bên dưới.</p>'}
+            </div>
+            <div class="spp-create-row">
+              <input id="galPopNewInput" class="spp-input" type="text" value="${escapeHtml(popoverNewName)}" placeholder="+ Tạo Playlist mới..." />
+              <button class="btn-primary btn-xs" type="button" data-gal-pop-create="${escapeHtml(vid)}">Tạo</button>
+            </div>
+          </div>`
+        : '';
 
       return `
         <div class="thumb-box" data-gal-play="${escapeHtml(vid)}">
           ${FALLBACK_THUMB_SVG}
           <img class="thumb-img" data-thumb-vid="${escapeHtml(vid)}" src="${escapeHtml(thumbUrl)}" alt="" loading="lazy" />
-          <div class="thumb-top-badges"><div class="badge-group">${badges.slice(0, 3).join('')}</div></div>
+          <div class="thumb-top-badges">
+            <div class="badge-group">${badges.slice(0, 3).join('')}</div>
+            ${multiSelectMode ? `<input class="gal-card-check" type="checkbox" data-gal-select-vid="${escapeHtml(vid)}"${isChecked ? ' checked' : ''} aria-label="Chọn ${escapeHtml(item.title)}" />` : ''}
+          </div>
           ${resumeLabel}
           ${durText ? `<span class="thumb-duration">${escapeHtml(durText)}</span>` : ''}
           ${progressBar}
@@ -139,10 +201,12 @@ const GalleryView = (() => {
           <div class="card-foot">
             <button class="play-inline-btn" type="button" data-gal-play="${escapeHtml(vid)}">${playBtnLabel}</button>
             <div class="card-mini-actions">
+              <button class="mini-act-btn${savedCount ? ' in-pl' : ''}" type="button" data-gal-pl-pop="${escapeHtml(vid)}" title="Lưu vào Playlist">${savedCount ? `✓ Playlist (${savedCount})` : '+ Playlist'}</button>
               ${secondaryBtn}
             </div>
           </div>
-        </div>`;
+        </div>
+        ${popoverHtml}`;
     };
 
     const wireThumbImage = (imgEl) => {
@@ -183,11 +247,51 @@ const GalleryView = (() => {
           <div class="gallery-search-sort">
             <input id="galSearchInput" class="search-input" type="search" value="${escapeHtml(searchQuery)}" placeholder="Tìm tên phim, kênh, mã ID..." aria-label="Tìm video" />
             <select id="galSortSelect" class="app-select" aria-label="Sắp xếp thư viện">${sortOptionsHtml}</select>
+            <button id="galMultiBtn" class="btn-ghost btn-xs" type="button" title="Chọn nhiều video để gom vào Playlist">☑ Chọn nhiều</button>
             <button id="galSyncBtn" class="btn-ghost btn-xs" type="button" title="Đồng bộ lại danh sách video trên Google Drive">↻ Đồng bộ</button>
           </div>
         </div>
         <div id="galGridSlot"></div>
+        <div id="galSelectionBarSlot"></div>
       `;
+    };
+
+    const renderSelectionBar = () => {
+      const slot = container.querySelector('#galSelectionBarSlot');
+      if (!slot) return;
+      const cnt = selectedVideoIds.size;
+      if (!multiSelectMode || cnt === 0) {
+        slot.innerHTML = '';
+        return;
+      }
+      const meta = getLibraryMeta ? getLibraryMeta() : null;
+      const activePls = Object.values(meta?.series || {}).filter((s) => s && !s.deleted);
+      slot.innerHTML = `
+        <div class="selection-action-bar gal-float-bar">
+          <div class="sab-left">
+            <span class="sab-count">✓ Đã chọn ${cnt} video</span>
+            <input id="galMultiPlName" class="sab-input" type="text" value="${escapeHtml(multiPlName)}" placeholder="Đặt tên Playlist mới..." />
+          </div>
+          <div class="sab-actions">
+            ${showMultiAppendMenu
+              ? `
+                <div class="sab-menu">
+                  <div style="font-size:11px;font-weight:700;color:#fff;padding:2px 4px 4px;">Thêm ${cnt} video vào:</div>
+                  ${activePls.length
+                    ? activePls.map((pl) => `
+                        <button class="sab-menu-item" type="button" data-gal-multi-append="${escapeHtml(pl.id)}">
+                          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📑 ${escapeHtml(pl.title)}</span>
+                          <span style="font-family:var(--sub-mono);color:var(--text-3);">${pl.episodes?.length || 0}</span>
+                        </button>`).join('')
+                    : '<span style="font-size:11px;color:var(--text-3);padding:4px;">Chưa có Playlist nào.</span>'}
+                </div>`
+              : ''}
+            <button class="btn-primary btn-xs" type="button" data-gal-multi-create>+ Tạo Playlist (${cnt})</button>
+            <button class="btn-secondary btn-xs" type="button" data-gal-multi-toggle-append>+ Thêm vào Playlist ▾</button>
+            <button class="btn-ghost btn-xs" type="button" data-gal-multi-play>▶ Phát</button>
+            <button class="btn-ghost btn-xs" type="button" data-gal-multi-clear>Bỏ chọn</button>
+          </div>
+        </div>`;
     };
 
     const render = (items = latestItems) => {
@@ -221,7 +325,7 @@ const GalleryView = (() => {
               </div>
               <div style="display:flex;gap:7px;">
                 <button class="play-inline-btn" type="button" data-gal-play="${escapeHtml(recentInProgress.videoId)}">▶ Xem tiếp ${TheaterPlayer.formatTime(recentInProgress.playback.positionSec)}</button>
-                ${recentInProgress.seriesRefs?.[0] ? `<button class="btn-ghost btn-xs" type="button" data-gal-series="${escapeHtml(recentInProgress.seriesRefs[0].id)}">Mở Series</button>` : ''}
+                ${recentInProgress.seriesRefs?.[0] ? `<button class="btn-ghost btn-xs" type="button" data-gal-series="${escapeHtml(recentInProgress.seriesRefs[0].id)}">📑 Mở Playlist</button>` : ''}
               </div>
             </div>`
           : '';
@@ -235,6 +339,12 @@ const GalleryView = (() => {
           <button class="chip${activeFilter === f.id ? ' active' : ''}" type="button" data-gal-filter="${f.id}">
             ${escapeHtml(f.label)} <span class="chip-num">${counts[f.id] ?? 0}</span>
           </button>`).join('');
+      }
+
+      const multiBtn = container.querySelector('#galMultiBtn');
+      if (multiBtn) {
+        multiBtn.classList.toggle('is-on', multiSelectMode);
+        multiBtn.textContent = multiSelectMode ? `☑ Đang chọn (${selectedVideoIds.size})` : '☑ Chọn nhiều';
       }
 
       const gridSlot = container.querySelector('#galGridSlot');
@@ -276,7 +386,7 @@ const GalleryView = (() => {
 
         if (!cardEl) {
           cardEl = document.createElement('article');
-          cardEl.className = 'media-card';
+          cardEl.className = `media-card${popoverVideoId === vid ? ' popover-host' : ''}${selectedVideoIds.has(vid) ? ' is-selected' : ''}`;
           cardEl.setAttribute('data-gal-vid', vid);
           cardEl.dataset.sig = sig;
           cardEl.innerHTML = buildCardHtml(item, thumbUrl);
@@ -286,6 +396,7 @@ const GalleryView = (() => {
           const preserveLoadedImg = prevImg
             && prevImg.dataset.loaded === '1'
             && prevImg.getAttribute('src')?.startsWith(thumbUrl);
+          cardEl.className = `media-card${popoverVideoId === vid ? ' popover-host' : ''}${selectedVideoIds.has(vid) ? ' is-selected' : ''}`;
           cardEl.dataset.sig = sig;
           cardEl.innerHTML = buildCardHtml(item, thumbUrl);
           const newImg = cardEl.querySelector('img.thumb-img');
@@ -309,9 +420,100 @@ const GalleryView = (() => {
           gridEl.insertBefore(el, cur || null);
         }
       });
+      renderSelectionBar();
     };
 
-    container.addEventListener('click', (e) => {
+    container.addEventListener('click', async (e) => {
+      const selChk = e.target.closest('[data-gal-select-vid]');
+      if (selChk) {
+        e.stopPropagation();
+        const vid = selChk.getAttribute('data-gal-select-vid');
+        if (selChk.checked) selectedVideoIds.add(vid);
+        else selectedVideoIds.delete(vid);
+        render(latestItems);
+        return;
+      }
+      if (e.target.closest('#galMultiBtn')) {
+        multiSelectMode = !multiSelectMode;
+        if (!multiSelectMode) {
+          selectedVideoIds.clear();
+          showMultiAppendMenu = false;
+        }
+        render(latestItems);
+        return;
+      }
+      if (e.target.closest('[data-gal-multi-clear]')) {
+        selectedVideoIds.clear();
+        showMultiAppendMenu = false;
+        render(latestItems);
+        return;
+      }
+      if (e.target.closest('[data-gal-multi-toggle-append]')) {
+        showMultiAppendMenu = !showMultiAppendMenu;
+        renderSelectionBar();
+        return;
+      }
+      const multiAppend = e.target.closest('[data-gal-multi-append]');
+      if (multiAppend && onToggleVideoInPlaylist) {
+        const plId = multiAppend.getAttribute('data-gal-multi-append');
+        const ids = Array.from(selectedVideoIds);
+        await onToggleVideoInPlaylist(plId, ids, true, latestItems);
+        selectedVideoIds.clear();
+        multiSelectMode = false;
+        showMultiAppendMenu = false;
+        render(latestItems);
+        return;
+      }
+      if (e.target.closest('[data-gal-multi-create]') && onCreatePlaylistWithVideos) {
+        const ids = Array.from(selectedVideoIds);
+        if (!ids.length) return;
+        const title = (container.querySelector('#galMultiPlName')?.value || multiPlName || '').trim() || 'Playlist mới';
+        await onCreatePlaylistWithVideos(title, ids, latestItems);
+        selectedVideoIds.clear();
+        multiSelectMode = false;
+        multiPlName = '';
+        render(latestItems);
+        return;
+      }
+      if (e.target.closest('[data-gal-multi-play]') && onPlayVideoList) {
+        const ids = Array.from(selectedVideoIds);
+        if (ids.length) onPlayVideoList(ids);
+        return;
+      }
+      const popBtn = e.target.closest('[data-gal-pl-pop]');
+      if (popBtn) {
+        e.stopPropagation();
+        const vid = popBtn.getAttribute('data-gal-pl-pop');
+        if (popoverVideoId === vid) {
+          popoverVideoId = null;
+        } else {
+          popoverVideoId = vid;
+          popoverNewName = '';
+          const rect = popBtn.getBoundingClientRect();
+          popoverOpenUp = rect.bottom + 240 > window.innerHeight;
+        }
+        render(latestItems);
+        return;
+      }
+      if (e.target.closest('[data-gal-pop-close]')) {
+        popoverVideoId = null;
+        render(latestItems);
+        return;
+      }
+      const popCreate = e.target.closest('[data-gal-pop-create]');
+      if (popCreate && onCreatePlaylistWithVideos) {
+        const vid = popCreate.getAttribute('data-gal-pop-create');
+        const title = (container.querySelector('#galPopNewInput')?.value || popoverNewName || '').trim() || 'Playlist xem sau';
+        await onCreatePlaylistWithVideos(title, [vid], latestItems);
+        popoverNewName = '';
+        render(latestItems);
+        return;
+      }
+      if (popoverVideoId && !e.target.closest('.save-pl-popover')) {
+        popoverVideoId = null;
+        render(latestItems);
+      }
+
       const fBtn = e.target.closest('[data-gal-filter]');
       if (fBtn) {
         activeFilter = fBtn.getAttribute('data-gal-filter') || 'all';
@@ -356,16 +558,41 @@ const GalleryView = (() => {
       }
     });
 
+    container.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && popoverVideoId) {
+        popoverVideoId = null;
+        render(latestItems);
+      } else if (e.target.id === 'galPopNewInput' && e.key === 'Enter') {
+        e.preventDefault();
+        container.querySelector('[data-gal-pop-create]')?.click();
+      } else if (e.target.id === 'galMultiPlName' && e.key === 'Enter') {
+        e.preventDefault();
+        container.querySelector('[data-gal-multi-create]')?.click();
+      }
+    });
+
     container.addEventListener('input', (e) => {
       if (e.target.id === 'galSearchInput') {
         searchQuery = e.target.value || '';
         render(latestItems);
+      } else if (e.target.id === 'galPopNewInput') {
+        popoverNewName = e.target.value || '';
+      } else if (e.target.id === 'galMultiPlName') {
+        multiPlName = e.target.value || '';
       }
     });
 
-    container.addEventListener('change', (e) => {
+    container.addEventListener('change', async (e) => {
       if (e.target.id === 'galSortSelect') {
         activeSort = e.target.value || 'newest';
+        render(latestItems);
+        return;
+      }
+      const popChk = e.target.closest('[data-gal-pop-toggle]');
+      if (popChk && onToggleVideoInPlaylist) {
+        const plId = popChk.getAttribute('data-gal-pop-toggle');
+        const vid = popChk.getAttribute('data-gal-pop-vid');
+        await onToggleVideoInPlaylist(plId, [vid], e.target.checked, latestItems);
         render(latestItems);
       }
     });

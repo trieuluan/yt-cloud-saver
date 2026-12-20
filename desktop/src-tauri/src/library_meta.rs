@@ -24,6 +24,8 @@ pub struct SeriesEntry {
     pub id: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover_video_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_folder: Option<String>,
@@ -82,7 +84,7 @@ pub struct LibraryMeta {
     pub schema_version: u32,
     #[serde(default)]
     pub updated_at: String,
-    #[serde(default)]
+    #[serde(default, alias = "playlists")]
     pub series: BTreeMap<String, SeriesEntry>,
     #[serde(default)]
     pub videos: BTreeMap<String, VideoMetaEntry>,
@@ -114,10 +116,20 @@ impl Default for LibraryMeta {
 pub struct SeriesInput {
     pub id: Option<String>,
     pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
     pub cover_video_id: Option<String>,
     pub channel_folder: Option<String>,
     pub auto_next: Option<bool>,
     pub episodes: Vec<SeriesEpisode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistVideoItem {
+    pub video_id: String,
+    #[serde(default)]
+    pub custom_title: Option<String>,
 }
 
 pub struct LibraryMetaManager {
@@ -197,37 +209,101 @@ impl LibraryMetaManager {
     pub async fn upsert_series(&self, input: SeriesInput) -> Result<LibraryMeta, String> {
         let title = input.title.trim();
         if title.is_empty() {
-            return Err("Series title cannot be empty".to_string());
+            return Err("Playlist title cannot be empty".to_string());
         }
         let now = Utc::now().to_rfc3339();
         let mut guard = self.inner.lock().await;
         let id = input
             .id
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("ser_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]));
+            .unwrap_or_else(|| format!("pl_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]));
         let created_at = guard
             .series
             .get(&id)
             .map(|s| s.created_at.clone())
             .unwrap_or_else(|| now.clone());
+
+        let mut seen = HashSet::new();
+        let mut normalized_episodes = Vec::new();
+        for mut ep in input.episodes {
+            let vid = ep.video_id.trim().to_string();
+            if vid.is_empty() || !seen.insert(vid.clone()) {
+                continue;
+            }
+            ep.video_id = vid;
+            ep.episode_number = (normalized_episodes.len() + 1) as u32;
+            normalized_episodes.push(ep);
+        }
+
         let cover = input
             .cover_video_id
-            .or_else(|| input.episodes.first().map(|e| e.video_id.clone()));
+            .filter(|c| normalized_episodes.iter().any(|e| e.video_id == *c))
+            .or_else(|| normalized_episodes.first().map(|e| e.video_id.clone()));
 
         guard.series.insert(
             id.clone(),
             SeriesEntry {
                 id,
                 title: title.to_string(),
+                description: input.description.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()),
                 cover_video_id: cover,
                 channel_folder: input.channel_folder.filter(|s| !s.trim().is_empty()),
                 auto_next: input.auto_next.unwrap_or(true),
                 created_at,
                 updated_at: now.clone(),
                 deleted: false,
-                episodes: input.episodes,
+                episodes: normalized_episodes,
             },
         );
+        guard.updated_at = now;
+        save_meta_atomic(&self.data_dir, &guard)?;
+        Ok(guard.clone())
+    }
+
+    pub async fn update_playlist_videos(
+        &self,
+        playlist_id: &str,
+        add_videos: Vec<PlaylistVideoItem>,
+        remove_video_ids: Vec<String>,
+    ) -> Result<LibraryMeta, String> {
+        let now = Utc::now().to_rfc3339();
+        let mut guard = self.inner.lock().await;
+        let Some(entry) = guard.series.get_mut(playlist_id) else {
+            return Err("Playlist not found".to_string());
+        };
+        if entry.deleted {
+            return Err("Playlist was deleted".to_string());
+        }
+
+        let remove_set: HashSet<String> = remove_video_ids.into_iter().collect();
+        entry.episodes.retain(|ep| !remove_set.contains(&ep.video_id));
+
+        let mut existing: HashSet<String> = entry.episodes.iter().map(|e| e.video_id.clone()).collect();
+        for item in add_videos {
+            let vid = item.video_id.trim().to_string();
+            if vid.is_empty() || !existing.insert(vid.clone()) {
+                continue;
+            }
+            entry.episodes.push(SeriesEpisode {
+                video_id: vid,
+                episode_number: (entry.episodes.len() + 1) as u32,
+                custom_title: item.custom_title.filter(|t| !t.trim().is_empty()),
+            });
+        }
+
+        for (idx, ep) in entry.episodes.iter_mut().enumerate() {
+            ep.episode_number = (idx + 1) as u32;
+        }
+
+        let cover_still_present = entry
+            .cover_video_id
+            .as_ref()
+            .is_some_and(|c| entry.episodes.iter().any(|e| e.video_id == *c));
+        if !cover_still_present {
+            entry.cover_video_id = entry.episodes.first().map(|e| e.video_id.clone());
+        }
+
+        entry.updated_at = now.clone();
         guard.updated_at = now;
         save_meta_atomic(&self.data_dir, &guard)?;
         Ok(guard.clone())
@@ -484,6 +560,7 @@ mod tests {
             SeriesEntry {
                 id: "s1".into(),
                 title: "Old Title".into(),
+                description: None,
                 cover_video_id: None,
                 channel_folder: None,
                 auto_next: true,
@@ -509,6 +586,7 @@ mod tests {
             SeriesEntry {
                 id: "s1".into(),
                 title: "New Remote Title".into(),
+                description: None,
                 cover_video_id: Some("v1".into()),
                 channel_folder: Some("Bilibili".into()),
                 auto_next: true,
@@ -548,6 +626,7 @@ mod tests {
             .upsert_series(SeriesInput {
                 id: Some("ser_test".into()),
                 title: "Test Series".into(),
+                description: None,
                 cover_video_id: None,
                 channel_folder: None,
                 auto_next: Some(true),
@@ -567,6 +646,23 @@ mod tests {
         assert_eq!(reordered.series["ser_test"].episodes[0].video_id, "b");
         assert_eq!(reordered.series["ser_test"].episodes[0].episode_number, 1);
         assert_eq!(reordered.series["ser_test"].episodes[1].video_id, "a");
+
+        let updated_pl = mgr
+            .update_playlist_videos(
+                "ser_test",
+                vec![
+                    PlaylistVideoItem { video_id: "c".into(), custom_title: Some("Clip C".into()) },
+                    PlaylistVideoItem { video_id: "b".into(), custom_title: None },
+                ],
+                vec!["a".into()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated_pl.series["ser_test"].episodes.len(), 2);
+        assert_eq!(updated_pl.series["ser_test"].episodes[0].video_id, "b");
+        assert_eq!(updated_pl.series["ser_test"].episodes[0].episode_number, 1);
+        assert_eq!(updated_pl.series["ser_test"].episodes[1].video_id, "c");
+        assert_eq!(updated_pl.series["ser_test"].episodes[1].episode_number, 2);
 
         let reloaded = load_meta(&dir);
         assert!(reloaded.playback["vid1"].completed);

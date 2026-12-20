@@ -7,8 +7,8 @@ const SeriesGrouping = (() => {
     /\b(?:tập|tap)\s*(\d{1,4})\b/i,
     // EP.05, Ep 12, Episode 4
     /\b(?:episode|ep)\.?\s*(\d{1,4})\b/i,
-    // Phần 2, Part 2, Pt. 2, Bài 3, Chương 4, Hồi 5, Kỳ 6
-    /\b(?:phần|phan|part|pt|bài|bai|chương|chuong|hồi|hoi|kỳ|ky)\.?\s*(\d{1,4})\b/i,
+    // Phần 2, Part 2, Pt. 2, P1, Bài 3, Chương 4, Hồi 5, Kỳ 6
+    /\b(?:phần|phan|part|pt|p|bài|bai|chương|chuong|hồi|hoi|kỳ|ky)\.?\s*(\d{1,4})\b/i,
     // 第104集, 第12话
     /第\s*(\d{1,4})\s*[集话話]/,
     // (1/5) or [2/6]
@@ -50,7 +50,7 @@ const SeriesGrouping = (() => {
       }
 
       const idx = match.index ?? 0;
-      const before = normalizeStem(clean.slice(0, idx));
+      const before = normalizeStem(clean.slice(0, idx).replace(/\bFULL\s*$/i, ''));
       const stemSource = before.length >= 2 ? before : normalizeStem(clean.replace(match[0], ''));
       if (stemSource.length < 2) return null;
 
@@ -106,11 +106,16 @@ const SeriesGrouping = (() => {
     return suggestions;
   };
 
+  const resolveChannelName = (item) => {
+    if (!item) return 'Thư mục gốc';
+    return item.channelFolder || (item.origin === 'local' ? 'Nhập từ máy tính' : 'Thư mục gốc');
+  };
+
   const groupByChannel = (items = []) => {
     const map = new Map();
     for (const item of Array.isArray(items) ? items : []) {
       if (!item) continue;
-      const name = item.channelFolder || (item.origin === 'local' ? 'Nhập từ máy tính' : 'Thư mục gốc');
+      const name = resolveChannelName(item);
       const group = map.get(name) || { name, items: [], totalSize: 0 };
       group.items.push(item);
       if (Number.isFinite(Number(item.size))) {
@@ -121,10 +126,117 @@ const SeriesGrouping = (() => {
     return Array.from(map.values()).sort((a, b) => b.items.length - a.items.length);
   };
 
+  const playlistsForVideo = (playlists = [], videoId) => {
+    if (!videoId) return [];
+    const list = Array.isArray(playlists) ? playlists : Object.values(playlists || {});
+    return list.filter(
+      (pl) => pl && !pl.deleted && (pl.episodes || []).some((ep) => ep?.videoId === videoId),
+    );
+  };
+
+  const playlistsForChannel = (playlists = [], channelName, itemById = new Map()) => {
+    if (!channelName) return [];
+    const list = Array.isArray(playlists) ? playlists : Object.values(playlists || {});
+    const matched = [];
+    for (const pl of list) {
+      if (!pl || pl.deleted) continue;
+      const eps = pl.episodes || [];
+      const chanSet = new Set();
+      let hasMemberInChannel = pl.channelFolder === channelName;
+      for (const ep of eps) {
+        const it = itemById instanceof Map ? itemById.get(ep.videoId) : itemById?.[ep.videoId];
+        if (!it) continue;
+        const ch = resolveChannelName(it);
+        chanSet.add(ch);
+        if (ch === channelName) hasMemberInChannel = true;
+      }
+      if (hasMemberInChannel) {
+        matched.push({
+          ...pl,
+          isMultiChannel: chanSet.size > 1 || (!pl.channelFolder && chanSet.size > 0),
+        });
+      }
+    }
+    return matched;
+  };
+
+  const computePlaylistStats = (playlist, itemById = new Map()) => {
+    const eps = Array.isArray(playlist?.episodes) ? playlist.episodes : [];
+    let totalDurationSec = 0;
+    let watchedCount = 0;
+    const channels = new Set();
+    for (const ep of eps) {
+      const it = itemById instanceof Map ? itemById.get(ep.videoId) : itemById?.[ep.videoId];
+      if (!it) continue;
+      const dur = Number(it.durationSec || it.playback?.durationSec || 0);
+      if (dur > 0) totalDurationSec += dur;
+      if (it.playback?.completed) watchedCount += 1;
+      channels.add(resolveChannelName(it));
+    }
+    const coverVideoId = (playlist?.coverVideoId && eps.some((e) => e.videoId === playlist.coverVideoId))
+      ? playlist.coverVideoId
+      : (eps[0]?.videoId || null);
+    const channelLabel = playlist?.channelFolder
+      || (channels.size === 1 ? Array.from(channels)[0] : (channels.size > 1 ? 'Đa kênh' : 'Playlist'));
+    return {
+      videoCount: eps.length,
+      totalDurationSec,
+      watchedCount,
+      coverVideoId,
+      channelLabel,
+    };
+  };
+
+  const suggestPlaylistTitle = (selectedItems = [], fallbackChannel = '') => {
+    const items = Array.isArray(selectedItems) ? selectedItems.filter(Boolean) : [];
+    if (!items.length) return fallbackChannel ? `${fallbackChannel} — Playlist` : 'Playlist mới';
+    if (items.length === 1) {
+      const parsed = extractEpisodePattern(items[0].title || '');
+      return parsed?.baseStem || normalizeStem(items[0].title || '') || 'Playlist mới';
+    }
+    const stemCounts = new Map();
+    for (const it of items) {
+      const parsed = extractEpisodePattern(it.title || '');
+      if (parsed?.baseStem) {
+        const key = parsed.baseStem.toLowerCase();
+        const cur = stemCounts.get(key) || { stem: parsed.baseStem, count: 0 };
+        cur.count += 1;
+        stemCounts.set(key, cur);
+      }
+    }
+    let bestStem = null;
+    for (const entry of stemCounts.values()) {
+      if (entry.count >= 2 && (!bestStem || entry.count > bestStem.count)) {
+        bestStem = entry;
+      }
+    }
+    if (bestStem) return bestStem.stem;
+
+    const cleanTitles = items.map((it) => normalizeStem(it.title || '')).filter(Boolean);
+    if (cleanTitles.length >= 2) {
+      let prefix = cleanTitles[0];
+      for (let i = 1; i < cleanTitles.length; i += 1) {
+        while (prefix && !cleanTitles[i].toLowerCase().startsWith(prefix.toLowerCase())) {
+          prefix = prefix.slice(0, -1);
+        }
+      }
+      prefix = prefix.replace(/[\s\-–—:|.,]+$/g, '').trim();
+      if (prefix.length >= 6 && prefix.includes(' ')) {
+        return prefix;
+      }
+    }
+    return fallbackChannel ? `${fallbackChannel} — Playlist` : 'Playlist mới';
+  };
+
   return {
     extractEpisodePattern,
     suggestSeriesGroups,
     groupByChannel,
+    resolveChannelName,
+    playlistsForVideo,
+    playlistsForChannel,
+    computePlaylistStats,
+    suggestPlaylistTitle,
   };
 })();
 

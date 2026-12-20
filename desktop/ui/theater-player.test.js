@@ -49,3 +49,13 @@ test('pickDefaultLibraryItem prioritizes most recent in-progress video', () => {
   assert.equal(TheaterPlayer.pickDefaultLibraryItem([{ videoId: 'v0' }]).videoId, 'v0');
   assert.equal(TheaterPlayer.pickDefaultLibraryItem([]), null);
 });
+
+test('buildShuffledQueue keeps startVideoId first and preserves all unique items', () => {
+  const ids = ['v1', 'v2', 'v3', 'v4', 'v2'];
+  const q = TheaterPlayer.buildShuffledQueue(ids, 'v3', () => 0.25);
+  assert.equal(q[0], 'v3');
+  assert.equal(q.length, 4);
+  assert.deepEqual(new Set(q), new Set(['v1', 'v2', 'v3', 'v4']));
+  assert.equal(TheaterPlayer.getNextQueueVideoId(q, 'v3'), q[1]);
+  assert.equal(TheaterPlayer.getNextQueueVideoId(q, q[3]), null);
+});

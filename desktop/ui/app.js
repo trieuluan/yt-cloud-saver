@@ -4038,11 +4038,11 @@ const theaterCtrl = viewPlayer && typeof TheaterPlayer !== 'undefined'
         }
       },
       onBackToGallery: () => switchTab('gallery'),
-      onPlayLibraryItem: (videoId, currentSer) => {
+      onPlayLibraryItem: (videoId, currentSer, opts = {}) => {
         const item = getMergedGalleryItems().find((i) => i.videoId === videoId);
         if (item && theaterCtrl) {
           const ser = currentSer || findSeriesForVideo(videoId);
-          theaterCtrl.openVideo(item, ser, { autoPlay: true });
+          theaterCtrl.openVideo(item, ser, { autoPlay: true, ...opts });
         }
       },
       onOpenSeries: (seriesId, nextVideoId) => {
@@ -4065,10 +4065,23 @@ const galleryCtrl = viewGallery && typeof GalleryView !== 'undefined'
   ? GalleryView.createController({
       container: viewGallery,
       getServerBase: () => `http://${latestServerHost}:${latestServerPort}`,
+      getLibraryMeta: () => latestLibraryMeta,
       onPlayVideo: (item) => {
         if (!theaterCtrl) return;
         switchTab('player');
         theaterCtrl.openVideo(item, findSeriesForVideo(item.videoId));
+      },
+      onPlayVideoList: (videoIds) => {
+        if (!theaterCtrl || !Array.isArray(videoIds) || !videoIds.length) return;
+        const first = getMergedGalleryItems().find((i) => i.videoId === videoIds[0]);
+        if (!first) return;
+        switchTab('player');
+        theaterCtrl.openVideo(first, null, {
+          autoPlay: true,
+          openPlaylistTab: true,
+          customQueueIds: videoIds,
+          customQueueLabel: `Danh sách đã chọn (${videoIds.length} video)`,
+        });
       },
       onDownloadVideo: (videoId) => startCloudDownload(videoId),
       onRevealLocal: (path) => invoke('reveal_in_finder', { path }).catch(() => {}),
@@ -4084,6 +4097,45 @@ const galleryCtrl = viewGallery && typeof GalleryView !== 'undefined'
         if (seriesCtrl) seriesCtrl.selectSeries(seriesId);
         switchTab('series');
       },
+      onToggleVideoInPlaylist: async (playlistId, videoIds, checked, itemsSnapshot) => {
+        const byId = new Map((itemsSnapshot || []).map((i) => [i.videoId, i]));
+        const addVideos = checked
+          ? videoIds.map((vid) => ({ videoId: vid, customTitle: byId.get(vid)?.title || null }))
+          : [];
+        const removeVideoIds = checked ? [] : videoIds;
+        const nextMeta = await invoke('update_playlist_videos', {
+          playlistId,
+          addVideos,
+          removeVideoIds,
+        });
+        latestLibraryMeta = nextMeta;
+        renderMediaWorkspaces();
+        const plTitle = nextMeta?.series?.[playlistId]?.title || 'Playlist';
+        showToast(checked ? `Đã lưu vào «${plTitle}»` : `Đã gỡ khỏi «${plTitle}»`);
+      },
+      onCreatePlaylistWithVideos: async (title, videoIds, itemsSnapshot) => {
+        const byId = new Map((itemsSnapshot || []).map((i) => [i.videoId, i]));
+        const firstItem = byId.get(videoIds[0]);
+        const episodes = videoIds.map((vid, idx) => ({
+          videoId: vid,
+          episodeNumber: idx + 1,
+          customTitle: byId.get(vid)?.title || vid,
+        }));
+        const nextMeta = await invoke('upsert_series', {
+          series: {
+            id: null,
+            title,
+            description: null,
+            coverVideoId: videoIds[0] || null,
+            channelFolder: firstItem?.channelFolder || null,
+            autoNext: true,
+            episodes,
+          },
+        });
+        latestLibraryMeta = nextMeta;
+        renderMediaWorkspaces();
+        showToast(`Đã tạo Playlist «${title}» (${episodes.length} video)`);
+      },
       onSyncDrive: () => runSyncDrive(),
       escapeHtml,
     })
@@ -4092,12 +4144,13 @@ const galleryCtrl = viewGallery && typeof GalleryView !== 'undefined'
 const seriesCtrl = viewSeries && typeof SeriesView !== 'undefined'
   ? SeriesView.createController({
       container: viewSeries,
+      getServerBase: () => `http://${latestServerHost}:${latestServerPort}`,
       invokeCmd: (cmd, args) => invoke(cmd, args),
-      onPlayEpisode: (videoId, ser) => {
+      onPlayEpisode: (videoId, ser, playOpts = {}) => {
         const item = getMergedGalleryItems().find((i) => i.videoId === videoId);
         if (item && theaterCtrl) {
           switchTab('player');
-          theaterCtrl.openVideo(item, ser);
+          theaterCtrl.openVideo(item, ser, playOpts);
         }
       },
       onMetaUpdated: (meta) => {
@@ -4133,7 +4186,7 @@ function renderMediaWorkspaces() {
   if (gCountEl) gCountEl.textContent = String(merged.length);
   if (sCountEl) {
     sCountEl.textContent = String(collectionCount);
-    sCountEl.title = `${activeSeriesCount} Series · ${channelGroups.length} Kênh & Thư mục`;
+    sCountEl.title = `${activeSeriesCount} Playlist · ${channelGroups.length} Kênh & Thư mục`;
   }
   if (dMetaEl) {
     const localCnt = merged.filter((i) => i.localPath).length;

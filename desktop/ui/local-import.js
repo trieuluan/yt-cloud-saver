@@ -75,8 +75,8 @@ const LocalImportView = (() => {
                 <input id="impFolderInput" type="text" value="${escapeHtml(targetFolder)}" placeholder="Local Imports" />
               </label>
               <label class="opt-box">
-                <span class="opt-label">Gom vào Series (tuỳ chọn)</span>
-                <input id="impSeriesInput" type="text" value="${escapeHtml(seriesTitle)}" placeholder="VD: Hồ Sơ Tam Thể" />
+                <span class="opt-label">Thêm vào Playlist (tuỳ chọn)</span>
+                <input id="impSeriesInput" type="text" value="${escapeHtml(seriesTitle)}" placeholder="VD: Khoá học Rust Async" />
               </label>
               <div class="opt-box" style="justify-content:center;gap:6px;">
                 <label class="toggle-row" style="font-size:11.5px;">

@@ -19,7 +19,9 @@ mod yamnet;
 
 use config::{load_config, save_config, AppConfig, ConfigPatch, SubtitleEmbedMode};
 use jobs::{build_cloud_library, CloudLibraryItem, EnqueueRequest, Job, JobManager, SavedIdsCache};
-use library_meta::{LibraryMeta, LibraryMetaManager, PlaybackProgress, SeriesInput, VideoMetaEntry};
+use library_meta::{
+    LibraryMeta, LibraryMetaManager, PlaybackProgress, PlaylistVideoItem, SeriesInput, VideoMetaEntry,
+};
 use rclone_stream::RcloneServeManager;
 use serde::Serialize;
 use server::{is_valid_youtube_url, start_server, ServerState};
@@ -123,6 +125,19 @@ async fn update_video_meta(
 #[tauri::command]
 async fn upsert_series(state: State<'_, AppState>, series: SeriesInput) -> Result<LibraryMeta, String> {
     state.library_meta.upsert_series(series).await
+}
+
+#[tauri::command]
+async fn update_playlist_videos(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    add_videos: Vec<PlaylistVideoItem>,
+    remove_video_ids: Vec<String>,
+) -> Result<LibraryMeta, String> {
+    state
+        .library_meta
+        .update_playlist_videos(&playlist_id, add_videos, remove_video_ids)
+        .await
 }
 
 #[tauri::command]
@@ -302,6 +317,7 @@ async fn enqueue_local_imports(
                 .upsert_series(SeriesInput {
                     id: existing.map(|s| s.id),
                     title: series_title.to_string(),
+                    description: None,
                     cover_video_id: Some(probed.video_id.clone()),
                     channel_folder: req.target_folder.clone(),
                     auto_next: Some(true),
@@ -1259,6 +1275,7 @@ pub fn run() {
             save_playback_progress,
             update_video_meta,
             upsert_series,
+            update_playlist_videos,
             delete_series,
             reorder_series_episodes,
             dismiss_series_suggestion,

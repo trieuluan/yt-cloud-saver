@@ -51,3 +51,33 @@ test('suggestSeriesGroups groups ungrouped multi-episode videos and skips dismis
   const dismissed = SeriesGrouping.suggestSeriesGroups(items, existing, [suggestions[0].signature]);
   assert.equal(dismissed.length, 0);
 });
+
+test('playlistsForVideo, playlistsForChannel, computePlaylistStats, and suggestPlaylistTitle', () => {
+  const items = [
+    { videoId: 'v1', title: 'Tiên Nghịch — FULL P1: Kết Đan', channelFolder: 'Bilibili', durationSec: 120, playback: { completed: true } },
+    { videoId: 'v2', title: 'Tiên Nghịch — FULL P2: Hoá Thần', channelFolder: 'Bilibili', durationSec: 180, playback: { completed: false } },
+    { videoId: 'v3', title: 'Rust Async Internals', channelFolder: 'Fireship', durationSec: 200, playback: { completed: false } },
+  ];
+  const itemById = new Map(items.map((i) => [i.videoId, i]));
+  const pls = [
+    { id: 'p1', title: 'Bilibili Mix', channelFolder: 'Bilibili', episodes: [{ videoId: 'v1' }, { videoId: 'v2' }] },
+    { id: 'p2', title: 'Weekend Watch', channelFolder: null, episodes: [{ videoId: 'v2' }, { videoId: 'v3' }] },
+  ];
+
+  // 1 video can belong to multiple playlists
+  assert.deepEqual(SeriesGrouping.playlistsForVideo(pls, 'v2').map((p) => p.id), ['p1', 'p2']);
+
+  // Channel sees both channel-scoped and cross-channel playlists containing its videos
+  const chPls = SeriesGrouping.playlistsForChannel(pls, 'Bilibili', itemById);
+  assert.equal(chPls.length, 2);
+  assert.equal(chPls[1].isMultiChannel, true);
+
+  const stats = SeriesGrouping.computePlaylistStats(pls[0], itemById);
+  assert.equal(stats.videoCount, 2);
+  assert.equal(stats.totalDurationSec, 300);
+  assert.equal(stats.watchedCount, 1);
+  assert.equal(stats.coverVideoId, 'v1');
+
+  assert.equal(SeriesGrouping.suggestPlaylistTitle([items[0], items[1]], 'Bilibili'), 'Tiên Nghịch');
+  assert.equal(SeriesGrouping.suggestPlaylistTitle([items[0], items[2]], 'Bilibili'), 'Bilibili — Playlist');
+});
