@@ -3,6 +3,8 @@ const TheaterPlayer = (() => {
   const PLAYBACK_RATES = [0.75, 1.0, 1.25, 1.5, 2.0];
   const FONT_SIZES = [14, 16, 18, 21];
 
+  const shortcutAction = (key) => ({ ' ': 'play', k: 'play', ArrowLeft: 'back5', j: 'back10', ArrowRight: 'forward5', l: 'forward10', m: 'mute', f: 'fullscreen', c: 'subtitles' }[key] || null);
+
   const nextSubMode = (current) => {
     const idx = SUB_MODES.indexOf(current);
     return SUB_MODES[(idx + 1) % SUB_MODES.length];
@@ -144,6 +146,8 @@ const TheaterPlayer = (() => {
     let duckRestoreTimer = null;
     let activeRaf = null;
     let isScrubbing = false;
+    let controlsTimer = null;
+    let feedbackTimer = null;
     const ttsCache = new Map();
 
     const clearDuckRestoreTimer = () => {
@@ -205,6 +209,8 @@ const TheaterPlayer = (() => {
 
     const teardownMedia = () => {
       mediaLoadSeq += 1;
+      clearTimeout(controlsTimer);
+      clearTimeout(feedbackTimer);
       stopDub(true);
       clearAutoNextTimer();
       if (activeRaf) {
@@ -357,24 +363,12 @@ const TheaterPlayer = (() => {
     const setStagedPaused = (staged) => {
       isStagedPaused = Boolean(staged);
       const resumeEl = container.querySelector('#tpResumeOverlay');
-      if (resumeEl) resumeEl.classList.toggle('hidden', !isStagedPaused);
-      // Hide subtitle & OCR sign overlays while the Continue Watching card is visible.
-      if (isStagedPaused) {
-        const box = container.querySelector('#tpSubOverlay');
-        const signEl = container.querySelector('#tpSignPill');
-        if (box) box.classList.add('hidden');
-        if (signEl) signEl.classList.add('hidden');
-      }
+      if (resumeEl && !isStagedPaused) resumeEl.classList.add('hidden');
     };
 
     const renderSubOverlay = (cue, activeSign) => {
       const box = container.querySelector('#tpSubOverlay');
       const signEl = container.querySelector('#tpSignPill');
-      if (isStagedPaused) {
-        if (box) box.classList.add('hidden');
-        if (signEl) signEl.classList.add('hidden');
-        return;
-      }
       if (signEl) {
         if (activeSign?.translated || activeSign?.original) {
           signEl.textContent = `[Bảng chữ OCR] ${activeSign.translated || activeSign.original}`;
@@ -413,12 +407,18 @@ const TheaterPlayer = (() => {
       const knobEl = container.querySelector('#tpSeekKnob');
       const bufEl = container.querySelector('#tpSeekBuf');
       const playBtn = container.querySelector('#tpPlayToggle');
+      const timeline = container.querySelector('#tpTimeline');
       const dur = Number(v.duration) || Number(currentItem.durationSec) || 0;
       const pos = Number(v.currentTime) || 0;
 
+      if (timeline) {
+        timeline.setAttribute('aria-valuemax', String(Math.floor(dur)));
+        timeline.setAttribute('aria-valuenow', String(Math.floor(pos)));
+        timeline.setAttribute('aria-valuetext', `${formatTime(pos)} / ${formatTime(dur)}`);
+      }
       if (curEl) curEl.textContent = formatTime(pos);
       if (durEl) durEl.textContent = formatTime(dur);
-      if (!isScrubbing && dur > 0) {
+      if (dur > 0) {
         const pct = Math.min(100, Math.max(0, (pos / dur) * 100));
         if (fillEl) fillEl.style.width = `${pct}%`;
         if (knobEl) knobEl.style.left = `${pct}%`;
@@ -428,7 +428,8 @@ const TheaterPlayer = (() => {
         bufEl.style.width = `${Math.min(100, Math.max(0, (bufEnd / dur) * 100))}%`;
       }
       if (playBtn) {
-        playBtn.textContent = v.paused ? '▶ Phát' : '⏸ Dừng';
+        playBtn.textContent = v.paused ? '▶' : '⏸';
+        playBtn.setAttribute('aria-label', v.paused ? 'Phát' : 'Dừng');
       }
     };
 
@@ -498,31 +499,6 @@ const TheaterPlayer = (() => {
           durationSec: it?.durationSec || it?.playback?.durationSec || 0,
         };
       });
-    };
-
-    const buildQuickShelfItems = () => {
-      if (!currentItem) return [];
-      const picked = [currentItem];
-      const seen = new Set([currentItem.videoId]);
-      const nextVid = getNextTargetVideoId();
-      if (nextVid && !seen.has(nextVid)) {
-        const nextItem = librarySnapshot.find((i) => i.videoId === nextVid) || {
-          videoId: nextVid,
-          title: nextVid,
-          durationSec: 0,
-          hasSub: true,
-        };
-        picked.push({ ...nextItem, _shelfRole: 'next' });
-        seen.add(nextVid);
-      }
-      const others = librarySnapshot.filter((i) => i && i.videoId && !seen.has(i.videoId));
-      others.sort((a, b) => Date.parse(b.playback?.lastWatchedAt || 0) - Date.parse(a.playback?.lastWatchedAt || 0));
-      for (const item of others) {
-        if (picked.length >= 3) break;
-        picked.push(item);
-        seen.add(item.videoId);
-      }
-      return picked;
     };
 
     const updateDynamicPanels = () => {
@@ -596,29 +572,6 @@ const TheaterPlayer = (() => {
                 </div>`).join('')
             : `<p class="empty" style="padding:16px 8px;">${cues.length ? 'Không tìm thấy câu thoại phù hợp.' : 'Video này chưa có phụ đề dịch. Bấm "Dịch AI" từ thư viện để tạo phụ đề.'}</p>`;
         }
-      }
-
-      const shelfEl = container.querySelector('#tpQuickShelf');
-      if (shelfEl) {
-        const shelfItems = buildQuickShelfItems();
-        shelfEl.innerHTML = shelfItems.map((it) => {
-          const isCur = it.videoId === currentItem.videoId;
-          const pos = Number(it.playback?.positionSec || 0);
-          const dur = Number(it.playback?.durationSec || it.durationSec || 0);
-          const sub = isCur
-            ? `Đang nạp${pos > 3 ? ` · ${formatTime(pos)}` : ''}${dur > 0 ? ` / ${formatTime(dur)}` : ''}`
-            : it._shelfRole === 'next'
-              ? `Video kế tiếp${dur > 0 ? ` · ${formatTime(dur)}` : ''}`
-              : (pos > 3 && !it.playback?.completed ? `Xem dở · ${formatTime(pos)}` : (dur > 0 ? formatTime(dur) : 'Sẵn sàng phát'));
-          return `
-            <button class="tp-pick-card${isCur ? ' current' : ''}" type="button" data-tp-pick="${escapeHtml(it.videoId)}">
-              <div class="tp-pick-dot">${isCur ? '▶' : (it._shelfRole === 'next' ? '⏭' : '🕒')}</div>
-              <div class="tp-pick-info">
-                <div class="tp-pick-title">${escapeHtml(it.title || it.videoId)}</div>
-                <div class="tp-pick-sub">${escapeHtml(sub)}</div>
-              </div>
-            </button>`;
-        }).join('');
       }
 
       const resumeMeta = container.querySelector('#tpResumeSubCount');
@@ -695,6 +648,7 @@ const TheaterPlayer = (() => {
                 </div>
               </div>
 
+              <div id="tpFeedback" class="tp-feedback" aria-hidden="true"></div>
               <div id="tpSubOverlay" class="tp-sub-overlay hidden"></div>
               <div id="tpNextOverlay" class="tp-next-overlay hidden">
                 <div>
@@ -706,21 +660,19 @@ const TheaterPlayer = (() => {
                   <button class="btn-ghost btn-xs" type="button" data-tp-cancel-next>Huỷ</button>
                 </div>
               </div>
-            </div>
-
             <div class="tp-deck">
               <div class="tp-scrubber-row">
-                <span id="tpCurTime" class="mono-time">${formatTime(resumePos)}</span>
-                <div id="tpTimeline" class="tp-timeline" role="slider" aria-label="Thanh tua video" tabindex="0">
+                <div id="tpTimeline" class="tp-timeline" role="slider" aria-label="Thanh tua video" aria-valuemin="0" aria-valuemax="${Math.floor(resumeDur)}" aria-valuenow="${Math.floor(resumePos)}" tabindex="0">
                   <div id="tpSeekBuf" class="tp-timeline-buf"></div>
                   <div id="tpSeekFill" class="tp-timeline-fill" style="width:${resumePct}%"></div>
+                  <span id="tpSeekTooltip" class="tp-seek-tooltip"></span>
                   <div id="tpSeekKnob" class="tp-timeline-knob" style="left:${resumePct}%"></div>
                 </div>
-                <span id="tpDurTime" class="mono-time">${formatTime(resumeDur)}</span>
               </div>
               <div class="tp-controls-row">
                 <div class="tp-ctrl-group">
-                  <button id="tpPlayToggle" class="btn-primary btn-xs" type="button">${isStagedPaused ? '▶ Phát' : '⏸ Dừng'}</button>
+                  <button id="tpPlayToggle" class="btn-ghost btn-xs" type="button" aria-label="Phát hoặc dừng">${isStagedPaused ? '▶' : '⏸'}</button>
+                  ${nextVid ? '<button class="btn-ghost btn-xs" type="button" data-tp-play-next aria-label="Video kế tiếp">⏭</button>' : ''}
                   <button id="tpBack5Btn" class="btn-ghost btn-xs" type="button" title="Lùi 5 giây">↺ 5s</button>
                   <button id="tpFwd5Btn" class="btn-ghost btn-xs" type="button" title="Tiến 5 giây">5s ↻</button>
                   <div class="tp-vol-box" title="Âm lượng video gốc">
@@ -728,6 +680,7 @@ const TheaterPlayer = (() => {
                     <input id="tpVolumeSlider" class="tp-vol-slider" type="range" min="0" max="100" value="${Math.round(normalVolume * 100)}" aria-label="Thanh trượt âm lượng" />
                     <span id="tpVolumeLabel" class="tp-vol-pct">${Math.round(normalVolume * 100)}%</span>
                   </div>
+                  <span class="tp-time mono-time"><span id="tpCurTime">${formatTime(resumePos)}</span> / <span id="tpDurTime">${formatTime(resumeDur)}</span></span>
                 </div>
                 <div class="tp-ctrl-group">
                   <button id="tpSubBtn" class="btn-ghost btn-xs${subMode !== 'off' ? ' is-on' : ''}" type="button">${subModeLabel(subMode)}</button>
@@ -738,7 +691,7 @@ const TheaterPlayer = (() => {
               </div>
             </div>
 
-            <div id="tpQuickShelf" class="tp-quick-shelf"></div>
+            </div>
           </div>
 
           <aside class="tp-rail" aria-label="Phụ đề và danh sách phát">
@@ -778,9 +731,12 @@ const TheaterPlayer = (() => {
         };
         v.onplay = () => {
           setStagedPaused(false);
+          showControls();
           syncTransportUi(v);
         };
         v.onpause = () => {
+          setStagedPaused(true);
+          showControls();
           stopDub(false);
           persistProgress(true);
           syncTransportUi(v);
@@ -836,10 +792,90 @@ const TheaterPlayer = (() => {
       syncTransportUi(v);
     };
 
+    const showControls = () => {
+      const stage = container.querySelector('#tpStage');
+      const video = container.querySelector('#tpVideo');
+      if (!stage || !video) return;
+      stage.classList.remove('tp-idle');
+      clearTimeout(controlsTimer);
+      if (!video.paused && !isStagedPaused) {
+        controlsTimer = setTimeout(() => {
+          if (!video.paused && !isStagedPaused && !stage.contains(document.activeElement)) stage.classList.add('tp-idle');
+        }, 2500);
+      }
+    };
+
+    const showFeedback = (text) => {
+      const icon = container.querySelector('#tpFeedback');
+      if (!icon) return;
+      icon.textContent = text;
+      icon.classList.remove('visible');
+      void icon.offsetWidth;
+      icon.classList.add('visible');
+      clearTimeout(feedbackTimer);
+      feedbackTimer = setTimeout(() => icon.classList.remove('visible'), 450);
+    };
+
+    const togglePlayback = (video, feedback = false) => {
+      if (!video) return;
+      const wasPaused = video.paused;
+      if (wasPaused) {
+        setStagedPaused(false);
+        video.play().catch(() => { setStagedPaused(true); showControls(); });
+      } else {
+        setStagedPaused(true);
+        video.pause();
+      }
+      if (feedback) showFeedback(wasPaused ? '▶' : '⏸');
+      showControls();
+    };
+
+    container.addEventListener('mousemove', (event) => {
+      if (!event.target.closest('#tpStage')) return;
+      showControls();
+      const timeline = event.target.closest('#tpTimeline');
+      const tooltip = container.querySelector('#tpSeekTooltip');
+      const video = container.querySelector('#tpVideo');
+      if (timeline && tooltip && video) {
+        const rect = timeline.getBoundingClientRect();
+        const fraction = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+        tooltip.style.left = `${fraction * 100}%`;
+        tooltip.textContent = formatTime(fraction * (Number(video.duration) || Number(currentItem?.durationSec) || 0));
+      }
+    });
+    container.addEventListener('mouseenter', showControls, true);
+    container.addEventListener('focusin', (event) => { if (event.target.closest('#tpStage')) showControls(); });
+    container.addEventListener('focusout', (event) => { if (event.target.closest('#tpStage')) showControls(); });
+    container.addEventListener('dblclick', (event) => {
+      if (event.target.id === 'tpVideo') container.querySelector('#tpFullscreenBtn')?.click();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (!currentItem || !container.isConnected || !container.getClientRects().length || event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])') || event.altKey || event.ctrlKey || event.metaKey) return;
+      const action = shortcutAction(event.key.length === 1 ? event.key.toLowerCase() : event.key);
+      if (!action) return;
+      const video = container.querySelector('#tpVideo');
+      if (!video) return;
+      event.preventDefault();
+      showControls();
+      if (action === 'play') togglePlayback(video, true);
+      else if (action === 'mute') {
+        container.querySelector('#tpMuteBtn')?.click();
+        showFeedback(isMuted ? '🔇' : '🔊');
+      }
+      else if (action === 'fullscreen') container.querySelector('#tpFullscreenBtn')?.click();
+      else if (action === 'subtitles') container.querySelector('#tpSubBtn')?.click();
+      else {
+        const delta = { back5: -5, back10: -10, forward5: 5, forward10: 10 }[action];
+        video.currentTime = Math.max(0, Math.min(Number(video.duration) || Infinity, (video.currentTime || 0) + delta));
+        showFeedback(`${delta > 0 ? '+' : '−'}${Math.abs(delta)}s`);
+      }
+    });
+
     container.addEventListener('pointerdown', (e) => {
       const timeline = e.target.closest('#tpTimeline');
       if (!timeline) return;
       isScrubbing = true;
+      timeline.classList.add('is-scrubbing');
       const rect = timeline.getBoundingClientRect();
       if (rect.width > 0) seekToFraction((e.clientX - rect.left) / rect.width);
       const onMove = (ev) => {
@@ -849,6 +885,7 @@ const TheaterPlayer = (() => {
       };
       const onUp = () => {
         isScrubbing = false;
+        timeline.classList.remove('is-scrubbing');
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
       };
@@ -873,6 +910,7 @@ const TheaterPlayer = (() => {
     });
 
     container.addEventListener('click', (e) => {
+      if (e.target.id === 'tpVideo') { togglePlayback(e.target, true); return; }
       if (e.target.closest('[data-tp-back]')) {
         teardownMedia();
         persistProgress(true);
@@ -895,14 +933,7 @@ const TheaterPlayer = (() => {
         return;
       }
       if (e.target.closest('#tpPlayToggle')) {
-        const v = container.querySelector('#tpVideo');
-        if (!v) return;
-        if (v.paused) {
-          setStagedPaused(false);
-          v.play().catch(() => {});
-        } else {
-          v.pause();
-        }
+        togglePlayback(container.querySelector('#tpVideo'));
         return;
       }
       if (e.target.closest('#tpBack5Btn')) {
@@ -1120,7 +1151,7 @@ const TheaterPlayer = (() => {
       if (currentItem) {
         const updated = librarySnapshot.find((i) => i.videoId === currentItem.videoId);
         if (updated) currentItem = updated;
-        if (container.querySelector('#tpQuickShelf')) {
+        if (container.querySelector('#tpDrawerBody')) {
           updateDynamicPanels();
         }
       }
@@ -1159,6 +1190,7 @@ const TheaterPlayer = (() => {
 
   return {
     SUB_MODES,
+    shortcutAction,
     nextSubMode,
     subModeLabel,
     formatTime,

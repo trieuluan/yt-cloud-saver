@@ -59,3 +59,58 @@ test('buildShuffledQueue keeps startVideoId first and preserves all unique items
   assert.equal(TheaterPlayer.getNextQueueVideoId(q, 'v3'), q[1]);
   assert.equal(TheaterPlayer.getNextQueueVideoId(q, q[3]), null);
 });
+
+test('shortcutAction maps player shortcuts without intercepting other keys', () => {
+  const shortcuts = { ' ': 'play', k: 'play', ArrowLeft: 'back5', j: 'back10', ArrowRight: 'forward5', l: 'forward10', m: 'mute', f: 'fullscreen', c: 'subtitles' };
+  for (const [key, action] of Object.entries(shortcuts)) assert.equal(TheaterPlayer.shortcutAction(key), action);
+  assert.equal(TheaterPlayer.shortcutAction('x'), null);
+});
+
+test('pause survives metadata reload and play toggle resumes', async () => {
+  const saved = { document: global.document, fetch: global.fetch, requestAnimationFrame: global.requestAnimationFrame, cancelAnimationFrame: global.cancelAnimationFrame };
+  const handlers = {};
+  const element = () => ({ classList: { add() {}, remove() {}, toggle() {} }, style: {}, setAttribute() {}, getAttribute() {}, closest() { return null; } });
+  const nodes = new Map();
+  const video = Object.assign(element(), {
+    paused: true, duration: 100, currentTime: 0, buffered: { length: 0 }, plays: 0,
+    play() { this.paused = false; this.plays++; this.onplay?.(); return Promise.resolve(); },
+    pause() { this.paused = true; this.onpause?.(); },
+    removeAttribute() {}, load() {},
+  });
+  nodes.set('#tpVideo', video);
+  const container = {
+    isConnected: true, getClientRects: () => [1], addEventListener(type, fn) { handlers[type] = fn; },
+    querySelector(selector) { if (!nodes.has(selector)) nodes.set(selector, element()); return nodes.get(selector); },
+    querySelectorAll: () => [], set innerHTML(value) {},
+  };
+  global.document = { addEventListener(type, fn) { handlers[type] = fn; }, activeElement: null };
+  global.fetch = async () => ({ ok: false });
+  global.requestAnimationFrame = () => 1;
+  global.cancelAnimationFrame = () => {};
+  const stage = container.querySelector('#tpStage');
+  stage.contains = () => false;
+  try {
+    const controller = TheaterPlayer.createController({ container, invokeCmd: async () => ({}) });
+    await controller.openVideo({ videoId: 'video', title: 'Video', durationSec: 100 });
+    video.onloadedmetadata();
+    assert.equal(video.plays, 1);
+    const button = { id: 'tpPlayToggle', closest: (selector) => selector === '#tpPlayToggle' ? button : null };
+    handlers.click({ target: button });
+    assert.equal(video.paused, true);
+    video.onloadedmetadata();
+    assert.equal(video.plays, 1);
+    handlers.click({ target: button });
+    assert.equal(video.paused, false);
+    assert.equal(video.plays, 2);
+    video.id = 'tpVideo';
+    handlers.click({ target: video });
+    assert.equal(video.paused, true);
+    video.onloadedmetadata();
+    assert.equal(video.plays, 2);
+    handlers.keydown({ target: { closest: () => null }, key: 'k', preventDefault() {} });
+    assert.equal(video.paused, false);
+    controller.destroy();
+  } finally {
+    Object.assign(global, saved);
+  }
+});

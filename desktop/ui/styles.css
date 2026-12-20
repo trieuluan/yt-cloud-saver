@@ -7112,26 +7112,6 @@ body {
 .tp-vol-pct { font-family: var(--sub-mono); font-size: 10px; color: #94a3b8; font-variant-numeric: tabular-nums; min-width: 26px; text-align: right; }
 .tp-vol-pct.is-ducked { color: #86efac; }
 
-.tp-quick-shelf { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
-.tp-pick-card {
-  padding: 8px 10px;
-  border-radius: 9px;
-  background: #161b25;
-  border: 1px solid #212836;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  cursor: pointer;
-  text-align: left;
-  transition: border-color 150ms var(--sub-ease-out), background-color 150ms var(--sub-ease-out);
-}
-.tp-pick-card:hover { background: #1c2230; border-color: #3b4963; }
-.tp-pick-card.current { background: #152540; border-color: #2c4f82; }
-.tp-pick-dot { width: 30px; height: 30px; border-radius: 7px; background: #1e293b; display: flex; align-items: center; justify-content: center; font-size: 12px; flex-shrink: 0; color: #93c5fd; }
-.tp-pick-info { min-width: 0; flex: 1; }
-.tp-pick-title { font-size: 11.5px; font-weight: 600; color: #f1f5f9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tp-pick-sub { font-size: 10.5px; color: #8b96a9; font-family: var(--sub-mono); }
-
 .tp-rail {
   background: #161b25;
   border: 1px solid #2a3346;
@@ -7773,3 +7753,51 @@ body {
     transition-duration: 0ms !important;
   }
 }
+
+/* Theater overlay controls */
+.tp-stage { aspect-ratio: 16 / 9; }
+.tp-deck {
+  position: absolute;
+  z-index: 10;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  padding: 28px 14px 10px;
+  border: 0;
+  border-radius: 0;
+  background: linear-gradient(to top, rgba(0,0,0,0.88) 0%, rgba(0,0,0,0.45) 55%, transparent 100%);
+  transition: opacity 200ms ease;
+}
+.tp-idle { cursor: none; }
+.tp-idle .tp-deck { opacity: 0; pointer-events: none; }
+.tp-scrubber-row { padding: 6px 0; }
+.tp-timeline { height: 3px; border-radius: 0; background: rgba(255,255,255,.35); transition: height 120ms ease; }
+.tp-timeline:hover, .tp-timeline:focus-visible, .tp-timeline.is-scrubbing { height: 5px; }
+.tp-timeline-buf { background: rgba(255,255,255,.35); }
+.tp-timeline-fill { background: #ff0033; }
+.tp-timeline-knob { width: 12px; height: 12px; border: 0; background: #ff0033; transform: translate(-50%, -50%) scale(0); transition: transform 120ms ease; }
+.tp-timeline:hover .tp-timeline-knob, .tp-timeline:focus-visible .tp-timeline-knob, .tp-timeline.is-scrubbing .tp-timeline-knob { transform: translate(-50%, -50%) scale(1); }
+.tp-seek-tooltip { position: absolute; bottom: 14px; transform: translateX(-50%); padding: 3px 5px; border-radius: 3px; background: rgba(0,0,0,.85); color: white; font-size: 11px; opacity: 0; pointer-events: none; }
+.tp-timeline:hover .tp-seek-tooltip { opacity: 1; }
+.tp-controls-row .btn-ghost, .tp-controls-row .is-on, .tp-controls-row .is-dub-on { color: white; background: transparent; border-color: transparent; }
+.tp-controls-row .btn-ghost:hover, .tp-mute-btn:hover { background: rgba(255,255,255,.15); }
+.tp-vol-box { background: transparent; border: 0; padding: 0 3px; }
+.tp-vol-slider { accent-color: white; }
+.tp-vol-pct, .tp-time { color: white; white-space: nowrap; }
+.tp-sub-overlay { position: absolute; bottom: 92px; left: 50%; transform: translateX(-50%); margin: 0; transition: bottom 180ms ease; }
+.tp-idle .tp-sub-overlay { bottom: 20px; }
+.tp-next-overlay { bottom: 90px; }
+.tp-feedback { position: absolute; z-index: 5; left: 50%; top: 50%; transform: translate(-50%, -50%); display: grid; place-items: center; width: 64px; height: 64px; border-radius: 50%; background: rgba(0,0,0,.65); color: white; font-size: 28px; opacity: 0; pointer-events: none; transition: opacity 150ms ease; }
+.tp-feedback.visible { animation: tp-bezel 450ms ease-out forwards; }
+@keyframes tp-bezel {
+  0% { opacity: 1; transform: translate(-50%, -50%) scale(.85); }
+  100% { opacity: 0; transform: translate(-50%, -50%) scale(1.15); }
+}
+.tp-controls-row button, .tp-vol-slider { transition: background-color 120ms ease, transform 120ms ease; }
+.tp-controls-row button:active, .tp-vol-slider:active { transform: scale(.95); }
+@media (prefers-reduced-motion: reduce) {
+  .tp-deck, .tp-sub-overlay, .tp-timeline, .tp-timeline-knob, .tp-controls-row button, .tp-vol-slider { transition: none; }
+  .tp-feedback.visible { animation: none; opacity: 1; }
+}
+.tp-stage:fullscreen { border: 0; border-radius: 0; }
+@media (max-width: 800px) { .tp-controls-row { gap: 2px; } .tp-deck { padding-inline: 8px; } .tp-sub-overlay { bottom: 120px; } }
