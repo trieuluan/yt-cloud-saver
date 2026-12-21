@@ -9910,11 +9910,15 @@ body.tp-cinema-active .sidebar .drive-status.connected {
   font-weight: 600;
   color: #fff;
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .tp-settings-menu.is-wide .vm {
   font-size: 12px;
   color: var(--text-3);
   white-space: nowrap;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -10033,7 +10037,8 @@ body.tp-cinema-active .sidebar .drive-status.connected {
 .tp-rail-menu { display: none; flex: 1; min-height: 0; flex-direction: column; }
 .tp-rail-open.has-menu > :not(.tp-rail-menu) { display: none; }
 .tp-rail-open.has-menu > .tp-rail-menu { display: flex; }
-.tp-rail-menu-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-bottom: 1px solid #212836; }
+.tp-rail-menu .pop-hdl, .tp-rail-menu .tpm-title { flex: 1; }
+.tp-rail-menu [data-tp-rail-menu-close] { flex-shrink: 0; }
 .tp-rail-menu .tp-settings-menu, .tp-rail-menu .tp-settings-menu.is-wide, .tp-rail-menu .tp-sub-pop {
   position: static; width: auto; max-height: none; min-height: 0; flex: 1; border: 0; border-radius: 0; box-shadow: none; background: transparent; transform: none;
 }

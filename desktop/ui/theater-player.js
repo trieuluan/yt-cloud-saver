@@ -544,10 +544,10 @@ const TheaterPlayer = (() => {
       pop.innerHTML = `
         <div class="pop-hd">
           <div class="pop-hdl">
-            <button class="pop-back" type="button" data-tp-close-subpop aria-label="Đóng">${ICONS.back}</button>
             <span class="pop-title">Phụ đề &amp; Đè Hardsub</span>
           </div>
           <span class="tag ${hasOcrBox ? 'tok' : 'ta'}">${hasOcrBox ? 'Khớp OCR' : 'Tuỳ chỉnh'}</span>
+          <button class="btn-ghost btn-xs" type="button" data-tp-rail-menu-close aria-label="Đóng cài đặt">×</button>
         </div>
         <div class="pop-body">
           <div class="seg" role="group" aria-label="Chế độ phụ đề">
@@ -722,8 +722,8 @@ const TheaterPlayer = (() => {
       if (settingsView === 'fontsize') {
         menu.innerHTML = `
           <div class="tpm-header">
-            <button class="tpm-back-btn" type="button" data-tp-snav="root" aria-label="Quay lại">${ICONS.back}</button>
             <span class="tpm-title">Cỡ chữ phụ đề</span>
+            <button class="btn-ghost btn-xs" type="button" data-tp-rail-menu-close aria-label="Đóng cài đặt">×</button>
           </div>
           ${FONT_SIZES.map((px) => `
             <button class="tpm-opt${fontSize === px ? ' selected' : ''}" type="button" data-tp-sfont="${px}">
@@ -781,10 +781,10 @@ const TheaterPlayer = (() => {
         menu.innerHTML = `
           <div class="pop-hd">
             <div class="pop-hdl">
-              <button class="pop-back" type="button" data-tp-snav="root" aria-label="Quay lại">${ICONS.back}</button>
               <span class="pop-title">Thuyết minh AI</span>
             </div>
             <button class="sw${dubEnabled ? ' on' : ''}" type="button" data-tp-sdub-toggle="1"><i></i><span>${dubEnabled ? 'Đang bật' : 'Đang tắt'}</span></button>
+            <button class="btn-ghost btn-xs" type="button" data-tp-rail-menu-close aria-label="Đóng cài đặt">×</button>
           </div>
           <div class="pop-body">
             <div class="seg" role="tablist" aria-label="Chế độ phân vai">
@@ -1649,7 +1649,6 @@ const TheaterPlayer = (() => {
           <aside class="tp-rail${theaterRailCollapsed ? ' is-collapsed' : ''}" aria-label="Phụ đề và danh sách phát">
             <div class="tp-rail-open">
               <div id="tpRailMenu" class="tp-rail-menu">
-                <div class="tp-rail-menu-head"><strong>Tuỳ chỉnh</strong><button id="tpRailMenuClose" class="btn-ghost btn-xs" type="button" aria-label="Đóng cài đặt">×</button></div>
                 <div id="tpSubPop" class="tp-sub-pop hidden" role="dialog" aria-label="Cỡ chữ và đè hardsub"></div>
               </div>
               <div class="tp-rail-head">
@@ -2170,7 +2169,7 @@ const TheaterPlayer = (() => {
     });
 
     container.addEventListener('click', (e) => {
-      if (e.target.closest('#tpRailMenuClose')) {
+      if (e.target.closest('[data-tp-rail-menu-close]')) {
         settingsView = null;
         subTuneOpen = false;
         renderSettingsMenu();

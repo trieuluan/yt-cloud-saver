@@ -664,7 +664,7 @@ test('rail menus retain scroll, restore playlist and expand a collapsed non-thea
     Object.defineProperty(menu, 'innerHTML', { get: originalDescriptor.get, set(value) { originalDescriptor.set.call(this, value); body = { scrollTop: 0 }; } });
     click('[data-tp-smultivoice]', 'data-tp-smultivoice', '1');
     assert.equal(body.scrollTop, 73);
-    click('#tpRailMenuClose');
+    click('[data-tp-rail-menu-close]');
     assert.equal(env.getNode('.tp-rail-open').classList.contains('has-menu'), false);
     assert.match(env.getNode('#tpDrawerBody').innerHTML, /danh sách phát/i);
     click('#tpFontBtn');
@@ -693,17 +693,26 @@ test('root, speed and subtitles remain stage popups; dubbing and subtitle tune u
       click('[data-tp-snav]', view);
       assert.equal(settings.parentNode, stage);
       assert.equal(rail.classList.contains('has-menu'), false);
+      if (view !== 'root') assert.match(settings.innerHTML, /data-tp-snav="root"/);
     }
     click('[data-tp-snav]', 'dubbing');
     assert.equal(settings.parentNode, railMenu);
     assert.equal(rail.classList.contains('has-menu'), true);
+    assert.match(settings.innerHTML, /<span class="pop-title">Thuyết minh AI<\/span>/);
+    assert.match(settings.innerHTML, /Đang tắt/);
+    assert.equal((settings.innerHTML.match(/data-tp-rail-menu-close/g) || []).length, 1);
+    assert.doesNotMatch(settings.innerHTML, /pop-back|data-tp-snav="root"/);
     click('[data-tp-snav]', 'root');
     assert.equal(settings.parentNode, stage);
     assert.equal(rail.classList.contains('has-menu'), false);
     click('[data-tp-snav]', 'fontsize');
     assert.equal(env.getNode('#tpSubPop').classList.contains('hidden'), false);
     assert.equal(rail.classList.contains('has-menu'), true);
-    click('#tpRailMenuClose');
+    const subHtml = env.getNode('#tpSubPop').innerHTML;
+    assert.match(subHtml, /<span class="pop-title">Phụ đề &amp; Đè Hardsub<\/span>/);
+    assert.equal((subHtml.match(/data-tp-rail-menu-close/g) || []).length, 1);
+    assert.doesNotMatch(subHtml, /pop-back|data-tp-close-subpop/);
+    click('[data-tp-rail-menu-close]');
     assert.equal(rail.classList.contains('has-menu'), false);
     assert.equal(env.getNode('#tpSubPop').classList.contains('hidden'), true);
     click('#tpTheaterBtn');
@@ -714,7 +723,7 @@ test('root, speed and subtitles remain stage popups; dubbing and subtitle tune u
     click('[data-tp-snav]', 'dubbing');
     assert.equal(settings.parentNode, railMenu);
     assert.equal(railMenu.parentNode, stage);
-    click('#tpRailMenuClose');
+    click('[data-tp-rail-menu-close]');
     click('#tpTheaterBtn');
     global.document.fullscreenElement = stage;
     env.handlers.fullscreenchange();
@@ -791,7 +800,7 @@ test('fullscreen and theater float settings while PiP keeps them in the rail', a
     env.video.onenterpictureinpicture();
     assert.equal(menu.parentNode, rail);
     assert.equal(menu.classList.contains('is-visible'), true);
-    click('#tpRailMenuClose');
+    click('[data-tp-rail-menu-close]');
     click('#tpSettingsBtn');
     click('[data-tp-snav]', 'dubbing');
     assert.equal(menu.parentNode, rail);
@@ -802,7 +811,7 @@ test('fullscreen and theater float settings while PiP keeps them in the rail', a
     assert.equal(body.scrollTop, 85);
     global.document.fullscreenElement = stage;
     env.handlers.fullscreenchange();
-    click('#tpRailMenuClose');
+    click('[data-tp-rail-menu-close]');
     assert.equal(menu.classList.contains('is-visible'), false);
     click('#tpFontBtn');
     assert.equal(menu.parentNode, stage);
