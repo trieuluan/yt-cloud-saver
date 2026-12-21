@@ -1982,16 +1982,34 @@ if [ -f "$(dirname "$0")/fail" ]; then exit 1; fi
             "stageText": "Failed", "fileName": null, "error": "failed",
             "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
         })).unwrap();
-        manager.inner.lock().await.jobs.push(job.clone());
+        {
+            let mut state = manager.inner.lock().await;
+            state.jobs.push(job.clone());
+            state.translation_queue.insert(job.id.clone(), (AppConfig::default(), job.title.clone(), false));
+        }
         let mut config = AppConfig::default();
         config.ai_provider = "ollama".into();
         fs::write(dir.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+        manager.inner.lock().await.running_jobs.insert(job.id.clone());
+        assert!(manager.retry("retry", None).await.is_err());
+        assert!(manager.get("retry").await.is_some());
+        manager.inner.lock().await.running_jobs.remove(&job.id);
+        let (events_tx, _) = tokio::sync::broadcast::channel(1);
+        let (_, outcome_rx) = tokio::sync::watch::channel(None);
+        manager.in_flight_translations.lock().unwrap().insert("fixture::japanese".into(), InFlightTranslation {
+            events_tx, outcome_rx, subscribers: 0, cancel_tx: None,
+        });
+        assert!(manager.retry("retry", None).await.is_err());
+        manager.in_flight_translations.lock().unwrap().remove("fixture::japanese");
         let result = manager.retry("retry", None).await.unwrap().unwrap();
         assert_ne!(result.id, job.id);
         assert_eq!(result.quality, "Japanese");
         assert_eq!(result.remote, "ollama");
         assert_eq!(result.status, "downloading");
-        assert_eq!(manager.list().await.len(), 2);
+        let jobs = manager.list().await;
+        assert!(jobs.iter().all(|j| j.id != job.id));
+        assert_eq!(jobs.iter().filter(|j| j.kind == "translate" && j.video_id == job.video_id).count(), 1);
+        assert!(!manager.inner.lock().await.translation_queue.contains_key(&job.id));
         assert!(manager.retry("retry", None).await.is_err());
         let mut invalid = job;
         invalid.id = "invalid".into();
@@ -2168,6 +2186,15 @@ if [ -f "$(dirname "$0")/fail" ]; then exit 1; fi
 
         // Cancel active retried job and test retrying OCR track.
         let _ = manager.cancel(&retried.id).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let running = manager.inner.lock().await.running_jobs.contains(&retried.id);
+                let cancelling = manager.in_flight_translations.lock().unwrap()
+                    .get("vid-b5c::vietnamese").is_some_and(|entry| entry.cancel_tx.is_none());
+                if !running && !cancelling { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
         let ocr_retried = manager.retry(&retried.id, Some("ocr")).await.unwrap().unwrap();
         let ocr2 = ocr_retried.tracks.as_ref().unwrap().iter().find(|t| t.id == "ocr").unwrap();
         let tr2 = ocr_retried.tracks.as_ref().unwrap().iter().find(|t| t.id == "translate").unwrap();
@@ -4413,7 +4440,7 @@ impl JobManager {
         };
         let old = state.jobs[index].clone();
         if old.kind == "translate" {
-            if !matches!(old.status.as_str(), "error" | "cancelled") {
+            if !matches!(old.status.as_str(), "error" | "cancelled") || state.running_jobs.contains(id) {
                 return Err("Job is not available for retry".into());
             }
             if old.video_id.as_deref().unwrap_or("").trim().is_empty() || old.quality.trim().is_empty() {
@@ -4421,6 +4448,11 @@ impl JobManager {
             }
             if state.jobs.iter().any(|job| job.id != id && job.kind == "translate" && job.video_id == old.video_id && is_active(&job.status)) {
                 return Err("Translation for this video is already active".into());
+            }
+            let key = format!("{}::{}", old.video_id.as_deref().unwrap_or(""), old.quality.to_lowercase());
+            if self.in_flight_translations.lock().unwrap_or_else(|e| e.into_inner())
+                .get(&key).is_some_and(|entry| entry.cancel_tx.is_none()) {
+                return Err("Job is not available for retry".into());
             }
             config.target_lang = old.quality.clone();
             config.retry_target_lang = Some(old.quality.clone());
@@ -4478,6 +4510,12 @@ impl JobManager {
             job.error = None;
             job.created_at = Utc::now().to_rfc3339();
             job.updated_at = job.created_at.clone();
+            state.jobs.remove(index);
+            state.translation_queue.remove(id);
+            if let Some(video_id) = old.video_id.as_deref() {
+                state.subtitle_focus.remove(video_id);
+                crate::translate::clear_playhead(video_id);
+            }
             state.jobs.insert(0, job.clone());
             state.translation_queue.insert(job.id.clone(), (config, job.title.clone(), false));
             self.persist_locked(&state.jobs);
