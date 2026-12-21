@@ -1086,7 +1086,7 @@ async fn save_url(
 ) -> Result<Job, String> {
     let trimmed = url.trim().to_string();
     if !is_valid_youtube_url(&trimmed) {
-        return Err("Please enter a valid YouTube URL (https://youtube.com/... or https://youtu.be/...)".to_string());
+        return Err("Vui lòng nhập URL YouTube hợp lệ (https://youtube.com/... hoặc https://youtu.be/...)".to_string());
     }
     Ok(state
         .jobs

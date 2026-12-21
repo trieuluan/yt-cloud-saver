@@ -387,7 +387,7 @@ pub async fn verify_remote_ready(bin_dir: &Path, remote_path: &str) -> Result<()
         .unwrap_or("")
         .trim();
     if remote_name.is_empty() || !remote_path.contains(':') {
-        return Err("Invalid cloud destination. Open Cloud & Settings to pick a folder.".to_string());
+        return Err("Đích cloud không hợp lệ. Mở Cloud & Cài đặt để chọn thư mục.".to_string());
     }
     let rclone = find_binary("rclone", bin_dir)
         .ok_or_else(|| "rclone is not installed".to_string())?;
@@ -401,7 +401,7 @@ pub async fn verify_remote_ready(bin_dir: &Path, remote_path: &str) -> Result<()
 
     if !out.status.success() {
         return Err(format!(
-            "Cloud remote '{remote_name}:' is not configured. Open Cloud & Settings and click Connect."
+            "Cloud remote '{remote_name}:' chưa được cấu hình. Mở Cloud & Cài đặt để kết nối."
         ));
     }
 
@@ -412,7 +412,7 @@ pub async fn verify_remote_ready(bin_dir: &Path, remote_path: &str) -> Result<()
     });
     if !has_token {
         return Err(format!(
-            "Google Drive ('{remote_name}:') is not signed in yet. Open Cloud & Settings and click Reconnect."
+            "Google Drive ('{remote_name}:') chưa đăng nhập. Mở Cloud & Cài đặt để kết nối lại."
         ));
     }
     Ok(())

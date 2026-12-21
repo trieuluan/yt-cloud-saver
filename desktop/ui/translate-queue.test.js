@@ -1,5 +1,9 @@
 const assert = require('node:assert/strict');
 const TranslateQueue = require('./translate-queue.js');
+assert.equal(TranslateQueue.cloudConfigError('Invalid cloud destination. Open Cloud & Settings to pick a folder.'), 'Đích cloud không hợp lệ. Mở Cloud & Cài đặt để chọn thư mục.');
+assert.ok(TranslateQueue.cloudConfigError("Cloud remote 'gdrive:' is not configured. Open Cloud & Settings and click Connect."));
+assert.ok(TranslateQueue.cloudConfigError("Google Drive ('gdrive:') chưa đăng nhập. Mở Cloud & Cài đặt để kết nối lại."));
+assert.equal(TranslateQueue.cloudConfigError('Download failed'), '');
 
 const job = (overrides = {}) => ({
   id: '1',

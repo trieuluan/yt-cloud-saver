@@ -251,10 +251,10 @@
               <div id="accountAvatar" class="avatar">G</div>
               <div>
                 <div class="account-title">Google Drive</div>
-                <div id="remotesText" class="muted">Checking account...</div>
+                <div id="remotesText" class="muted">Đang kiểm tra tài khoản...</div>
               </div>
             </div>
-            <button id="connectDriveBtn" class="btn-secondary" type="button">Connect</button>
+            <button id="connectDriveBtn" class="btn-secondary" type="button">Kết nối</button>
           </div>
           <p id="connectHint" class="hint-text hidden"></p>
         </div>
@@ -337,10 +337,10 @@
         </div>
 
         <div class="field">
-          <span>Destination Folder</span>
+          <span>Thư mục đích</span>
           <div class="input-with-btn">
             <input id="remoteInput" type="text" placeholder="gdrive:YouTube Saved" />
-            <button id="browseBtn" class="btn-secondary" type="button">Change...</button>
+            <button id="browseBtn" class="btn-secondary" type="button">Thay đổi...</button>
           </div>
         </div>
 
@@ -348,38 +348,38 @@
           <div class="browser-header">
             <span id="browserPath" class="browser-path">gdrive:</span>
             <div class="browser-actions">
-              <button id="upDirBtn" class="btn-ghost" type="button">.. Up</button>
-              <button id="useDirBtn" class="btn-primary btn-xs" type="button">Use Folder</button>
+              <button id="upDirBtn" class="btn-ghost" type="button">.. Thư mục cha</button>
+              <button id="useDirBtn" class="btn-primary btn-xs" type="button">Chọn thư mục</button>
             </div>
           </div>
           <div id="dirList" class="dir-list"></div>
           <div class="mkdir-row">
-            <input id="newDirInput" type="text" placeholder="New folder name..." />
-            <button id="createDirBtn" class="btn-secondary btn-xs" type="button">+ Create</button>
+            <input id="newDirInput" type="text" placeholder="Tên thư mục mới..." />
+            <button id="createDirBtn" class="btn-secondary btn-xs" type="button">+ Tạo</button>
           </div>
         </div>
 
         <div class="card">
           <label class="toggle-row">
-            <span>Organize into folders by channel</span>
+            <span>Sắp xếp thư mục theo kênh</span>
             <input id="groupByChannelInput" type="checkbox" checked />
           </label>
           <div id="pathPreview" class="preview-text"></div>
         </div>
 
         <div class="quality-row">
-          <span class="muted">Video Quality</span>
+          <span class="muted">Chất lượng video</span>
           <select id="qualitySelect">
-            <option value="best">Best MP4 (Recommended)</option>
-            <option value="1080">Up to 1080p</option>
-            <option value="720">Up to 720p</option>
+            <option value="best">MP4 tốt nhất (khuyên dùng)</option>
+            <option value="1080">Tối đa 1080p</option>
+            <option value="720">Tối đa 720p</option>
           </select>
         </div>
 
         <div class="quality-row">
-          <span class="muted">Browser Cookies (restricted videos)</span>
+          <span class="muted">Cookies trình duyệt (video bị hạn chế)</span>
           <select id="cookiesSelect">
-            <option value="">Off</option>
+            <option value="">Tắt</option>
             <option value="chrome">Google Chrome</option>
             <option value="brave">Brave</option>
             <option value="edge">Microsoft Edge</option>

@@ -1000,8 +1000,8 @@ function renderSecretsBackend(backend) {
 function updatePathPreview() {
   const base = (remoteInput.value || 'gdrive:YouTube Saved').trim().replace(/\/+$/, '');
   pathPreview.textContent = groupByChannelInput.checked
-    ? `Example: ${joinRemote(base, 'Channel Name')}/video.mp4`
-    : `Example: ${base}/video.mp4`;
+    ? `Ví dụ: ${joinRemote(base, 'Tên kênh')}/video.mp4`
+    : `Ví dụ: ${base}/video.mp4`;
 }
 
 function renderTools(tools = {}) {
@@ -1272,9 +1272,10 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
   };
 
   if (isError) {
+    const configError = TranslateQueue.cloudConfigError(retryErrors.get(job.id) || job.error);
     const isUploadErr = info.errorPhase === 'upload';
     const isSubErr = info.errorPhase === 'subtitle';
-    const errPill = isUploadErr
+    const errPill = configError ? 'Chưa cấu hình cloud' : isUploadErr
       ? `Lỗi upload · ${info.stepLabel}`
       : isSubErr
         ? `Lỗi phụ đề · ${info.stepLabel}`
@@ -1289,7 +1290,7 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
       else if (decision === 'embed_failed' || decision === 'failed_fallback') errPrefix = 'Tải ✓ · Lỗi gắn sub (MP4 gốc) · ';
       else errPrefix = 'Tải ✓ · Phụ đề ✓ · ';
     }
-    const errDetail = escapeHtml(retryErrors.get(job.id) || job.error || 'Thất bại');
+    const errDetail = escapeHtml(configError || retryErrors.get(job.id) || job.error || 'Thất bại');
     const timeSuffix = relTime ? ` · ${escapeHtml(relTime)}` : '';
     return `
       <div class="job-item cloud-card cloud-error">
@@ -1299,12 +1300,13 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
             <span class="job-title-text" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
           </div>
           <div class="btn-group">
-            <button class="btn-primary btn-xs" type="button" data-retry="${escapeHtml(job.id)}">↻ Thử lại</button>
+            ${configError ? '<button class="btn-primary btn-xs" type="button" data-cloud-settings>Cloud &amp; Cài đặt</button>' : ''}
+            <button class="${configError ? 'btn-ghost' : 'btn-primary'} btn-xs" type="button" data-retry="${escapeHtml(job.id)}">↻ Thử lại</button>
             ${renderCloudMoreMenu(job, isMoreOpen)}
           </div>
         </div>
-        ${renderCloudStepsHtml(info.segments, info.totalSteps)}
-        <div class="cloud-meta cloud-meta-err">${errPrefix}${errDetail}${timeSuffix}</div>
+        ${configError ? '' : renderCloudStepsHtml(info.segments, info.totalSteps)}
+        <div class="cloud-meta cloud-meta-err">${configError ? '' : errPrefix}${errDetail}${timeSuffix}</div>
       </div>
     `;
   }
@@ -2527,11 +2529,11 @@ function positionDropdownMenu(dropdownEl) {
 async function openDirectory(remotePath, allowFallback = true) {
   currentBrowsePath = remotePath;
   browserPathEl.textContent = remotePath;
-  dirList.innerHTML = '<p class="empty">Loading folders...</p>';
+  dirList.innerHTML = '<p class="empty">Đang tải thư mục...</p>';
   try {
     const dirs = await invoke('list_dirs', { path: remotePath });
     if (!dirs.length) {
-      dirList.innerHTML = '<p class="empty">No subfolders here.</p>';
+      dirList.innerHTML = '<p class="empty">Không có thư mục con.</p>';
       return;
     }
     dirList.innerHTML = dirs
@@ -2606,7 +2608,7 @@ async function persistSettings() {
       whisperCloudKeyInput.value = '';
       whisperCloudKeyInput.placeholder = SAVED_KEY_PLACEHOLDER;
     }
-    settingsMsg.textContent = '✓ Settings auto-saved';
+    settingsMsg.textContent = '✓ Đã tự động lưu cài đặt';
     aiSettingsMsg.textContent = '✓ Settings auto-saved';
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
@@ -2620,14 +2622,14 @@ async function persistSettings() {
 
 async function handleConnectDrive(triggerBtn) {
   connectHint.classList.remove('hidden');
-  connectHint.textContent = 'Opening browser for Google Drive sign-in...';
+  connectHint.textContent = 'Đang mở trình duyệt để đăng nhập Google Drive...';
   triggerBtn.disabled = true;
   try {
     await invoke('connect_gdrive', { remoteName: 'gdrive' });
-    connectHint.textContent = 'Google Drive connected!';
+    connectHint.textContent = 'Đã kết nối Google Drive!';
     await loadState();
   } catch (err) {
-    connectHint.textContent = `Failed: ${err}`;
+    connectHint.textContent = `Kết nối thất bại: ${err}`;
   } finally {
     triggerBtn.disabled = false;
   }
@@ -3561,6 +3563,10 @@ jobsList.addEventListener('input', (e) => {
 
 jobsList.addEventListener('click', async (e) => {
   const target = e.target;
+  if (target.closest('[data-cloud-settings]')) {
+    switchTab('settings');
+    return;
+  }
   const libSortToggle = target.closest('[data-lib-sort-toggle]');
   if (libSortToggle) {
     e.stopPropagation();

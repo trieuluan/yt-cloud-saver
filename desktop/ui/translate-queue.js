@@ -34,6 +34,14 @@ const TranslateQueue = (() => {
 
   const statusMeta = (job) => STATUS_META[statusKey(job)] || STATUS_META.error;
 
+  const cloudConfigError = (error) => {
+    const text = String(error || '');
+    if (/^(Invalid cloud destination\.|Đích cloud không hợp lệ\.)/.test(text)) return 'Đích cloud không hợp lệ. Mở Cloud & Cài đặt để chọn thư mục.';
+    if (/^Cloud remote '.+:' (is not configured|chưa được cấu hình)\./.test(text)) return 'Cloud chưa được cấu hình. Mở Cloud & Cài đặt để kết nối.';
+    if (/^Google Drive \('.+:'\) (is not signed in yet|chưa đăng nhập)\./.test(text)) return 'Google Drive chưa đăng nhập. Mở Cloud & Cài đặt để kết nối lại.';
+    return '';
+  };
+
   const timeMs = (value) => {
     const t = Date.parse(String(value || ''));
     return Number.isFinite(t) ? t : 0;
@@ -414,6 +422,7 @@ const TranslateQueue = (() => {
     STAGE_CODE_LABELS,
     statusKey,
     statusMeta,
+    cloudConfigError,
     sortJobs,
     groupByStatus,
     activeJob,
