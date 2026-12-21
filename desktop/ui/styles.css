@@ -7737,6 +7737,11 @@ body {
   border-color: rgba(255, 255, 255, 0.2);
 }
 
+.tp-sub-overlay.is-hardsub-aligned.bg-blur,
+.tp-sub-overlay.is-hardsub-aligned.bg-solid {
+  background: rgba(6, 7, 10, 0.98);
+}
+
 .tp-sub-overlay.bg-transparent .sub-line-vi,
 .tp-sub-overlay.bg-transparent .sub-line-orig {
   text-shadow: 0 0 4px #000, 0 2px 6px rgba(0, 0, 0, 0.98);
@@ -7774,36 +7779,6 @@ body {
 
 .tp-sub-overlay.is-adjusting .tp-drag-pill {
   display: inline-flex;
-}
-
-.tp-hardsub-mask {
-  position: absolute;
-  left: 50%;
-  top: 78%;
-  transform: translate(-50%, -50%);
-  width: 76%;
-  height: 12.5%;
-  z-index: 4;
-  border-radius: 8px;
-  pointer-events: none;
-  background: rgba(6, 8, 13, 0.64);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-.tp-hardsub-mask.is-solid {
-  background: rgba(5, 7, 11, 0.96);
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-}
-
-.tp-hardsub-mask.is-off {
-  display: none;
-}
-
-.tp-hardsub-mask.is-guide {
-  border: 1px dashed rgba(252, 211, 77, 0.65);
 }
 
 .sub-line-vi { font-size: 15.5px; font-weight: 700; color: #ffffff; line-height: 1.35; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85); }

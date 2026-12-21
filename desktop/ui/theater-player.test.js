@@ -1,5 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const TheaterPlayer = require('./theater-player.js');
 
 test('seek zones respect theater boundaries', () => {
@@ -176,13 +178,14 @@ test('pause survives metadata reload and play toggle resumes', async () => {
   }
 });
 
-function createMockDomEnv({ subResponse = null, prefs = {}, onExpandMini, onPlayLibraryItem, onProgressSaved } = {}) {
+function createMockDomEnv({ subResponse = null, prefs = {}, layoutMemory, onExpandMini, onPlayLibraryItem, onProgressSaved } = {}) {
   const saved = {
     document: global.document,
     window: global.window,
     fetch: global.fetch,
     requestAnimationFrame: global.requestAnimationFrame,
     cancelAnimationFrame: global.cancelAnimationFrame,
+    localStorage: global.localStorage,
   };
   const handlers = {};
   const winHandlers = {};
@@ -248,8 +251,12 @@ function createMockDomEnv({ subResponse = null, prefs = {}, onExpandMini, onPlay
     addEventListener(type, fn) { handlers[type] = fn; },
     querySelector: getNode,
     querySelectorAll: () => [],
-    set innerHTML(_) {},
+    set innerHTML(value) { this.html = value; },
   };
+  if (layoutMemory) {
+    const storage = { ytcs_sub_layout_memory: JSON.stringify(layoutMemory) };
+    global.localStorage = { getItem: (key) => storage[key] ?? null, setItem: (key, value) => { storage[key] = value; } };
+  }
   global.document = {
     addEventListener(type, fn) { handlers[type] = fn; },
     removeEventListener(type) { delete handlers[type]; },
@@ -663,6 +670,32 @@ test('subtitle overlay drag snaps center X=50%, clamps Y, and reset restores har
     // 100 - 10 - 12*0.5 = 84
     assert.deepEqual(env.savedPrefs.at(-1), { subPosX: 50, subPosY: 84 });
   } finally { env.cleanup(); }
+});
+
+test('hardsub alignment honors saved positions and uses a content-sized overlay', async () => {
+  const subResponse = { hardsubBox: { bottomPct: 10, heightPct: 12 }, cues: [{ startMs: 0, endMs: 2000, translated: 'Xin chào' }] };
+  for (const [layoutMemory, prefs, expected] of [
+    [{}, { subPosY: 78 }, '84.00%'],
+    [{ 'channel:Chan1': { subPosY: 67 } }, {}, '67.00%'],
+    [{}, { subAutoAlignHardsub: false }, '78.00%'],
+  ]) {
+    const env = createMockDomEnv({ subResponse, layoutMemory, prefs });
+    try {
+      await env.controller.openVideo({ videoId: 'alignment', channelFolder: 'Chan1' });
+      const overlay = env.getNode('#tpSubOverlay');
+      assert.equal(overlay.style.top, expected);
+      assert.equal(overlay.style.width, undefined);
+      assert.doesNotMatch(env.container.html, /id="tpHardsubMask"/);
+    } finally { env.cleanup(); }
+  }
+  const noBox = createMockDomEnv({ subResponse: { cues: subResponse.cues }, layoutMemory: {} });
+  try {
+    await noBox.controller.openVideo({ videoId: 'no-box' });
+    assert.equal(noBox.getNode('#tpSubOverlay').style.top, '78.00%');
+  } finally { noBox.cleanup(); }
+  const css = fs.readFileSync(path.join(__dirname, 'styles.css'), 'utf8');
+  assert.doesNotMatch(css, /\.tp-hardsub-mask/);
+  assert.match(css, /\.tp-sub-overlay\s*\{[^}]*width:\s*max-content/s);
 });
 
 test('browser TTS uses speechSynthesis vi-VN instead of /tts endpoint', async () => {

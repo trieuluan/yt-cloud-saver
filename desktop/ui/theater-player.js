@@ -224,7 +224,7 @@ const TheaterPlayer = (() => {
     let subPosX = 50;
     let subPosY = 78;
     let hardsubMaskOn = true;
-    let hardsubMaskHeight = 12.5;
+    let subPosManual = false;
     let theaterMode = false;
     let theaterRailCollapsed = false;
     let dubEnabled = false;
@@ -446,9 +446,8 @@ const TheaterPlayer = (() => {
           fontSize,
           subBgMode,
           subPosX,
-          subPosY,
+          ...(subPosManual ? { subPosY } : {}),
           hardsubMaskOn,
-          hardsubMaskHeight,
         });
       }
       if (onSavePrefs) {
@@ -462,9 +461,15 @@ const TheaterPlayer = (() => {
       }
     };
 
+    const alignSubToHardsub = () => {
+      const box = subBundle?.hardsubBox;
+      if (hardsubMaskOn && !subPosManual && box) {
+        subPosY = Math.max(18, Math.min(86, 100 - Number(box.bottomPct || 12) - Number(box.heightPct || 12) * 0.5));
+      }
+    };
+
     const syncSubOverlayGeometry = () => {
       const box = container.querySelector('#tpSubOverlay');
-      const mask = container.querySelector('#tpHardsubMask');
       const stage = container.querySelector('#tpStage');
       const stageRect = stage?.getBoundingClientRect?.();
       const vRect = getStageVideoRect();
@@ -481,24 +486,7 @@ const TheaterPlayer = (() => {
         box.classList.remove('bg-transparent', 'bg-blur', 'bg-solid');
         box.classList.add(`bg-${subBgMode}`);
         box.classList.toggle('is-adjusting', subTuneOpen);
-      }
-
-      if (mask) {
-        const ocrBox = subBundle?.hardsubBox;
-        const maskTopPct = ocrBox
-          ? Math.max(15, Math.min(92, 100 - Number(ocrBox.bottomPct || 12) - Number(ocrBox.heightPct || hardsubMaskHeight) * 0.5))
-          : subPosY;
-        const maskH = ocrBox && hardsubMaskOn ? Math.max(8, Math.min(24, Number(ocrBox.heightPct || hardsubMaskHeight) + 2)) : hardsubMaskHeight;
-        const mPxY = vRect.top + (maskTopPct / 100) * vRect.height;
-        const mPxX = vRect.left + 0.5 * vRect.width;
-        mask.style.left = `${((mPxX / sw) * 100).toFixed(2)}%`;
-        mask.style.top = `${((mPxY / sh) * 100).toFixed(2)}%`;
-        mask.style.width = `${Math.round(vRect.width * 0.76)}px`;
-        mask.style.height = `${Math.round((maskH / 100) * vRect.height)}px`;
-        const showMask = hardsubMaskOn && hasSubCues() && subMode !== 'off';
-        mask.classList.toggle('is-off', !showMask);
-        mask.classList.toggle('is-solid', subBgMode === 'solid');
-        mask.classList.toggle('is-guide', subTuneOpen);
+        box.classList.toggle('is-hardsub-aligned', hardsubMaskOn);
       }
     };
 
@@ -585,13 +573,8 @@ const TheaterPlayer = (() => {
           </div>
           <div class="pop-sec">
             <div class="pop-lr">
-              <span class="pop-lbl">Dải che Hardsub đáy</span>
+              <span class="pop-lbl">Tự canh hardsub</span>
               <button id="tpHardsubMaskToggle" class="sw${hardsubMaskOn ? ' on' : ''}" type="button"><i></i><span>${hardsubMaskOn ? 'Đang bật' : 'Đã tắt'}</span></button>
-            </div>
-            <div class="range-r">
-              <span class="redge">Cao</span>
-              <input id="tpHardsubRange" type="range" min="8" max="22" step="0.5" value="${hardsubMaskHeight}" aria-label="Độ cao dải che hardsub" />
-              <span class="redge num">${hardsubMaskHeight}%</span>
             </div>
           </div>
           <div class="pos-row">
@@ -1505,7 +1488,6 @@ const TheaterPlayer = (() => {
 
               <div id="tpStageToast" class="tp-stage-toast" role="status" aria-live="polite"></div>
               <div id="tpFeedback" class="tp-feedback" aria-hidden="true"></div>
-              <div id="tpHardsubMask" class="tp-hardsub-mask is-off" aria-hidden="true"></div>
               <div id="tpSubOverlay" class="tp-sub-overlay hidden"></div>
               <div id="tpNextOverlay" class="tp-next-overlay hidden">
                 <div>
@@ -2002,6 +1984,7 @@ const TheaterPlayer = (() => {
           if (Math.abs(nx - 50) < 3) nx = 50;
           subPosX = Math.max(15, Math.min(85, Math.round(nx * 10) / 10));
           subPosY = Math.max(16, Math.min(86, Math.round(ny * 10) / 10));
+          subPosManual = true;
           renderSubPopover();
         };
         const onMove = (ev) => {
@@ -2093,11 +2076,6 @@ const TheaterPlayer = (() => {
         renderSubPopover();
         persistSubLayout({ fontSize });
         return;
-      }
-      if (e.target.id === 'tpHardsubRange') {
-        hardsubMaskHeight = Math.max(8, Math.min(22, Number(e.target.value) || 12.5));
-        renderSubPopover();
-        persistSubLayout({ subAutoAlignHardsub: hardsubMaskOn });
       }
     });
 
@@ -2329,6 +2307,7 @@ const TheaterPlayer = (() => {
       }
       if (e.target.closest('#tpHardsubMaskToggle')) {
         hardsubMaskOn = !hardsubMaskOn;
+        alignSubToHardsub();
         renderSubPopover();
         persistSubLayout({ subAutoAlignHardsub: hardsubMaskOn });
         showControls();
@@ -2340,6 +2319,7 @@ const TheaterPlayer = (() => {
         subPosY = ocrBox
           ? Math.max(18, Math.min(86, 100 - Number(ocrBox.bottomPct || 12) - Number(ocrBox.heightPct || 12) * 0.5))
           : 78;
+        subPosManual = true;
         renderSubPopover();
         persistSubLayout({ subPosX, subPosY });
         showControls();
@@ -2545,8 +2525,8 @@ const TheaterPlayer = (() => {
       subBgMode = layoutMem?.subBgMode || prefs.subBgMode || 'blur';
       subPosX = Number.isFinite(Number(layoutMem?.subPosX ?? prefs.subPosX)) ? Number(layoutMem?.subPosX ?? prefs.subPosX) : 50;
       subPosY = Number.isFinite(Number(layoutMem?.subPosY ?? prefs.subPosY)) ? Number(layoutMem?.subPosY ?? prefs.subPosY) : 78;
+      subPosManual = layoutMem?.subPosY != null || (prefs.subPosY != null && Number(prefs.subPosY) !== 78);
       hardsubMaskOn = layoutMem?.hardsubMaskOn !== undefined ? Boolean(layoutMem.hardsubMaskOn) : (prefs.subAutoAlignHardsub !== false);
-      hardsubMaskHeight = Number(layoutMem?.hardsubMaskHeight) || 12.5;
       theaterMode = Boolean(prefs.theaterMode);
       theaterRailCollapsed = prefs.theaterRailCollapsed !== undefined ? Boolean(prefs.theaterRailCollapsed) : theaterMode;
       dubEnabled = Boolean(prefs.dubEnabled);
@@ -2567,6 +2547,7 @@ const TheaterPlayer = (() => {
         ]);
         if (loadSeq !== mediaLoadSeq || currentItem?.videoId !== item.videoId) return;
         subBundle = subRes;
+        alignSubToHardsub();
         if (subRes?.partial && typeof SubtitleSource !== 'undefined' && typeof SubtitleMerge !== 'undefined') {
           subtitlePoll = SubtitleSource.pollSubtitles({
             base, videoId: item.videoId, initial: subRes, merge: SubtitleMerge.applyBundle,
@@ -2581,6 +2562,7 @@ const TheaterPlayer = (() => {
               const body = container.querySelector('#tpDrawerBody');
               const scrollTop = body?.scrollTop;
               subBundle = next;
+              alignSubToHardsub();
               updateDynamicPanels();
               if (body && scrollTop != null) body.scrollTop = scrollTop;
             },
