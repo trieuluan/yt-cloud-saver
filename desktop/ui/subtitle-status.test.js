@@ -8,6 +8,9 @@ test('export yêu cầu hoàn tất với v2, giữ tương thích cũ', () => {
   assert.equal(canExport({complete:false}), false);
   assert.equal(canExport(null), true);
   assert.equal(canExport({schemaVersion:2, partial:true}), false);
+  assert.equal(canExport({schemaVersion:2, partial:false, cues:[{state:'final'}, {state:'passthrough'}]}), true);
+  assert.equal(canExport({schemaVersion:2, partial:false, cues:[{state:'pending'}]}), false);
+  assert.equal(canExport({schemaVersion:2, partial:false, cues:[{state:'failed'}]}), false);
 });
 
 test('render năm trạng thái phụ đề', () => {

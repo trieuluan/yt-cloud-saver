@@ -136,7 +136,8 @@ function makeFakeElement(initial = {}) {
     document: { getElementById: () => banner },
     escapeHtml: String,
     navigator: { clipboard: { writeText: async (txt) => bannerCalls.push(['copy', txt]) } },
-    latestTranslations: [{ fileName: 'fake.json', sizeBytes: 953241 }],
+    latestTranslations: [{ fileName: 'fake.json', sizeBytes: 953241, complete: true }],
+    SubtitleStatus: require('./subtitle-status.js'),
     latestMaxSubtitleBackups: 3,
     showToast: (m) => bannerCalls.push(['toast', m]),
     loadState: async () => bannerCalls.push(['loadState']),
@@ -163,6 +164,12 @@ function makeFakeElement(initial = {}) {
   assert.match(banner.innerHTML, /Đã lưu 1[.,]606 cue · 5 thay đổi/);
   assert.match(banner.innerHTML, /save-detail-tray hidden/);
   assert.match(banner.innerHTML, /618\.0 KB · 2\/3/);
+  assert.doesNotMatch(banner.innerHTML.match(/<button[^>]*data-save-export[^>]*>/)[0], /disabled/);
+  bannerCtx.latestTranslations[0].complete = false;
+  bannerCtx.window.showSaveResultBanner('fake.json', 'Video dài', { cueCount: 1, changedCount: 0, backupPath: '/tmp/subtitles/fake.json.bak.20261206-035200' });
+  assert.match(banner.innerHTML.match(/<button[^>]*data-save-export[^>]*>/)[0], /disabled aria-disabled="true" title="Chờ dịch xong"/);
+  assert.match(banner.innerHTML, /Chưa thể xuất: phụ đề chưa dịch xong/);
+  bannerCtx.latestTranslations[0].complete = true;
 
   const makeBannerBtn = (attr) => ({
     textContent: '',
@@ -171,6 +178,12 @@ function makeFakeElement(initial = {}) {
     setAttribute(k, v) { this[k] = v; },
   });
   await banner.onclick({ target: { closest: () => makeBannerBtn('data-save-export') } });
+  assert(bannerCalls.some(([cmd, args]) => cmd === 'export_subtitle_srt' && args.fileName === 'fake.json' && args.mode === 'bilingual'));
+  bannerCtx.latestTranslations[0].complete = false;
+  const exportsBefore = bannerCalls.filter(([cmd]) => cmd === 'export_subtitle_srt').length;
+  await banner.onclick({ target: { closest: () => makeBannerBtn('data-save-export') } });
+  assert.equal(bannerCalls.filter(([cmd]) => cmd === 'export_subtitle_srt').length, exportsBefore);
+  assert(bannerCalls.some(([cmd, msg]) => cmd === 'toast' && /chưa dịch xong.*Dịch lại/.test(msg)));
   assert(!exportMsg.classList.contains('hidden'));
   assert.match(exportText.textContent, /Downloads\/Video\.srt/);
   await banner.onclick({ target: { closest: () => makeBannerBtn('data-save-reveal-export') } });

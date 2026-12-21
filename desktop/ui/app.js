@@ -546,7 +546,7 @@ window.showSaveResultBanner = (fileName, title, result) => {
   if (!banner) return;
   const subs = typeof latestTranslations !== 'undefined' && Array.isArray(latestTranslations) ? latestTranslations : [];
   const subInfo = subs.find((item) => item.fileName === fileName);
-  const exportAllowed = () => typeof SubtitleStatus === 'undefined' || SubtitleStatus.canExport(subInfo);
+  const exportAllowed = () => typeof SubtitleStatus === 'undefined' || SubtitleStatus.canExport((latestTranslations || []).find((item) => item.fileName === fileName));
   const maxBackups = typeof latestMaxSubtitleBackups !== 'undefined' ? latestMaxSubtitleBackups : 3;
   const cacheSizeText = subInfo?.sizeBytes ? ` (${formatStorageBytes(subInfo.sizeBytes)})` : '';
   const backupName = result.backupFileName || (result.backupPath ? String(result.backupPath).split(/[\\/]/).pop() : '') || `${fileName}.bak`;
@@ -579,7 +579,8 @@ window.showSaveResultBanner = (fileName, title, result) => {
     </div>
     <div class="save-banner-actions">
       <div class="save-banner-action-group">
-        <button type="button" class="sub-btn sub-btn-primary" data-save-export ${exportAllowed() ? '' : 'disabled title="Chờ dịch xong"'}>↓ Xuất .srt</button>
+        <button type="button" class="sub-btn sub-btn-primary" data-save-export ${exportAllowed() ? '' : 'disabled aria-disabled="true" title="Chờ dịch xong"'}>↓ Xuất .srt</button>
+        ${exportAllowed() ? '' : '<span>Chưa thể xuất: phụ đề chưa dịch xong. Chọn Dịch lại trong thư viện.</span>'}
         <button type="button" class="sub-btn" data-save-history>Lịch sử sửa</button>
         <button type="button" class="sub-btn" data-save-undo>↶ Hoàn tác</button>
       </div>
@@ -633,7 +634,7 @@ window.showSaveResultBanner = (fileName, title, result) => {
       } else if (button.hasAttribute('data-save-open-folder')) {
         await invoke('open_subtitles_folder');
       } else if (button.hasAttribute('data-save-export')) {
-        if (!exportAllowed()) return;
+        if (!exportAllowed()) { showToast('Chưa thể xuất: phụ đề chưa dịch xong. Chọn Dịch lại trong thư viện.'); return; }
         const path = await invoke('export_subtitle_srt', { fileName, mode: 'bilingual' });
         lastExportPath = path;
         const msgWrap = banner.querySelector('[data-save-export-msg]');
@@ -1944,7 +1945,7 @@ function computeSubBadges(sub, pendingCount) {
 
 function renderSubMoreMenu(sub, isOpen = false) {
   const file = escapeHtml(sub.fileName);
-  const exportDisabled = typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(sub) ? 'disabled title="Chờ dịch xong"' : '';
+  const exportDisabled = typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(sub) ? 'disabled aria-disabled="true" title="Chờ dịch xong"' : '';
   const vid = sub.videoId || '';
   const hasYt = isYouTubeVideoId(vid);
   const ytUrl = `https://youtu.be/${escapeHtml(vid)}`;
@@ -2003,6 +2004,9 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
   const metaParts = [`${sub.lineCount || 0} cue`, sizeLabel].filter(Boolean);
   const recentCls = recentText ? ' is-recent' : '';
   const freshHtml = recentText ? `<span class="sub-fresh-pill">✓ ${escapeHtml(recentText)}</span>` : '';
+  const incomplete = typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(sub);
+  const retryHtml = incomplete ? `<button type="button" class="sub-btn sub-btn-sm" data-retranslate-sub="${escapeHtml(sub.fileName)}">↻ Dịch lại</button>` : '';
+  const incompleteHtml = incomplete ? '<span class="sub-dot-badge draft">Chưa dịch xong · chưa thể xuất</span>' : '';
   const backupBadge = sub.backupCount ? `<button type="button" class="bak-pill-btn${sub.backupDuplicateCount ? ' has-dup' : ''}" data-ocr-review="${escapeHtml(sub.fileName)}" data-ocr-review-state="history">${Number(sub.backupCount)} bản .bak${sub.backupDuplicateCount ? ` · ${Number(sub.backupDuplicateCount)} trùng` : ''}</button>` : '';
 
   const sourcePillHtml = typeof SubtitleSource !== 'undefined'
@@ -2032,6 +2036,7 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
           <span class="sub-v2-title" tabindex="0" data-tooltip="${escapeHtml(title)}" data-tooltip-truncate data-tooltip-sub="Hiện khi hover hoặc focus bàn phím · Không che nút bên phải">${escapeHtml(title)}</span>
           <div class="sub-v2-actions">
             <button type="button" class="sub-btn sub-btn-sm sub-btn-primary" data-ocr-review="${escapeHtml(sub.fileName)}">Duyệt &amp; Sửa (${pendingCount}) ›</button>
+            ${retryHtml}
             ${renderSubMoreMenu(sub, isMoreOpen)}
           </div>
         </div>
@@ -2039,6 +2044,7 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
           <div class="lib-badges">
             ${freshHtml}
             ${sourcePillHtml}
+            ${incompleteHtml}
             ${badgesHtml}
             ${overflowHtml}
             ${backupBadge}
@@ -2072,11 +2078,12 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
         <span class="sub-v2-title" tabindex="0" data-tooltip="${escapeHtml(title)}" data-tooltip-truncate data-tooltip-sub="Hiện khi hover hoặc focus bàn phím · Không che nút bên phải">${escapeHtml(title)}</span>
         <div class="sub-v2-actions">
           ${primaryCleanBtn}
+          ${retryHtml}
           ${renderSubMoreMenu(sub, isMoreOpen)}
         </div>
       </div>
       <div class="sub-v2-clean-sub">
-        <div class="lib-badges">${freshHtml}${statusLeftHtml}${backupBadge}</div>
+        <div class="lib-badges">${freshHtml}${statusLeftHtml}${incompleteHtml}${backupBadge}</div>
         <div class="lib-meta-slot">
           <span class="lib-meta-text">${escapeHtml(cleanMetaParts.join(' · '))}</span>
           ${renderYouTubeOrIdChip(sub.videoId)}
@@ -2461,7 +2468,7 @@ function renderTranslateCard(job, cachedItems = [], allJobs = []) {
     const pending = retryPending.has(job.id);
     action = `<button class="icon-btn" type="button" data-retry="${escapeHtml(job.id)}" title="${escapeHtml(reason || (pending ? 'Đang thử lại' : 'Thử lại'))}" ${reason || pending ? 'disabled' : ''}><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5 3v10l8-5Z"/></svg></button>`;
   } else if (key === 'done' && exportSub) {
-    action = `<button class="icon-btn" type="button" data-export-sub="${escapeHtml(exportSub.fileName)}" data-export-mode="translated" ${typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(exportSub) ? 'disabled title="Chờ dịch xong"' : 'title="Export .srt"'}><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3v6M5.5 7 8 9.5 10.5 7M4 12.5h8"/></svg></button>`;
+    action = `<button class="icon-btn" type="button" data-export-sub="${escapeHtml(exportSub.fileName)}" data-export-mode="translated" ${typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(exportSub) ? 'disabled aria-disabled="true" title="Chờ dịch xong"' : 'title="Export .srt"'}><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3v6M5.5 7 8 9.5 10.5 7M4 12.5h8"/></svg></button>`;
   }
 
   const progressHtml = key === 'running'
@@ -3834,7 +3841,10 @@ jobsList.addEventListener('click', async (e) => {
     await loadState();
   } else if (exportSub) {
     const sub = latestTranslations.find((item) => item.fileName === exportSub);
-    if (typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(sub)) return;
+    if (typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(sub)) {
+      showToast('Chưa thể xuất: phụ đề chưa dịch xong. Chọn Dịch lại trong thư viện.');
+      return;
+    }
     jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
     try {
       const savedPath = await invoke('export_subtitle_srt', { fileName: exportSub, mode: exportMode });
@@ -3845,6 +3855,7 @@ jobsList.addEventListener('click', async (e) => {
       activityHint.textContent = `Export failed: ${err}`;
     }
   } else if (retranslateSub) {
+    if (!window.confirm('Dịch lại sẽ thay thế bản dịch hiện tại, bao gồm các chỉnh sửa. Tiếp tục?')) return;
     jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
     try {
       await invoke('retranslate_subtitle_cache', { fileName: retranslateSub });

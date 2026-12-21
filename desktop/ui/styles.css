@@ -2265,6 +2265,12 @@ select:focus {
   font-weight: 600;
 }
 
+.sub-btn-primary:disabled {
+  background: var(--sub-elevated);
+  border-color: var(--sub-border-strong);
+  color: var(--sub-text);
+}
+
 .sub-btn-success {
   background: var(--sub-green-bg);
   border-color: var(--sub-green-bd);

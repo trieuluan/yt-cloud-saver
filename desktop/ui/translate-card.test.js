@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const SubtitleSource = require('./subtitle-source.js');
 const source = fs.readFileSync(require.resolve('./app.js'), 'utf8');
 const card = source.slice(source.indexOf('function renderTranslateCard('), source.indexOf('\nfunction positionDropdownMenu('));
-const context = { SubtitleSource, TranslateQueue: { statusKey: (j) => ({ downloading: 'running' }[j.status] || j.status) }, retryPending: new Set(), retryErrors: new Map(), escapeHtml: (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]) };
+const context = { SubtitleSource, SubtitleStatus: require('./subtitle-status.js'), TranslateQueue: { statusKey: (j) => ({ downloading: 'running' }[j.status] || j.status) }, retryPending: new Set(), retryErrors: new Map(), escapeHtml: (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]) };
 vm.createContext(context);
 vm.runInContext(card, context);
 const job = { id: 'x', title: 'test', status: 'downloading', phase: 'process', phases: [{id:'prepare',status:'done'},{id:'process',status:'active'},{id:'complete',status:'pending'}], tracks: [{id:'ocr',processedMs:490000,totalMs:900000},{id:'translate',processedMs:320000,totalMs:900000}], providers:{ocr:'Apple Vision',translate:'Gemini'}, configSnapshot:{ocrSuggestions:false} };
@@ -34,4 +34,16 @@ test('track, retry, cancellation and noise', () => {
   // Done and cancelled tones
   assert.match(context.renderTranslateCard({ ...clamped, status: 'done' }), /translate-card done/);
   assert.match(context.renderTranslateCard({ ...clamped, status: 'cancelled' }), /translate-card cancelled/);
+});
+
+test('completed job export respects subtitle completeness', () => {
+  Object.assign(context.TranslateQueue, { statusMeta: () => ({}), langPair: () => ({}), progressInfo: () => ({}), parseStep: () => null, relativeTime: () => '', translateStageText: () => '' });
+  context.TQ_ICONS = {};
+  const job = { id: 'done', status: 'done', videoId: 'v' };
+  for (const complete of [true, false]) {
+    const html = context.renderTranslateCard(job, [{ videoId: 'v', fileName: 'v.json', complete }]);
+    const button = html.match(/<button[^>]*data-export-sub[^>]*>/)[0];
+    if (complete) assert.doesNotMatch(button, /disabled/);
+    else assert.match(button, /disabled aria-disabled="true" title="Chờ dịch xong"/);
+  }
 });

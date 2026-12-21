@@ -19,6 +19,7 @@ const subCardSlice = appSource.slice(
 const context = {
   CloudLibrary,
   SubtitleSource,
+  SubtitleStatus: require('./subtitle-status.js'),
   OcrReview: { isOcrSource: (s) => String(s || '').toLowerCase().includes('ocr') },
   latestOcrStatus: { ready: true, engineName: 'PP-OCRv5' },
   armedSubDeleteFile: null,
@@ -27,6 +28,20 @@ const context = {
 };
 vm.createContext(context);
 vm.runInContext(`${helpersSlice}\n${subCardSlice}`, context);
+
+test('partial subtitles show retry and export explanation outside the menu', () => {
+  for (const mismatchCount of [0, 1]) {
+    const html = context.renderSubLibraryCard({ fileName: 'partial.json', complete: false, mismatchCount });
+    assert.match(html, /sub-v2-actions[\s\S]*?data-retranslate-sub="partial.json"[\s\S]*?Dịch lại[\s\S]*?export-dropdown/);
+    assert.match(html, /Chưa dịch xong · chưa thể xuất/);
+    const exports = html.match(/<button[^>]*data-export-sub="partial\.json"[^>]*>/g);
+    assert.equal(exports.length, 3);
+    for (const button of exports) assert.match(button, /disabled aria-disabled="true" title="Chờ dịch xong"/);
+  }
+  const done = context.renderSubLibraryCard({ fileName: 'done.json', complete: true });
+  assert.doesNotMatch(done, /Chưa dịch xong · chưa thể xuất/);
+  for (const button of done.match(/<button[^>]*data-export-sub="done\.json"[^>]*>/g)) assert.doesNotMatch(button, /disabled/);
+});
 
 test('hidden subtitle metadata cannot intercept chip clicks on hover or focus', () => {
   const css = fs.readFileSync(require.resolve('./styles.css'), 'utf8');

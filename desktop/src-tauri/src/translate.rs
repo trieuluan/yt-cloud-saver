@@ -2516,7 +2516,6 @@ fn migrate_cache(mut bundle: SubtitleBundle) -> SubtitleBundle {
         for cue in &mut bundle.cues {
             cue.state = if cue.user_edited { CueState::Final }
                 else if bundle.source.ends_with("-target") { CueState::Passthrough }
-                else if cue.translated.trim().is_empty() || cue.translated.trim() == cue.original.trim() { CueState::Failed }
                 else { CueState::Final };
         }
         bundle.schema_version = 2;
@@ -6438,14 +6437,14 @@ pub async fn restore_subtitles_from_cloud(
 mod tests {
     #[test]
     fn migrate_legacy_cache_conservatively() {
-        let raw = serde_json::json!({"videoId":"v","targetLang":"vi","source":"youtube-cc","partial":false,"cues":[{"startMs":0,"endMs":500,"original":"hello","translated":"hello"},{"startMs":600,"endMs":900,"original":"bye","translated":"tạm biệt"},{"startMs":1000,"endMs":1400,"original":"same","translated":"same","userEdited":true}]});
-        let b = super::migrate_cache(serde_json::from_value(raw).unwrap());
+        let raw = serde_json::json!({"videoId":"v","targetLang":"vi","source":"youtube-cc","partial":false,"cues":[{"startMs":0,"endMs":500,"original":"OK","translated":"OK"},{"startMs":600,"endMs":900,"original":"bye","translated":"tạm biệt"},{"startMs":1000,"endMs":1400,"original":"42","translated":""}]});
+        let b = super::migrate_cache(serde_json::from_value(raw.clone()).unwrap());
         assert_eq!(b.schema_version, 2);
-        assert_eq!(b.cues[0].state, super::CueState::Failed);
-        assert_eq!(b.cues[1].state, super::CueState::Final);
-        assert!(b.cues[2].user_edited);
-        assert!(b.partial);
-        assert_eq!(b.coverage.len(), 2);
+        assert!(b.cues.iter().all(|cue| cue.state == super::CueState::Final));
+        assert!(b.is_complete());
+        let mut partial = raw;
+        partial["partial"] = true.into();
+        assert!(!super::migrate_cache(serde_json::from_value(partial).unwrap()).is_complete());
     }
 
     #[test]

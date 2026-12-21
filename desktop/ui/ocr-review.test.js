@@ -323,7 +323,8 @@ async function interactionCheck() {
   });
 
   fixture.complete = false;
-  await window.openOcrReview('fixture.json');
+  await window.openOcrReview('fixture.json', { initialState: 'history' });
+  for (const button of panel.innerHTML.match(/<button[^>]*data-history-export[^>]*>/g)) assert.match(button, /disabled aria-disabled="true" title="Chờ dịch xong"/);
   await click({}, ['data-history-export']);
   assert.equal(exportCalls, 0, 'incomplete bundle must not invoke export');
   delete fixture.complete;
@@ -518,6 +519,7 @@ async function interactionCheck() {
   dialogChoice = 'discard';
   await window.openOcrReview('clean.json', { initialState: 'history' });
   assert.match(panel.innerHTML, /Lịch sử sửa/);
+  for (const button of panel.innerHTML.match(/<button[^>]*data-history-export[^>]*>/g)) assert.doesNotMatch(button, /disabled/);
   assert.doesNotMatch(panel.innerHTML, /bak-panel/);
   assert.match(panel.innerHTML, /Không có thay đổi nào/);
   assert.match(panel.innerHTML, /Đã sạch/);
