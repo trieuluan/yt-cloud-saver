@@ -86,6 +86,10 @@ pub struct PlayerPrefs {
     pub dub_enabled: bool,
     #[serde(default = "default_player_dub_voice")]
     pub dub_voice: String,
+    #[serde(default = "default_player_dub_male_voice")]
+    pub dub_male_voice: String,
+    #[serde(default = "default_player_dub_female_voice")]
+    pub dub_female_voice: String,
     #[serde(default)]
     pub multi_voice: bool,
     #[serde(default = "default_player_dub_speed")]
@@ -98,6 +102,18 @@ pub struct PlayerPrefs {
     pub hardsub_cover: String,
     #[serde(default = "default_true")]
     pub show_signs: bool,
+    #[serde(default = "default_player_sub_bg_mode")]
+    pub sub_bg_mode: String,
+    #[serde(default = "default_player_sub_pos_x_pct")]
+    pub sub_pos_x_pct: f32,
+    #[serde(default = "default_player_sub_pos_y_pct")]
+    pub sub_pos_y_pct: f32,
+    #[serde(default = "default_true")]
+    pub sub_auto_align_hardsub: bool,
+    #[serde(default)]
+    pub theater_mode: bool,
+    #[serde(default)]
+    pub theater_rail_collapsed: bool,
 }
 
 fn default_player_sub_mode() -> String {
@@ -112,6 +128,12 @@ fn default_player_volume() -> f32 {
 fn default_player_dub_voice() -> String {
     "vi-VN-HoaiMyNeural".to_string()
 }
+fn default_player_dub_male_voice() -> String {
+    "vieneu:Hải Đăng".to_string()
+}
+fn default_player_dub_female_voice() -> String {
+    "vieneu:Ngọc Huyền".to_string()
+}
 fn default_player_dub_speed() -> f32 {
     1.0
 }
@@ -124,6 +146,15 @@ fn default_player_dub_duck_mode() -> String {
 fn default_player_hardsub_cover() -> String {
     "blur".to_string()
 }
+fn default_player_sub_bg_mode() -> String {
+    "blur".to_string()
+}
+fn default_player_sub_pos_x_pct() -> f32 {
+    50.0
+}
+fn default_player_sub_pos_y_pct() -> f32 {
+    78.0
+}
 
 impl Default for PlayerPrefs {
     fn default() -> Self {
@@ -134,12 +165,20 @@ impl Default for PlayerPrefs {
             muted: false,
             dub_enabled: false,
             dub_voice: default_player_dub_voice(),
+            dub_male_voice: default_player_dub_male_voice(),
+            dub_female_voice: default_player_dub_female_voice(),
             multi_voice: false,
             dub_speed: default_player_dub_speed(),
             dub_volume: default_player_dub_volume(),
             dub_duck_mode: default_player_dub_duck_mode(),
             hardsub_cover: default_player_hardsub_cover(),
             show_signs: true,
+            sub_bg_mode: default_player_sub_bg_mode(),
+            sub_pos_x_pct: default_player_sub_pos_x_pct(),
+            sub_pos_y_pct: default_player_sub_pos_y_pct(),
+            sub_auto_align_hardsub: true,
+            theater_mode: false,
+            theater_rail_collapsed: false,
         }
     }
 }
@@ -1281,5 +1320,49 @@ mod secrets_cache_config_tests {
         assert!(!serde_json::to_string(&reloaded).unwrap().contains("FAKE-GEMINI-UPDATED"));
 
         let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod player_prefs_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_player_prefs_deserialize_with_new_defaults() {
+        let raw = r#"{"subMode":"translated","fontSize":21,"volume":0.7,"dubEnabled":true,"dubVoice":"vi-VN-NamMinhNeural"}"#;
+        let prefs: PlayerPrefs = serde_json::from_str(raw).unwrap();
+        assert_eq!(prefs.sub_mode, "translated");
+        assert_eq!(prefs.font_size, 21);
+        assert_eq!(prefs.dub_male_voice, "vieneu:Hải Đăng");
+        assert_eq!(prefs.dub_female_voice, "vieneu:Ngọc Huyền");
+        assert_eq!(prefs.sub_bg_mode, "blur");
+        assert_eq!(prefs.sub_pos_x_pct, 50.0);
+        assert_eq!(prefs.sub_pos_y_pct, 78.0);
+        assert!(prefs.sub_auto_align_hardsub);
+        assert!(!prefs.theater_mode);
+        assert!(!prefs.theater_rail_collapsed);
+    }
+
+    #[test]
+    fn player_prefs_roundtrip_preserves_theater_and_voice_fields() {
+        let mut prefs = PlayerPrefs::default();
+        prefs.dub_male_voice = "vi-VN-NamMinhNeural".to_string();
+        prefs.dub_female_voice = "vi-VN-HoaiMyNeural".to_string();
+        prefs.sub_bg_mode = "solid".to_string();
+        prefs.sub_pos_x_pct = 50.0;
+        prefs.sub_pos_y_pct = 82.5;
+        prefs.sub_auto_align_hardsub = false;
+        prefs.theater_mode = true;
+        prefs.theater_rail_collapsed = true;
+
+        let json = serde_json::to_string(&prefs).unwrap();
+        let parsed: PlayerPrefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.dub_male_voice, "vi-VN-NamMinhNeural");
+        assert_eq!(parsed.dub_female_voice, "vi-VN-HoaiMyNeural");
+        assert_eq!(parsed.sub_bg_mode, "solid");
+        assert_eq!(parsed.sub_pos_y_pct, 82.5);
+        assert!(!parsed.sub_auto_align_hardsub);
+        assert!(parsed.theater_mode);
+        assert!(parsed.theater_rail_collapsed);
     }
 }

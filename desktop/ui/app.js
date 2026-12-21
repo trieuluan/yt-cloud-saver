@@ -24,6 +24,7 @@ const navActivityCount = document.getElementById('navActivityCount');
 
 let latestLibraryMeta = { series: {}, videos: {}, playback: {}, dismissedSuggestions: [] };
 let latestPlayerPrefs = {};
+let latestVieneuInfo = { runtimeInstalled: false, downloadedModels: [], customVoices: [] };
 let currentMainTab = 'gallery';
 
 const setupBanner = document.getElementById('setupBanner');
@@ -792,6 +793,12 @@ function switchTab(tab) {
     theaterCtrl.ensureDefaultVideo(getMergedGalleryItems(), findSeriesForVideo);
   }
   if (tab === 'import' && localImportCtrl) localImportCtrl.render();
+  if (typeof document !== 'undefined' && document.body) {
+    document.body.classList.toggle(
+      'tp-cinema-active',
+      tab === 'player' && typeof theaterCtrl !== 'undefined' && Boolean(theaterCtrl?.isTheaterMode?.()),
+    );
+  }
 }
 
 let pendingBackupSettingsAction = null;
@@ -2752,6 +2759,12 @@ async function loadState() {
     renderOcrUI(data.ocr);
     renderWhisperUI(data.whisper);
     renderVieneuUI(data.vieneu);
+    if (data.vieneu) {
+      latestVieneuInfo = {
+        ...data.vieneu,
+        customVoices: Array.isArray(data.config?.customVoices) ? data.config.customVoices : customVoices,
+      };
+    }
 
     latestSavedCount = data.savedCount || 0;
     latestLastSyncedAt = data.lastSyncedAt || null;
@@ -4094,6 +4107,13 @@ const theaterCtrl = viewPlayer && typeof TheaterPlayer !== 'undefined'
       getServerBase: () => `http://${latestServerHost}:${latestServerPort}`,
       invokeCmd: (cmd, args) => invoke(cmd, args),
       getPlayerPrefs: () => latestPlayerPrefs,
+      getVieneuInfo: () => latestVieneuInfo,
+      onOpenAiSettings: () => switchTab('ai'),
+      onTheaterModeChange: (active) => {
+        if (typeof document !== 'undefined' && document.body) {
+          document.body.classList.toggle('tp-cinema-active', currentMainTab === 'player' && Boolean(active));
+        }
+      },
       onSavePrefs: (patch) => {
         latestPlayerPrefs = { ...latestPlayerPrefs, ...patch };
         invoke('save_app_config', { patch: { playerPrefs: latestPlayerPrefs } }).catch(() => {});

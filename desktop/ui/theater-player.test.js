@@ -591,3 +591,100 @@ test('mini controls expand and close; playlist shuffle preserves queue', async (
     assert.equal(env.container.classList.contains('tp-mini'), false);
   } finally { env.cleanup(); }
 });
+
+test('clampFontSize, renderedVideoRect, and scaledFontSize handle 14-48px and letterboxing', () => {
+  assert.equal(TheaterPlayer.clampFontSize(10), 14);
+  assert.equal(TheaterPlayer.clampFontSize(56), 48);
+  assert.equal(TheaterPlayer.clampFontSize(26), 26);
+
+  // 9:16 portrait video inside 16:9 stage (800x450)
+  const portraitRect = TheaterPlayer.computeRenderedVideoRect({ width: 800, height: 450 }, 1080, 1920);
+  assert.ok(Math.abs(portraitRect.width - 253.125) < 0.5);
+  assert.equal(portraitRect.height, 450);
+  assert.ok(portraitRect.left > 270);
+
+  assert.equal(TheaterPlayer.computeScaledFontSize(24, 1280, false), 24);
+  assert.equal(TheaterPlayer.computeScaledFontSize(24, 1280, true), 32);
+  assert.equal(TheaterPlayer.computeScaledFontSize(24, 1920, true), 40);
+});
+
+test('theater mode toggles via shortcut t, collapses rail, and persists prefs', async () => {
+  const env = createMockDomEnv({
+    subResponse: { cues: [{ startMs: 0, endMs: 2000, translated: 'Xin chào', original: 'Hello' }] },
+    prefs: { theaterMode: false },
+  });
+  try {
+    assert.equal(TheaterPlayer.shortcutAction('t'), 'theater');
+    await env.controller.openVideo({ videoId: 'th1', title: 'Theater Test', durationSec: 100 });
+    assert.equal(env.controller.isTheaterMode(), false);
+
+    env.handlers.keydown({ target: { closest: () => null }, key: 't', preventDefault() {} });
+    assert.equal(env.controller.isTheaterMode(), true);
+    assert.deepEqual(env.savedPrefs.at(-1), { theaterMode: true, theaterRailCollapsed: true });
+    assert.equal(env.getNode('.tp-rail').classList.contains('is-collapsed'), true);
+
+    const expandBtn = env.getNode('#tpRailExpandBtn');
+    expandBtn.closest = (sel) => (sel === '#tpRailExpandBtn' ? expandBtn : null);
+    env.handlers.click({ target: expandBtn });
+    assert.equal(env.getNode('.tp-rail').classList.contains('is-collapsed'), false);
+    assert.deepEqual(env.savedPrefs.at(-1), { theaterRailCollapsed: false });
+  } finally { env.cleanup(); }
+});
+
+test('subtitle overlay drag snaps center X=50%, clamps Y, and reset restores hardsubBox alignment', async () => {
+  const env = createMockDomEnv({
+    subResponse: {
+      hardsubBox: { bottomPct: 10, heightPct: 12 },
+      cues: [{ startMs: 0, endMs: 2000, translated: 'Câu 1', original: 'Line 1' }],
+    },
+    prefs: { subMode: 'bilingual', fontSize: 22 },
+  });
+  try {
+    await env.controller.openVideo({ videoId: 'hs1', channelFolder: 'Chan1', durationSec: 100 });
+    const stage = env.getNode('#tpStage');
+    stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 500 });
+
+    const tuneBtn = env.getNode('#tpSubTuneBtn');
+    tuneBtn.closest = (sel) => (sel === '#tpSubTuneBtn' ? tuneBtn : null);
+    env.handlers.click({ target: tuneBtn });
+    assert.equal(env.getNode('#tpSubPop').classList.contains('hidden'), false);
+
+    const subOv = env.getNode('#tpSubOverlay');
+    subOv.closest = (sel) => (sel === '#tpSubOverlay' ? subOv : null);
+    env.handlers.pointerdown({ target: subOv, clientX: 500, clientY: 390, stopPropagation() {} });
+    // X=515 -> 51.5% -> snaps to 50%, Y=250 -> 50%
+    env.winHandlers.pointermove({ clientX: 515, clientY: 250 });
+    env.winHandlers.pointerup();
+    assert.deepEqual(env.savedPrefs.at(-1), { subPosX: 50, subPosY: 50 });
+
+    const resetBtn = env.getNode('#tpResetSubPosBtn');
+    resetBtn.closest = (sel) => (sel === '#tpResetSubPosBtn' ? resetBtn : null);
+    env.handlers.click({ target: resetBtn });
+    // 100 - 10 - 12*0.5 = 84
+    assert.deepEqual(env.savedPrefs.at(-1), { subPosX: 50, subPosY: 84 });
+  } finally { env.cleanup(); }
+});
+
+test('browser TTS uses speechSynthesis vi-VN instead of /tts endpoint', async () => {
+  const spoken = [];
+  const savedSpeech = global.window?.speechSynthesis;
+  const savedUtter = global.SpeechSynthesisUtterance;
+  const env = createMockDomEnv({
+    subResponse: { cues: [{ startMs: 0, endMs: 4000, speaker: 'M:A', translated: 'Xin chào', original: 'Hi' }] },
+    prefs: { dubEnabled: true, dubVoice: 'browser', multiVoice: false },
+  });
+  global.window.speechSynthesis = { cancel() {}, speak(u) { spoken.push(u); } };
+  global.SpeechSynthesisUtterance = function (text) { this.text = text; };
+  try {
+    await env.controller.openVideo({ videoId: 'br1', durationSec: 100 });
+    env.video.currentTime = 1;
+    env.tick();
+    assert.equal(spoken.length, 1);
+    assert.equal(spoken[0].text, 'Xin chào');
+    assert.equal(spoken[0].lang, 'vi-VN');
+  } finally {
+    if (savedSpeech !== undefined) global.window.speechSynthesis = savedSpeech;
+    if (savedUtter !== undefined) global.SpeechSynthesisUtterance = savedUtter;
+    env.cleanup();
+  }
+});
