@@ -36,6 +36,21 @@ test('track, retry, cancellation and noise', () => {
   assert.match(context.renderTranslateCard({ ...clamped, status: 'cancelled' }), /translate-card cancelled/);
 });
 
+test('delete button appears only on failed or cancelled translate cards', () => {
+  Object.assign(context.TranslateQueue, { statusMeta: () => ({}), langPair: () => ({}), progressInfo: () => ({}), parseStep: () => null, relativeTime: () => '', translateStageText: () => '', queuePosition: () => 1, retryReason: () => '' });
+  context.TQ_ICONS = {};
+  for (const detailed of [false, true]) {
+    for (const status of ['error', 'cancelled', 'running', 'queued']) {
+      const fixture = { id: 'job"1', title: 'test', status, ...(detailed ? { phases: [], tracks: [] } : {}) };
+      const html = context.renderTranslateCard(fixture);
+      // The job id is escaped once in the rendered attribute.
+      const expected = /<button class="btn-ghost btn-xs" data-delete="job&quot;1">Xoá<\/button>/;
+      if (status === 'error' || status === 'cancelled') assert.match(html, expected);
+      else assert.doesNotMatch(html, expected);
+    }
+  }
+});
+
 test('completed job export respects subtitle completeness', () => {
   Object.assign(context.TranslateQueue, { statusMeta: () => ({}), langPair: () => ({}), progressInfo: () => ({}), parseStep: () => null, relativeTime: () => '', translateStageText: () => '' });
   context.TQ_ICONS = {};
