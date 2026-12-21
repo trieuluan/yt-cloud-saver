@@ -3510,6 +3510,13 @@ impl JobManager {
         *self.test_translate_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
+    pub(crate) async fn active_video_ids(&self) -> HashSet<String> {
+        let state = self.inner.lock().await;
+        state.jobs.iter().filter(|job| is_active(&job.status) || state.running_jobs.contains(&job.id))
+            .filter_map(|job| job.video_id.clone().or_else(|| extract_youtube_video_id(&job.url)))
+            .collect()
+    }
+
     pub fn new(data_dir: PathBuf, bin_dir: PathBuf) -> Arc<Self> {
         let jobs = Self::load_history(&data_dir);
         let cache = Self::load_saved_cache(&data_dir);

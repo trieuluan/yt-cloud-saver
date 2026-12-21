@@ -12,6 +12,7 @@ mod rclone_stream;
 mod secrets;
 mod server;
 mod subtitle_backup;
+mod temp_sweep;
 mod tools;
 mod translate;
 mod tts;
@@ -1410,6 +1411,18 @@ pub fn run() {
             let rclone_serve = Arc::new(RcloneServeManager::new());
             let library_meta = Arc::new(LibraryMetaManager::new(data_dir.clone()));
             let initial_cfg = load_config(&data_dir);
+            if !qa_isolated() {
+                let sweep_jobs = Arc::clone(&jobs);
+                let sweep_data_dir = data_dir.clone();
+                let sweep_temp_dir = PathBuf::from(&initial_cfg.temp_dir);
+                tauri::async_runtime::spawn(async move {
+                    let _guard = temp_sweep::SWEEP_LOCK.write().await;
+                    let active = sweep_jobs.active_video_ids().await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        temp_sweep::sweep(&sweep_temp_dir, &sweep_data_dir, &active);
+                    }).await;
+                });
+            }
             let server_port = Arc::new(AtomicU16::new(initial_cfg.port));
 
             if let Some(win) = app.get_webview_window("main") {

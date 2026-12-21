@@ -4197,6 +4197,7 @@ async fn extract_raw_cues<F>(
 where
     F: Fn(TranslateEvent),
 {
+    let _sweep_guard = crate::temp_sweep::SWEEP_LOCK.read().await;
     let ytdlp = find_binary("yt-dlp", bin_dir);
     let force_source = take_source_override(data_dir, video_id);
     let existing_raw = if force_source.is_some() {
@@ -6473,6 +6474,7 @@ pub async fn probe_target_language(
     local_media_path: Option<&Path>,
     duration_hint_sec: Option<f64>,
 ) -> Result<crate::library_meta::LanguageProbeRecord, String> {
+    let _sweep_guard = crate::temp_sweep::SWEEP_LOCK.read().await;
     let now = chrono::Utc::now().to_rfc3339();
     let ffmpeg = find_binary("ffmpeg", bin_dir)
         .ok_or_else(|| "ffmpeg chưa được cài đặt".to_string())?;
