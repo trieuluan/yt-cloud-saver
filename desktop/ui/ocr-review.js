@@ -80,13 +80,16 @@ const OcrReview = (() => {
   };
   const resolveViewState = (opts = {}) => (opts?.mode === 'history' || opts?.initialState === 'history' || opts?.initialState === '5') ? 'history' : 'list';
   const historyCategoryOf = (action) => {
-    if (action === 'manual') return 'manual';
+    if (action === 'manual' || action === 'edit_sign') return 'manual';
     if (action === 'merge' || action === 'keep_first' || action === 'keep_second' || action === 'merged') return 'merge';
-    if (action === 'delete' || action === 'deleted') return 'delete';
+    if (action === 'delete' || action === 'deleted' || action === 'reject_sign') return 'delete';
     if (action === 'keep' || action === 'kept') return 'keep';
     return 'trim';
   };
   const historyActionLabel = (action, category) => {
+    if (action === 'approve_sign') return 'Duyệt chữ cảnh';
+    if (action === 'reject_sign') return 'Bỏ chữ cảnh';
+    if (action === 'edit_sign') return 'Sửa chữ cảnh';
     if (category === 'manual') return 'Sửa tay';
     if (category === 'merge') return 'Gộp 2 cue';
     if (category === 'delete') return 'Xoá cue';
@@ -274,6 +277,7 @@ if (typeof document !== 'undefined') {
   const panel = document.getElementById('ocrReviewPanel');
   let fileName, bundle, filter, viewState, renderedViewState, currentKey, staged, history, busy, message, opener, zoomTrigger, token;
   let previewFilter = 'all', previewSearch = '', saveError = '', backups = [], backupLimit = null, pendingBackupAction = null;
+  let hideDecorativeSigns = true, signOverlayPreview = false;
   let historyFilter = 'all', historySearch = '', historyJumpInput = '', historyJumpKey = null, historyShowUnchanged = false, historyExpandInitialized = false, historyExpandAll = false, historyRenderCap = 50;
   const historyExpandedKeys = new Set();
   const formatBytes = (bytes) => {
@@ -344,6 +348,19 @@ if (typeof document !== 'undefined') {
       view.querySelector(selector)?.classList.toggle('hidden', open);
     }
     document.querySelector('.tabs')?.classList.toggle('hidden', open);
+  };
+
+  const allSigns = () => {
+    if (!bundle || !Array.isArray(bundle.signs)) return [];
+    return bundle.signs.map((sign, index) => ({ source: 'sign', index, cue: sign }));
+  };
+
+  const signStatusOf = (item) => {
+    const k = OcrReview.key(item);
+    const st = staged[k];
+    if (st?.action === 'approve_sign' || st?.action === 'edit_sign') return 'approved';
+    if (st?.action === 'reject_sign') return 'rejected';
+    return item.cue.reviewStatus || 'approved';
   };
 
   const allItems = () => {
@@ -493,12 +510,70 @@ if (typeof document !== 'undefined') {
   };
 
   const renderState1 = (items, stats) => {
-    const visible = filterItems(items, filter);
-    const batch = ['duplicate', 'noise'].includes(filter) ? batchCandidates(items, filter) : null;
+    const signs = allSigns();
+    const signPendingCount = signs.filter((it) => signStatusOf(it) === 'pending').length;
+    const signDecoCount = signs.filter((it) => it.cue.kind === 'decorative').length;
+    const signHighConfCount = signs.filter((it) => signStatusOf(it) === 'pending' && Number(it.cue.confidence || 0) >= 0.85).length;
+    const isSignTab = filter === 'sign';
+    const visible = isSignTab
+      ? signs.filter((it) => !(hideDecorativeSigns && it.cue.kind === 'decorative'))
+      : filterItems(items, filter);
+    const batch = !isSignTab && ['duplicate', 'noise'].includes(filter) ? batchCandidates(items, filter) : null;
     const batchLabel = filter === 'duplicate' ? 'Gộp tất cả cue trùng' : 'Xoá tất cả nhiễu';
     const batchTip = batch ? `${busy ? 'Đang xử lý. ' : !batch.candidates.length ? 'Không có mục đủ điều kiện. ' : ''}${batchLabel} đang chờ trong tab này; ${filter === 'noise' ? 'bỏ qua đề xuất giữ chữ, từ 4 chữ Hán và mục không phải nhiễu' : 'bỏ qua các cặp chồng lấn hoặc xung đột'} (${batch.excluded} mục). Thay đổi chưa được lưu.` : '';
     const pct = stats.total ? Math.round((stats.decided / stats.total) * 100) : 0;
-    const rowsHtml = visible.length
+    const renderSignRow = (item) => {
+      const k = OcrReview.key(item);
+      const s = item.cue;
+      const st = staged[k];
+      const status = signStatusOf(item);
+      const isSelected = k === currentKey;
+      const kindBadge = s.kind === 'decorative'
+        ? '<span class="sub-badge sub-badge-decorative">Chữ trang trí / Áo</span>'
+        : s.kind === 'narrative'
+          ? '<span class="sub-badge sub-badge-narrative">Bảng tên / Lower-third</span>'
+          : Number(s.confidence || 0) >= 0.85
+            ? '<span class="sub-badge sub-badge-sign">Chữ cảnh</span>'
+            : '<span class="sub-badge sub-badge-uncertain">Chữ cảnh · Cần kiểm</span>';
+      const statusBadge = status === 'approved'
+        ? '<span class="sub-badge sub-badge-done">✓ Đã duyệt dịch</span>'
+        : status === 'rejected'
+          ? '<span class="sub-badge sub-badge-rejected">✕ Đã bỏ qua</span>'
+          : '<span class="sub-badge sub-badge-pending">Chờ duyệt</span>';
+      const origText = st?.original || s.original;
+      const viText = st?.translated ?? s.translated ?? '';
+      const subLineHtml = status === 'approved' && viText
+        ? `<strong>Bản dịch:</strong> ${escape(viText)}`
+        : escape(s.note || (status === 'approved' ? 'Sẽ dịch AI khi bấm Lưu file sub' : 'Chưa dịch AI · Bấm Duyệt để dịch và hiển thị'));
+      const thumbHtml = s.evidenceFile
+        ? `<div class="queue-thumb"><img data-evidence="${escape(s.evidenceFile)}" alt=""><div class="bbox-tag" style="left:${Number(s.xPct || 0).toFixed(1)}%;top:${Number(s.yPct || 0).toFixed(1)}%;width:${Number(s.wPct || 10).toFixed(1)}%;height:${Number(s.hPct || 10).toFixed(1)}%;"></div></div>`
+        : `<div class="queue-thumb-empty">Chữ<br>cảnh</div>`;
+      const confPill = `<span class="swatch-pill"><span class="swatch-dot" style="background:${escape(s.bgHex || '#111827')}"></span>${Number(s.confidence || 0) > 0 ? `conf ${Number(s.confidence).toFixed(2)}` : escape(s.bgHex || '')}</span>`;
+      return `
+        <div class="queue-row${isSelected ? ' selected' : ''}${status === 'rejected' ? ' is-rejected' : ''}">
+          ${thumbHtml}
+          <div class="queue-main">
+            <div class="queue-row-top">
+              <span class="cue-id">#S${pad3(item.index + 1)}</span>
+              ${kindBadge}
+              <span class="mono-time">${time(s.startMs)} – ${time(s.endMs)}</span>
+              ${confPill}
+            </div>
+            <div class="queue-text">${escape(origText)}</div>
+            <div class="queue-sub">${subLineHtml}</div>
+          </div>
+          <div class="queue-right">
+            ${statusBadge}
+            <button type="button" class="sub-btn sub-btn-xs${status === 'approved' ? ' sub-btn-success' : ''}" data-sign-approve="${item.index}" title="Duyệt giữ &amp; dịch AI">✓ Duyệt</button>
+            <button type="button" class="sub-btn sub-btn-xs${status === 'rejected' ? ' sub-btn-danger' : ''}" data-sign-reject="${item.index}" title="Bỏ chữ cảnh này">✕ Bỏ</button>
+            <button type="button" class="sub-btn sub-btn-sm" data-open-item="${escape(k)}">Mở ›</button>
+          </div>
+        </div>
+      `;
+    };
+    const rowsHtml = isSignTab
+      ? (visible.length ? visible.map(renderSignRow).join('') : `<div class="ocr-review-empty">${signs.length ? 'Đang ẩn chữ trang trí trên áo; bỏ chọn bộ lọc để xem.' : 'Không có chữ cảnh nào trong file phụ đề này.'}</div>`)
+      : visible.length
       ? visible.map((item) => {
           const k = OcrReview.key(item);
           const cue = item.cue;
@@ -595,11 +670,24 @@ if (typeof document !== 'undefined') {
           <button type="button" class="chip${filter === 'mismatch' ? ' active' : ''}" data-filter="mismatch">Chữ sai frame <span>${stats.mismatch}</span></button>
           <button type="button" class="chip${filter === 'duplicate' ? ' active' : ''}" data-filter="duplicate">Cue trùng <span>${stats.duplicate}</span></button>
           <button type="button" class="chip${filter === 'noise' ? ' active' : ''}" data-filter="noise">Nhiễu <span>${stats.noise}</span></button>
+          ${signs.length ? `<span class="chip-sep" aria-hidden="true"></span><button type="button" class="chip chip-sign${filter === 'sign' ? ' active' : ''}" data-filter="sign"><span class="chip-dot"></span>Chữ cảnh <span>${signPendingCount} chờ / ${signs.length}</span></button>` : ''}
           <button type="button" class="chip${filter === 'decided' ? ' active' : ''}" data-filter="decided">Đã sửa <span>${stats.decided}</span></button>
         </div>
-        <button type="button" class="sub-btn sub-btn-sm" data-bulk-apply title="${busy ? 'Đang xử lý. ' : !stats.safeBulkCandidates.length ? 'Không có đề xuất sửa chữ đang chờ. ' : ''}Áp dụng đề xuất sửa chữ cho tất cả mục đang chờ, không phụ thuộc tab; cue trùng và nhiễu có nút riêng. Thay đổi chưa được lưu." ${stats.safeBulkCandidates.length === 0 || busy ? 'disabled' : ''}>Áp dụng tất cả sửa chữ (${stats.safeBulkCandidates.length})</button>
+        ${isSignTab ? '' : `<button type="button" class="sub-btn sub-btn-sm" data-bulk-apply title="${busy ? 'Đang xử lý. ' : !stats.safeBulkCandidates.length ? 'Không có đề xuất sửa chữ đang chờ. ' : ''}Áp dụng đề xuất sửa chữ cho tất cả mục đang chờ, không phụ thuộc tab; cue trùng và nhiễu có nút riêng. Thay đổi chưa được lưu." ${stats.safeBulkCandidates.length === 0 || busy ? 'disabled' : ''}>Áp dụng tất cả sửa chữ (${stats.safeBulkCandidates.length})</button>`}
         ${batch ? `<span title="${escape(batchTip)}"><button type="button" class="sub-btn sub-btn-sm" data-bulk-category="${filter}" title="${escape(batchTip)}" ${!batch.candidates.length || busy ? 'disabled' : ''}>${batchLabel} (${batch.candidates.length})</button></span>` : ''}
       </div>
+      ${isSignTab ? `
+        <div class="sign-subbar">
+          <div class="sign-subbar-left">
+            <span><strong>Không tự dịch tràn lan:</strong> chỉ dịch AI &amp; hiển thị các chữ cảnh được duyệt.</span>
+            ${signDecoCount ? `<label class="inline-toggle"><input type="checkbox" data-toggle-hide-deco ${hideDecorativeSigns ? 'checked' : ''} /><span>Ẩn chữ trang trí trên áo (${signDecoCount})</span></label>` : ''}
+          </div>
+          <div class="sign-subbar-actions">
+            <button type="button" class="sub-btn sub-btn-sm sub-btn-teal" data-sign-approve-reliable ${!signHighConfCount || busy ? 'disabled' : ''}>✓ Duyệt mục tin cậy cao (${signHighConfCount})</button>
+            <button type="button" class="sub-btn sub-btn-sm" data-sign-reject-remaining ${!signPendingCount || busy ? 'disabled' : ''}>✕ Bỏ mục chờ còn lại</button>
+          </div>
+        </div>
+      ` : ''}
 
       ${message ? `<div class="ocr-review-notice" style="margin:10px 16px 0;" role="status">${escape(message)}</div>` : ''}
 
@@ -613,6 +701,88 @@ if (typeof document !== 'undefined') {
           <button type="button" class="sub-btn sub-btn-sm" data-undo ${!history.length || busy ? 'disabled' : ''}>↶ Hoàn tác</button>
           <button type="button" class="sub-btn sub-btn-sm sub-btn-success" data-go-preview>Xem trước kết quả (${stats.stagedCount})</button>
         </div>
+      </div>
+    `;
+  };
+
+  const renderSignDetail = (items, item) => {
+    const pos = items.findIndex((it) => OcrReview.key(it) === OcrReview.key(item));
+    const s = item.cue;
+    const st = staged[OcrReview.key(item)];
+    const status = signStatusOf(item);
+    const origText = st?.original || s.original;
+    const viText = st?.translated ?? s.translated ?? '';
+    const statusBadge = status === 'approved'
+      ? '<span class="sub-badge sub-badge-done">✓ Đã duyệt</span>'
+      : status === 'rejected'
+        ? '<span class="sub-badge sub-badge-rejected">✕ Đã bỏ qua</span>'
+        : '<span class="sub-badge sub-badge-pending">Chờ xử lý</span>';
+    const overlayText = viText || origText;
+    return `
+      <div class="app-topbar">
+        <div class="topbar-left">
+          <button type="button" class="back-btn" data-go-list>‹ Danh sách Chữ cảnh</button>
+          <div class="title-stack">
+            <div class="app-h1">Chữ cảnh ${pos + 1}/${items.length} · <span class="cue-id">#S${pad3(item.index + 1)}</span></div>
+            <div class="file-meta">${escape(s.note || bundle.title || fileName)}</div>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button type="button" class="sub-btn sub-btn-sm" data-prev ${pos <= 0 || busy ? 'disabled' : ''}>‹ Trước</button>
+          <button type="button" class="sub-btn sub-btn-sm" data-next ${pos >= items.length - 1 || busy ? 'disabled' : ''}>Sau ›</button>
+        </div>
+      </div>
+
+      ${message ? `<div class="ocr-review-notice" style="margin:10px 16px 0;" role="status">${escape(message)}</div>` : ''}
+
+      <div class="detail-body">
+        <div class="cue-meta-bar">
+          <div class="cue-meta-left">
+            <span class="sub-badge sub-badge-sign">${escape(s.kind === 'decorative' ? 'Chữ trang trí / Áo' : s.kind === 'narrative' ? 'Bảng tên / Lower-third' : 'Chữ cảnh')}</span>
+            <span class="mono-time">${time(s.startMs)} – ${time(s.endMs)}</span>
+            <span class="swatch-pill"><span class="swatch-dot" style="background:${escape(s.bgHex || '#111827')}"></span>Nền ${escape(s.bgHex || '#111827')} · Chữ ${escape(s.fgHex || '#FFFFFF')} · ${s.solidPlate ? 'Nền đặc' : 'Kính mờ'}</span>
+          </div>
+          ${statusBadge}
+        </div>
+
+        <div class="frame-card">
+          <div class="frame-viewport" style="height:220px;padding:0;display:block;">
+            ${s.evidenceFile ? `<img data-evidence="${escape(s.evidenceFile)}" alt="Frame Chữ cảnh" style="object-fit:contain;background:#0e1014;">` : ''}
+            <div class="frame-osd">
+              <span class="frame-chip">Frame @ ${time(Math.round((s.startMs + s.endMs) / 2))} · (${Number(s.xPct || 0).toFixed(1)}%, ${Number(s.yPct || 0).toFixed(1)}%)</span>
+              <button type="button" class="frame-chip${signOverlayPreview ? ' active' : ''}" data-toggle-sign-sim>${signOverlayPreview ? '👁 Đang xem thẻ dịch đè thử' : '👁 Xem thử thẻ dịch đè lên khung'}</button>
+            </div>
+            ${signOverlayPreview
+              ? `<div class="sign-overlay-sim" style="left:${Number(s.xPct || 10).toFixed(1)}%;top:${Number(s.yPct || 10).toFixed(1)}%;min-width:${Number(s.wPct || 15).toFixed(1)}%;min-height:${Number(s.hPct || 8).toFixed(1)}%;background:${escape(s.bgHex || '#111827')};color:${escape(s.fgHex || '#FFFFFF')};font-weight:700;font-size:13px;">${escape(overlayText)}</div>`
+              : `<div class="sign-bbox-live" style="left:${Number(s.xPct || 10).toFixed(1)}%;top:${Number(s.yPct || 10).toFixed(1)}%;width:${Number(s.wPct || 15).toFixed(1)}%;height:${Number(s.hPct || 8).toFixed(1)}%;"><span class="sign-bbox-label">#S${pad3(item.index + 1)} · conf ${Number(s.confidence || 0).toFixed(2)}</span></div>`}
+          </div>
+          <div class="frame-caption-bar">
+            <span>${s.evidenceFile ? 'Ảnh bằng chứng lưu kèm ứng viên chữ cảnh' : 'Không có ảnh khung hình trích xuất'}</span>
+            <span>Không đụng luồng cue hardsub đáy</span>
+          </div>
+        </div>
+
+        <div class="compare-grid">
+          <div class="text-box">
+            <div class="box-label"><span>Chữ cảnh OCR (Nguyên văn)</span><span>Sửa nếu OCR thiếu</span></div>
+            <input id="sign-edit-orig" class="editor-sub-input" type="text" value="${escape(origText)}" />
+          </div>
+          <div class="text-box suggested">
+            <div class="box-label">
+              <strong>Bản dịch tiếng Việt (chỉ dịch khi Duyệt)</strong>
+              <button type="button" class="sub-btn sub-btn-xs sub-btn-teal" data-sign-ai-translate ${busy ? 'disabled' : ''}>✦ Dịch thử AI</button>
+            </div>
+            <input id="sign-edit-vi" class="editor-sub-input" type="text" value="${escape(viText)}" placeholder="Để trống = tự gọi AI dịch khi bấm Lưu, hoặc gõ tay tại đây..." />
+          </div>
+        </div>
+      </div>
+
+      <div class="action-footer">
+        <div class="action-group">
+          <button type="button" class="sub-btn sub-btn-primary" data-sign-detail="approve">✓ Duyệt &amp; giữ hiển thị</button>
+          <button type="button" class="sub-btn sub-btn-danger" data-sign-detail="reject">✕ Bỏ chữ cảnh này</button>
+        </div>
+        <button type="button" class="sub-btn sub-btn-ghost" data-next ${pos >= items.length - 1 ? 'disabled' : ''}>Bỏ qua sang mục tiếp ›</button>
       </div>
     `;
   };
@@ -921,10 +1091,39 @@ if (typeof document !== 'undefined') {
     const isSaving = Boolean(busy);
     const isError = Boolean(saveError) && !isSaving;
 
-    const catCounts = { trim: 0, mismatch: 0, duplicate: 0, delete: 0, manual: 0, keep: 0 };
+    const catCounts = { trim: 0, mismatch: 0, duplicate: 0, delete: 0, manual: 0, keep: 0, sign: 0 };
     const entries = [...stagedList]
       .sort((a, b) => a.cueIndex - b.cueIndex)
       .map((ch) => {
+        if (['approve_sign', 'reject_sign', 'edit_sign'].includes(ch.action)) {
+          const sign = (bundle.signs || [])[ch.cueIndex];
+          if (!sign) return null;
+          catCounts.sign += 1;
+          const isReject = ch.action === 'reject_sign';
+          const afterOrig = ch.original || sign.original;
+          const afterVi = isReject ? '' : (ch.translated ?? sign.translated ?? '');
+          return {
+            cueIndex: ch.cueIndex,
+            category: 'sign',
+            idLabel: `#S${pad3(ch.cueIndex + 1)}`,
+            timeText: `${shortTime(sign.startMs)} – ${shortTime(sign.endMs)}`,
+            badgeHtml: isReject
+              ? '<span class="sub-badge sub-badge-rejected">Bỏ chữ cảnh</span>'
+              : '<span class="sub-badge sub-badge-sign">Duyệt chữ cảnh</span>',
+            beforeHtml: escape(sign.original),
+            afterHtml: isReject
+              ? '<span class="diff-deleted-note">✕ Ẩn khỏi Player &amp; không dịch</span>'
+              : `<span class="diff-add">${escape(afterOrig)}</span>`,
+            beforeText: sign.original,
+            afterOrig,
+            isDeleted: isReject,
+            hasEditedVi: false,
+            viBefore: sign.translated || '',
+            viAfter: afterVi,
+            viLabel: isReject ? 'Trạng thái:' : 'Dịch:',
+            viText: isReject ? 'Đã bỏ qua' : (afterVi || '(Sẽ dịch batch bằng AI khi bấm Lưu)'),
+          };
+        }
         const cue = bundle.cues[ch.cueIndex];
         if (!cue) return null;
         let category;
@@ -1028,6 +1227,7 @@ if (typeof document !== 'undefined') {
       { key: 'duplicate', label: 'Gộp cue trùng', dot: 'dot-duplicate' },
       { key: 'delete', label: 'Xoá cue nhiễu', dot: 'dot-delete' },
       { key: 'manual', label: 'Sửa tay', dot: 'dot-manual' },
+      { key: 'sign', label: 'Chữ cảnh', dot: 'dot-keep' },
       { key: 'keep', label: 'Giữ nguyên gốc', dot: 'dot-keep' },
     ].filter((item) => catCounts[item.key] > 0);
 
@@ -1504,12 +1704,16 @@ if (typeof document !== 'undefined') {
     }
     renderedViewState = viewState;
     const items = allItems();
+    const signs = allSigns();
     const stats = computeStats(items);
+    const isSignContext = String(currentKey || '').startsWith('sign:');
     if (!currentKey && items.length) {
       const firstPend = items.find(isPending) || items[0];
       currentKey = OcrReview.key(firstPend);
     }
-    const currentItem = findItem(items, currentKey);
+    const currentItem = isSignContext
+      ? (signs.find((it) => OcrReview.key(it) === currentKey) || signs[0] || null)
+      : findItem(items, currentKey);
     if (currentItem) currentKey = OcrReview.key(currentItem);
 
     if (viewState === 'preview') {
@@ -1517,9 +1721,11 @@ if (typeof document !== 'undefined') {
     } else if (viewState === 'edit' && currentItem) {
       panel.innerHTML = renderState4(items, currentItem);
     } else if (viewState === 'detail' && currentItem) {
-      panel.innerHTML = OcrReview.categoryOf(currentItem.cue) === 'duplicate'
-        ? renderState3(items, currentItem)
-        : renderState2(items, currentItem);
+      panel.innerHTML = currentItem.source === 'sign'
+        ? renderSignDetail(signs, currentItem)
+        : OcrReview.categoryOf(currentItem.cue) === 'duplicate'
+          ? renderState3(items, currentItem)
+          : renderState2(items, currentItem);
     } else {
       panel.innerHTML = renderState1(items, stats);
     }
@@ -1669,6 +1875,18 @@ if (typeof document !== 'undefined') {
     message = '';
     render();
     try {
+      const needSignTranslate = changes.filter(
+        (c) => ['approve_sign', 'edit_sign'].includes(c.action) && !String(c.translated || '').trim(),
+      );
+      if (needSignTranslate.length) {
+        const translatedList = await invoke('translate_review_signs', {
+          fileName,
+          items: needSignTranslate.map((c) => c.original || c.expectedOriginal),
+        });
+        needSignTranslate.forEach((c, idx) => {
+          if (translatedList?.[idx]) c.translated = translatedList[idx];
+        });
+      }
       const result = await invoke('commit_ocr_review_changes', {
         fileName,
         expectedToken: token,
@@ -1717,8 +1935,10 @@ if (typeof document !== 'undefined') {
     opener = document.activeElement;
     fileName = name;
     bundle = null;
-    filter = 'pending';
+    filter = opts?.initialState === 'sign' ? 'sign' : 'pending';
     viewState = OcrReview.resolveViewState(opts);
+    hideDecorativeSigns = true;
+    signOverlayPreview = false;
     currentKey = null;
     staged = {};
     history = [];
@@ -1814,6 +2034,13 @@ if (typeof document !== 'undefined') {
       pendingBackupAction = { kind: 'delete', index: Number(button.getAttribute('data-backup-delete')) };
     }
     render();
+  });
+
+  panel.addEventListener('change', (event) => {
+    if (event.target.matches('[data-toggle-hide-deco]')) {
+      hideDecorativeSigns = Boolean(event.target.checked);
+      render();
+    }
   });
 
   panel.addEventListener('input', (event) => {
@@ -2008,19 +2235,132 @@ if (typeof document !== 'undefined') {
     if (button.dataset.openItem) {
       currentKey = button.dataset.openItem;
       viewState = 'detail';
+      signOverlayPreview = false;
       message = '';
       render();
       return;
     }
 
+    if (button.dataset.signApprove !== undefined || button.dataset.signReject !== undefined) {
+      const isApp = button.dataset.signApprove !== undefined;
+      const sIdx = Number(isApp ? button.dataset.signApprove : button.dataset.signReject);
+      const sign = (bundle.signs || [])[sIdx];
+      if (!sign) return;
+      const k = `sign:${sIdx}`;
+      history.push({ keys: [k], prev: { [k]: staged[k] ? { ...staged[k] } : null }, viewState, currentKey });
+      staged[k] = {
+        action: isApp ? 'approve_sign' : 'reject_sign',
+        cueIndex: sIdx,
+        expectedStartMs: sign.startMs,
+        expectedOriginal: sign.original,
+        original: sign.original,
+        translated: isApp ? (sign.translated || '') : '',
+      };
+      message = isApp ? `Đã đánh dấu Duyệt #S${pad3(sIdx + 1)}.` : `Đã đánh dấu Bỏ #S${pad3(sIdx + 1)}.`;
+      render();
+      return;
+    }
+
+    if (button.hasAttribute('data-sign-approve-reliable') || button.hasAttribute('data-sign-reject-remaining')) {
+      const isReliable = button.hasAttribute('data-sign-approve-reliable');
+      const signs = allSigns();
+      const targets = signs.filter((it) => signStatusOf(it) === 'pending' && (!isReliable || Number(it.cue.confidence || 0) >= 0.85));
+      if (!targets.length) return;
+      const keys = [], prev = {};
+      for (const it of targets) {
+        const k = OcrReview.key(it);
+        keys.push(k);
+        prev[k] = staged[k] ? { ...staged[k] } : null;
+        staged[k] = {
+          action: isReliable ? 'approve_sign' : 'reject_sign',
+          cueIndex: it.index,
+          expectedStartMs: it.cue.startMs,
+          expectedOriginal: it.cue.original,
+          original: it.cue.original,
+          translated: isReliable ? (it.cue.translated || '') : '',
+        };
+      }
+      history.push({ keys, prev, viewState, currentKey });
+      message = isReliable ? `Đã duyệt nhanh ${keys.length} chữ cảnh độ tin cậy cao.` : `Đã bỏ qua ${keys.length} chữ cảnh đang chờ.`;
+      render();
+      return;
+    }
+
+    if (button.hasAttribute('data-toggle-sign-sim')) {
+      signOverlayPreview = !signOverlayPreview;
+      render();
+      return;
+    }
+
+    if (button.hasAttribute('data-sign-ai-translate')) {
+      const signs = allSigns();
+      const sItem = signs.find((it) => OcrReview.key(it) === currentKey);
+      if (!sItem) return;
+      const origInput = panel.querySelector('#sign-edit-orig');
+      const viInput = panel.querySelector('#sign-edit-vi');
+      const origText = origInput?.value?.trim() || sItem.cue.original;
+      busy = true;
+      render();
+      try {
+        const translatedList = await invoke('translate_review_signs', { fileName, items: [origText] });
+        const translated = translatedList?.[0] || '';
+        const k = OcrReview.key(sItem);
+        history.push({ keys: [k], prev: { [k]: staged[k] ? { ...staged[k] } : null }, viewState, currentKey });
+        staged[k] = {
+          action: 'edit_sign',
+          cueIndex: sItem.index,
+          expectedStartMs: sItem.cue.startMs,
+          expectedOriginal: sItem.cue.original,
+          original: origText,
+          translated,
+        };
+        if (viInput) viInput.value = translated;
+      } catch (err) {
+        message = `Dịch thử AI thất bại: ${err}`;
+      } finally {
+        busy = false;
+        render();
+      }
+      return;
+    }
+
+    if (button.dataset.signDetail) {
+      const signs = allSigns();
+      const sItem = signs.find((it) => OcrReview.key(it) === currentKey);
+      if (!sItem) return;
+      const isApp = button.dataset.signDetail === 'approve';
+      const origText = panel.querySelector('#sign-edit-orig')?.value?.trim() || sItem.cue.original;
+      const viText = panel.querySelector('#sign-edit-vi')?.value?.trim() || '';
+      const k = OcrReview.key(sItem);
+      history.push({ keys: [k], prev: { [k]: staged[k] ? { ...staged[k] } : null }, viewState, currentKey });
+      staged[k] = {
+        action: isApp ? (viText !== (sItem.cue.translated || '') || origText !== sItem.cue.original ? 'edit_sign' : 'approve_sign') : 'reject_sign',
+        cueIndex: sItem.index,
+        expectedStartMs: sItem.cue.startMs,
+        expectedOriginal: sItem.cue.original,
+        original: origText,
+        translated: isApp ? viText : '',
+      };
+      const next = signs.find((it, idx) => idx > sItem.index && signStatusOf(it) === 'pending') || signs.find((it) => signStatusOf(it) === 'pending');
+      if (next) currentKey = OcrReview.key(next);
+      else viewState = 'preview';
+      render();
+      return;
+    }
+
     const items = allItems();
-    const item = findItem(items, currentKey);
+    const signs = allSigns();
+    const item = String(currentKey || '').startsWith('sign:')
+      ? (signs.find((it) => OcrReview.key(it) === currentKey) || signs[0] || null)
+      : findItem(items, currentKey);
     if (!item) return;
 
     if (button.hasAttribute('data-prev') || button.hasAttribute('data-next')) {
-      const idx = items.findIndex((it) => OcrReview.key(it) === OcrReview.key(item));
-      const target = items[idx + (button.hasAttribute('data-prev') ? -1 : 1)];
+      const pool = item.source === 'sign' ? signs : items;
+      const idx = pool.findIndex((it) => OcrReview.key(it) === OcrReview.key(item));
+      const target = pool[idx + (button.hasAttribute('data-prev') ? -1 : 1)];
       if (target) currentKey = OcrReview.key(target);
+      signOverlayPreview = false;
       render();
       return;
     }

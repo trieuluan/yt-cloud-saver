@@ -1780,6 +1780,9 @@ select:focus {
   --sub-violet-bg: #1f1b38;
   --sub-violet-bd: #4c3d8f;
   --sub-violet-tx: #ddd6fe;
+  --sub-teal-bg: #112a2e;
+  --sub-teal-bd: #226069;
+  --sub-teal-tx: #99f6e4;
   --sub-mono: var(--font-mono);
   --sub-ease-out: var(--ease-smooth);
 }
@@ -1905,6 +1908,161 @@ select:focus {
   background: var(--sub-violet-bg);
   border-color: var(--sub-violet-bd);
   color: var(--sub-violet-tx);
+}
+
+.sub-badge-sign {
+  background: var(--sub-teal-bg);
+  border-color: var(--sub-teal-bd);
+  color: var(--sub-teal-tx);
+}
+
+.sub-badge-narrative {
+  background: var(--sub-blue-bg);
+  border-color: var(--sub-blue-bd);
+  color: var(--sub-blue-tx);
+}
+
+.sub-badge-uncertain {
+  background: var(--sub-amber-bg);
+  border-color: var(--sub-amber-bd);
+  color: var(--sub-amber-tx);
+}
+
+.sub-badge-decorative {
+  background: var(--sub-elevated);
+  border-color: var(--sub-border-strong);
+  color: var(--sub-muted);
+}
+
+.sub-btn-teal {
+  background: var(--sub-teal-bg);
+  border-color: var(--sub-teal-bd);
+  color: var(--sub-teal-tx);
+  font-weight: 600;
+}
+
+.chip-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--sub-border-strong);
+  margin: 0 2px;
+}
+
+.chip.chip-sign.active {
+  background: var(--sub-teal-bg);
+  border-color: var(--sub-teal-bd);
+  color: var(--sub-teal-tx);
+}
+
+.chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2dd4bf;
+}
+
+.sign-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
+  background: #14191c;
+  border-bottom: 1px solid rgba(45, 212, 191, 0.16);
+  font-size: 11.5px;
+  color: var(--sub-text-2);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.sign-subbar-left,
+.sign-subbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inline-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: var(--sub-panel);
+  border: 1px solid var(--sub-border-strong);
+  color: var(--sub-text-2);
+  cursor: pointer;
+  font-size: 11.5px;
+}
+
+.inline-toggle input {
+  margin: 0;
+  accent-color: #2dd4bf;
+}
+
+.bbox-tag {
+  position: absolute;
+  border: 1.5px solid #2dd4bf;
+  background: rgba(45, 212, 191, 0.16);
+  border-radius: 2px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.sign-bbox-live {
+  position: absolute;
+  border: 2px solid #2dd4bf;
+  background: rgba(45, 212, 191, 0.10);
+  border-radius: 5px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+  z-index: 3;
+}
+
+.sign-bbox-label {
+  position: absolute;
+  top: -20px;
+  left: 0;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: #0f766e;
+  color: #ecfdf5;
+  font-family: var(--sub-mono);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.sign-overlay-sim {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(0, 0, 0, 0.18);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  z-index: 3;
+}
+
+.swatch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--sub-border-strong);
+  font-family: var(--sub-mono);
+  font-size: 10px;
+  color: var(--sub-text-2);
+}
+
+.swatch-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
 }
 
 .sub-badge-done {

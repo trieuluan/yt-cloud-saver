@@ -433,7 +433,75 @@ pub fn commit_ocr_review_changes(
     let mut remove_indices: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut history = Vec::new();
     let edited_at = chrono::Utc::now().to_rfc3339();
-    {
+    let (sign_changes, cue_changes): (Vec<&StagedOcrChange>, Vec<&StagedOcrChange>) = changes
+        .iter()
+        .partition(|c| matches!(c.action.as_str(), "approve_sign" | "reject_sign" | "edit_sign"));
+
+    if !sign_changes.is_empty() {
+        let signs = document
+            .get_mut("signs")
+            .and_then(Value::as_array_mut)
+            .ok_or("Missing signs array")?;
+        let mut seen_signs = std::collections::BTreeSet::new();
+        for change in &sign_changes {
+            if !seen_signs.insert(change.cue_index) {
+                return Err(format!("Xung đột chữ cảnh #S{}", change.cue_index + 1));
+            }
+            let sign = signs.get(change.cue_index).ok_or("Sign not found")?;
+            if sign.get("startMs").and_then(Value::as_u64) != Some(change.expected_start_ms)
+                || sign.get("original").and_then(Value::as_str) != Some(change.expected_original.as_str())
+            {
+                return Err(format!("Chữ cảnh #S{} đã thay đổi; hãy tải lại", change.cue_index + 1));
+            }
+        }
+        for change in sign_changes {
+            let before = signs[change.cue_index].clone();
+            let obj = signs
+                .get_mut(change.cue_index)
+                .and_then(Value::as_object_mut)
+                .ok_or("Sign not found")?;
+            match change.action.as_str() {
+                "approve_sign" | "edit_sign" => {
+                    if let Some(orig) = change.original.as_deref() {
+                        if !orig.trim().is_empty() {
+                            obj.insert("original".into(), Value::String(orig.trim().to_string()));
+                        }
+                    }
+                    if let Some(trans) = change.translated.as_deref() {
+                        if !trans.trim().is_empty() {
+                            obj.insert("translated".into(), Value::String(trans.trim().to_string()));
+                        }
+                    }
+                    obj.insert("reviewStatus".into(), Value::String("approved".into()));
+                }
+                "reject_sign" => {
+                    obj.insert("reviewStatus".into(), Value::String("rejected".into()));
+                    obj.insert("translated".into(), Value::String(String::new()));
+                }
+                _ => {}
+            }
+            let after = &signs[change.cue_index];
+            history.push(json!({
+                "editedAt": edited_at,
+                "action": change.action,
+                "source": "sign",
+                "cueIndexBefore": change.cue_index,
+                "cueIndexAfter": change.cue_index,
+                "startMsBefore": before["startMs"],
+                "endMsBefore": before["endMs"],
+                "startMsAfter": after["startMs"],
+                "endMsAfter": after["endMs"],
+                "originalBefore": before["original"],
+                "originalAfter": after["original"],
+                "translatedBefore": before["translated"],
+                "translatedAfter": after["translated"],
+                "mergedFrom": [],
+                "reason": before.get("note")
+            }));
+        }
+    }
+
+    if !cue_changes.is_empty() {
         let cues = document
             .get_mut("cues")
             .and_then(Value::as_array_mut)
@@ -442,7 +510,7 @@ pub fn commit_ocr_review_changes(
         let original_cues = cues.clone();
         let conflict = |i: usize| format!("Xung đột cue #{} và #{}; hãy Hoàn tác thay đổi liên quan", i + 1, i + 2);
         let mut seen = std::collections::BTreeSet::new();
-        for change in &changes {
+        for change in &cue_changes {
             if !seen.insert(change.cue_index) { return Err(conflict(change.cue_index)); }
             let cue = original_cues.get(change.cue_index).ok_or("Cue not found")?;
             if cue.get("startMs").and_then(Value::as_u64) != Some(change.expected_start_ms)
@@ -450,12 +518,12 @@ pub fn commit_ocr_review_changes(
                 return Err(format!("Cue #{} changed; reload the review", change.cue_index + 1));
             }
         }
-        for change in &changes {
+        for change in &cue_changes {
             if matches!(change.action.as_str(), "merge" | "keep_first" | "keep_second") {
                 let prev = change.cue_index.checked_sub(1).ok_or("Missing previous cue")?;
                 let target = match change.action.as_str() { "keep_first" => prev, "keep_second" => change.cue_index, _ => change.keep_index.unwrap_or(change.cue_index) };
                 if target != prev && target != change.cue_index { return Err("Invalid merge target".into()); }
-                if let Some(other) = changes.iter().find(|c| c.cue_index == prev) {
+                if let Some(other) = cue_changes.iter().find(|c| c.cue_index == prev) {
                     match other.action.as_str() {
                         "replace" | "manual" if change.action == "merge" || target == prev => {},
                         "delete" if target != prev => {},
@@ -466,7 +534,7 @@ pub fn commit_ocr_review_changes(
                 }
             }
         }
-        let mut ordered: Vec<_> = changes.iter().collect();
+        let mut ordered: Vec<_> = cue_changes.into_iter().collect();
         ordered.sort_by_key(|c| (if matches!(c.action.as_str(), "merge" | "keep_first" | "keep_second") { 1 } else { 0 }, c.cue_index));
         let mut representative: Vec<usize> = (0..cues.len()).collect();
         for change in ordered {
@@ -1131,6 +1199,8 @@ pub struct SubtitleSummary {
     pub ocr_engine: Option<String>,
     pub line_count: usize,
     pub sign_count: usize,
+    #[serde(default)]
+    pub pending_sign_count: usize,
     pub mismatch_count: usize,
     pub duplicate_count: usize,
     pub noise_count: usize,
@@ -2445,7 +2515,15 @@ async fn translate_signs_and_enrich_glossary(
     title: Option<&str>,
     memory: &mut TranslationMemory,
 ) -> Result<(), String> {
-    if signs.is_empty() {
+    let target_indices: Vec<usize> = signs
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.review_status == crate::ocr::SignReviewStatus::Approved && s.translated.trim().is_empty()
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if target_indices.is_empty() {
         return Ok(());
     }
     let title_ctx = title
@@ -2453,18 +2531,18 @@ async fn translate_signs_and_enrich_glossary(
         .map(|t| format!(" for the video titled \"{}\"", t))
         .unwrap_or_default();
 
-    for chunk in signs.chunks_mut(35) {
-        let items: Vec<IndexedSubtitleLine> = chunk
+    for idx_chunk in target_indices.chunks(35) {
+        let items: Vec<IndexedSubtitleLine> = idx_chunk
             .iter()
             .enumerate()
-            .map(|(i, s)| IndexedSubtitleLine {
+            .map(|(i, &sign_idx)| IndexedSubtitleLine {
                 i,
-                t: s.original.clone(),
+                t: signs[sign_idx].original.clone(),
             })
             .collect();
 
         let prompt = format!(
-            "Below are {} on-screen text items extracted via OCR from video frames{}.\nRules:\n1. Translate ONLY story-relevant on-screen text into concise, natural {}: character nameplates/introductions (e.g. \"傅寒深 · 傅氏集团总裁\" -> \"Phó Hàn Thâm · Chủ tịch Tập đoàn Phó Thị\"), time/location cards (e.g. \"三年后\"), episode titles, phone messages, contracts, or letters.\n2. If an item is meaningless background clutter (street shop logos, clothing brands, car license plates, channel watermarks, random UI numbers, or garbled OCR fragments), set its \"t\" to \"[SKIP]\" so it is hidden.\n3. Add every discovered character name, title, or company/clan name into \"glossary\" so spoken dialogue uses exact consistent names.\n4. Return ONLY JSON: {{\"lines\":[{{\"i\":0,\"t\":\"...\"}}],\"glossary\":{{\"source_name\":\"translated_name\"}}}}\n\n{}",
+            "Below are {} on-screen text items extracted via OCR from video frames{}.\nRules:\n1. Translate ONLY story-relevant on-screen text into concise, natural {}: character nameplates/introductions (e.g. \"傅寒深 · 傅氏集团总裁\" -> \"Phó Hàn Thâm · Chủ tịch Tập đoàn Phó Thị\"), time/location cards (e.g. \"三年后\"), episode titles, phone messages, contracts, or letters.\n2. If an item is meaningless background clutter (street shop logos, clothing brands, car license plates, channel watermarks, random UI numbers, or garbled OCR fragments), set its \"t\" to \"[SKIP]\" so it can be reviewed.\n3. Add every discovered character name, title, or company/clan name into \"glossary\" so spoken dialogue uses exact consistent names.\n4. Return ONLY JSON: {{\"lines\":[{{\"i\":0,\"t\":\"...\"}}],\"glossary\":{{\"source_name\":\"translated_name\"}}}}\n\n{}",
             items.len(),
             title_ctx,
             cfg.target_lang,
@@ -2478,8 +2556,81 @@ async fn translate_signs_and_enrich_glossary(
             if let Ok(parsed) = serde_json::from_str::<BatchTranslationObj>(slice) {
                 memory.merge(parsed.glossary, parsed.scene);
                 for it in parsed.lines {
+                    if let Some(&sign_idx) = idx_chunk.get(it.i) {
+                        signs[sign_idx].translated = it.t.trim().to_string();
+                    }
+                }
+            }
+        } else if let (Some(s), Some(e)) = (trimmed.find('['), trimmed.rfind(']')) {
+            if let Ok(parsed) = serde_json::from_str::<Vec<IndexedSubtitleLine>>(&trimmed[s..=e]) {
+                for it in parsed {
+                    if let Some(&sign_idx) = idx_chunk.get(it.i) {
+                        signs[sign_idx].translated = it.t.trim().to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    // Never drop [SKIP] items permanently; demote them to Pending so the Owner can review/rescue them
+    for &sign_idx in &target_indices {
+        if is_skipped_sign_translation(&signs[sign_idx].translated) {
+            signs[sign_idx].translated.clear();
+            signs[sign_idx].review_status = crate::ocr::SignReviewStatus::Pending;
+            if signs[sign_idx].note.is_empty() {
+                signs[sign_idx].note = "AI gợi ý bỏ · Chờ duyệt".to_string();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Translates user-approved on-screen signs explicitly (never [SKIP]s them).
+pub async fn translate_review_signs(
+    data_dir: &Path,
+    cfg: &AppConfig,
+    file_name: &str,
+    items_text: Vec<String>,
+) -> Result<Vec<String>, String> {
+    if items_text.is_empty() {
+        return Ok(Vec::new());
+    }
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return Err("Invalid file name".to_string());
+    }
+    let path = data_dir.join("subtitles").join(file_name);
+    let title_ctx = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SubtitleBundle>(&raw).ok())
+        .filter(|b| !b.title.trim().is_empty())
+        .map(|b| format!(" for the video titled \"{}\"", b.title))
+        .unwrap_or_default();
+
+    let mut out = vec![String::new(); items_text.len()];
+    for (base, chunk) in items_text.chunks(35).enumerate() {
+        let offset = base * 35;
+        let items: Vec<IndexedSubtitleLine> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, text)| IndexedSubtitleLine {
+                i,
+                t: text.clone(),
+            })
+            .collect();
+        let prompt = format!(
+            "Translate all {} user-approved on-screen text items (signs, handwritten notes, plaques, location cards){} into concise, natural {}.\nDo NOT skip any item. Return ONLY JSON: {{\"lines\":[{{\"i\":0,\"t\":\"...\"}}]}}\n\n{}",
+            items.len(),
+            title_ctx,
+            cfg.target_lang,
+            serde_json::to_string(&items).unwrap_or_default()
+        );
+        let reply = call_llm(cfg, &prompt).await?;
+        let trimmed = reply.trim();
+        if let (Some(obj_start), Some(obj_end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+            if let Ok(parsed) = serde_json::from_str::<BatchTranslationObj>(&trimmed[obj_start..=obj_end]) {
+                for it in parsed.lines {
                     if it.i < chunk.len() {
-                        chunk[it.i].translated = it.t.trim().to_string();
+                        out[offset + it.i] = it.t.trim().to_string();
                     }
                 }
             }
@@ -2487,15 +2638,13 @@ async fn translate_signs_and_enrich_glossary(
             if let Ok(parsed) = serde_json::from_str::<Vec<IndexedSubtitleLine>>(&trimmed[s..=e]) {
                 for it in parsed {
                     if it.i < chunk.len() {
-                        chunk[it.i].translated = it.t.trim().to_string();
+                        out[offset + it.i] = it.t.trim().to_string();
                     }
                 }
             }
         }
     }
-
-    signs.retain(|s| !is_skipped_sign_translation(&s.translated));
-    Ok(())
+    Ok(out)
 }
 
 pub fn update_cached_subtitle_cast(
@@ -3564,7 +3713,7 @@ where
         .as_ref()
         .map(|r| r.completed_chunks.min(session.segments.len()))
         .unwrap_or(0);
-    if config.ocr_suggestions && start_seg_idx == 0 {
+    if (config.ocr_suggestions || (config.ocr_translate_signs && config.ocr_scene_text)) && start_seg_idx == 0 {
         let _ = crate::ocr::evidence::delete_ocr_evidence(data_dir, &session.video_id);
     }
     let mut speaker_tracker = crate::diarize::SpeakerTracker::new();
@@ -3782,6 +3931,7 @@ where
 
         raw_all.extend(seg_cues.iter().cloned());
         dedupe_checkpoint_cues(&mut raw_all);
+        let seg_sign_offset = signs_all.len();
         signs_all.extend(seg_signs.iter().cloned());
 
         raw_cache_checkpoint(save_raw_cache_ext(
@@ -3884,12 +4034,11 @@ where
                 translate_error = Some(tr_err);
                 continue;
             }
-            // Update translated signs in signs_all
-            let start_sign = signs_all.len().saturating_sub(seg_signs.len());
-            for (dst, src) in signs_all[start_sign..].iter_mut().zip(seg_signs.into_iter()) {
-                *dst = src;
-            }
+            // Replace the exact slice pushed for this segment, then deduplicate boundary signs
+            let slice_end = (seg_sign_offset + seg_signs.len()).min(signs_all.len());
+            signs_all.splice(seg_sign_offset..slice_end, seg_signs.into_iter());
         }
+        crate::ocr::signs::dedupe_and_merge_signs(&mut signs_all);
 
         let seg_cues_len = seg_cues.len();
         for (b_idx, batch) in seg_cues.chunks_mut(TRANSLATE_BATCH_SIZE).enumerate() {
@@ -4044,7 +4193,7 @@ where
         "hardsub-ocr".to_string()
     };
 
-    crate::ocr::evidence::enforce_budget_for_cues(data_dir, video_id, &mut translated_all);
+    crate::ocr::evidence::enforce_budget_for_cues_and_signs(data_dir, video_id, &mut translated_all, &mut signs_all);
     Ok(Some(ExtractedRawBundle {
         source: final_src,
         ocr_engine: Some(engine_name),
@@ -5586,7 +5735,11 @@ where
 }
 
 fn progressive_translation_done(partial: bool, cues: &[SubtitleCue], signs: &[crate::ocr::SignCue]) -> bool {
-    !partial && cues.iter().all(|c| !c.translated.is_empty()) && signs.iter().all(|s| !s.translated.is_empty())
+    !partial
+        && cues.iter().all(|c| !c.translated.is_empty())
+        && signs
+            .iter()
+            .all(|s| s.review_status != crate::ocr::SignReviewStatus::Approved || !s.translated.is_empty())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5795,7 +5948,7 @@ where
     let mut memory = extracted_memory;
 
     // Translate on-screen signs & character nameplates FIRST so Glossary has exact character names
-    if signs.iter().any(|s| s.translated.is_empty()) {
+    if signs.iter().any(|s| s.review_status == crate::ocr::SignReviewStatus::Approved && s.translated.is_empty()) {
         emit(TranslateEvent::stage(
             53,
             "process",
@@ -5978,6 +6131,11 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
         let is_draft = mismatch_count + duplicate_count + noise_count > 0;
         let (backup_count, backup_total_bytes, backup_duplicate_count) =
             crate::subtitle_backup::summarize(&backups, &file_name);
+        let pending_sign_count = bundle
+            .signs
+            .iter()
+            .filter(|s| s.review_status == crate::ocr::SignReviewStatus::Pending)
+            .count();
         let complete = migrate_cache(bundle.clone()).is_complete();
         out.push((
             SubtitleSummary {
@@ -5994,6 +6152,7 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
                 ocr_engine: bundle.ocr_engine,
                 line_count: bundle.cues.len(),
                 sign_count: bundle.signs.len(),
+                pending_sign_count,
                 mismatch_count,
                 duplicate_count,
                 noise_count,
@@ -6419,6 +6578,7 @@ pub fn write_srt_file_with_mode(
                 bundle
                     .signs
                     .iter()
+                    .filter(|sign| sign.review_status == crate::ocr::SignReviewStatus::Approved)
                     .map(|sign| (sign.start_ms, sign.end_ms, sign.original.as_str())),
             );
         }
@@ -8173,6 +8333,11 @@ esac
                 bg_hex: "#131C2E".to_string(),
                 solid_plate: true,
                 font_style: "serif".to_string(),
+                kind: crate::ocr::SignKind::Narrative,
+                review_status: crate::ocr::SignReviewStatus::Approved,
+                confidence: 0.95,
+                evidence_file: None,
+                note: String::new(),
             }],
             cues: vec![],
         };
@@ -8188,6 +8353,138 @@ esac
         assert_eq!(speaker_code_to_hint("M:A"), "[Nam · A]");
         assert_eq!(speaker_code_to_hint("F:B"), "[Nữ · B]");
         assert_eq!(speaker_code_to_hint("U:C"), "[Speaker C]");
+    }
+
+    #[test]
+    fn progressive_sign_slice_update_never_duplicates_when_items_skipped_or_pending() {
+        let mk_sign = |start_ms, original: &str, status| crate::ocr::SignCue {
+            start_ms,
+            end_ms: start_ms + 2000,
+            original: original.to_string(),
+            translated: String::new(),
+            x_pct: 10.0,
+            y_pct: 20.0,
+            w_pct: 20.0,
+            h_pct: 8.0,
+            fg_hex: "#fff".to_string(),
+            bg_hex: "#000".to_string(),
+            solid_plate: true,
+            font_style: "sans".to_string(),
+            kind: crate::ocr::SignKind::Scene,
+            review_status: status,
+            confidence: 0.9,
+            evidence_file: None,
+            note: String::new(),
+        };
+        let mut signs_all = vec![mk_sign(0, "序幕", crate::ocr::SignReviewStatus::Approved)];
+        let mut seg_signs = vec![
+            mk_sign(5000, "生活超市", crate::ocr::SignReviewStatus::Pending),
+            mk_sign(8000, "王教授", crate::ocr::SignReviewStatus::Approved),
+        ];
+        let seg_sign_offset = signs_all.len();
+        signs_all.extend(seg_signs.iter().cloned());
+        // Simulate translating only Approved item in seg_signs
+        seg_signs[1].translated = "Giáo sư Vương".to_string();
+        let slice_end = (seg_sign_offset + seg_signs.len()).min(signs_all.len());
+        signs_all.splice(seg_sign_offset..slice_end, seg_signs.into_iter());
+        crate::ocr::signs::dedupe_and_merge_signs(&mut signs_all);
+        assert_eq!(signs_all.len(), 3);
+        assert!(progressive_translation_done(false, &[], &{
+            let mut s = signs_all.clone();
+            s[0].translated = "Mở đầu".to_string();
+            s
+        }));
+    }
+
+    #[test]
+    fn commit_ocr_review_changes_approves_rejects_edits_signs_with_bak_snapshot() {
+        let dir = std::env::temp_dir().join(format!("ytcs_sign_commit_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("subtitles")).unwrap();
+        let file_name = "vid_vi.json";
+        let initial = json!({
+            "videoId": "vid",
+            "targetLang": "Vietnamese",
+            "source": "hardsub-ocr",
+            "partial": false,
+            "cues": [],
+            "signs": [
+                {
+                    "startMs": 1606500,
+                    "endMs": 1608000,
+                    "original": "静音模式。",
+                    "translated": "",
+                    "xPct": 27.0,
+                    "yPct": 38.0,
+                    "wPct": 44.0,
+                    "hPct": 20.0,
+                    "fgHex": "#1C1917",
+                    "bgHex": "#EFE6D5",
+                    "solidPlate": true,
+                    "fontStyle": "serif",
+                    "kind": "scene",
+                    "reviewStatus": "pending"
+                },
+                {
+                    "startMs": 4407000,
+                    "endMs": 4409000,
+                    "original": "I'm yours",
+                    "translated": "",
+                    "xPct": 23.0,
+                    "yPct": 64.0,
+                    "wPct": 7.0,
+                    "hPct": 4.0,
+                    "fgHex": "#fff",
+                    "bgHex": "#000",
+                    "solidPlate": false,
+                    "fontStyle": "sans",
+                    "kind": "decorative",
+                    "reviewStatus": "pending"
+                }
+            ]
+        });
+        let raw = serde_json::to_vec(&initial).unwrap();
+        fs::write(dir.join("subtitles").join(file_name), &raw).unwrap();
+        let tok = cache_token(&raw);
+        let res = commit_ocr_review_changes(
+            &dir,
+            file_name,
+            &tok,
+            vec![
+                StagedOcrChange {
+                    action: "approve_sign".to_string(),
+                    cue_index: 0,
+                    expected_start_ms: 1606500,
+                    expected_original: "静音模式。".to_string(),
+                    original: None,
+                    translated: Some("Chế độ im lặng.".to_string()),
+                    start_ms: None,
+                    end_ms: None,
+                    keep_index: None,
+                },
+                StagedOcrChange {
+                    action: "reject_sign".to_string(),
+                    cue_index: 1,
+                    expected_start_ms: 4407000,
+                    expected_original: "I'm yours".to_string(),
+                    original: None,
+                    translated: None,
+                    start_ms: None,
+                    end_ms: None,
+                    keep_index: None,
+                },
+            ],
+            3,
+        )
+        .unwrap();
+        assert_eq!(res.changed_count, 2);
+        assert!(Path::new(&res.backup_path).is_file());
+        let saved: SubtitleBundle = serde_json::from_str(&fs::read_to_string(dir.join("subtitles").join(file_name)).unwrap()).unwrap();
+        assert_eq!(saved.signs[0].review_status, crate::ocr::SignReviewStatus::Approved);
+        assert_eq!(saved.signs[0].translated, "Chế độ im lặng.");
+        assert_eq!(saved.signs[1].review_status, crate::ocr::SignReviewStatus::Rejected);
+        assert_eq!(saved.signs[1].translated, "");
+        assert_eq!(saved.ocr_review_history.len(), 2);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

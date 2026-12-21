@@ -5681,6 +5681,7 @@ mod library_tests {
             ocr_engine: None,
             line_count: 3,
             sign_count: 0,
+            pending_sign_count: 0,
             mismatch_count: 0,
             duplicate_count: 0,
             noise_count: 0,

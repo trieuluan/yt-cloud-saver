@@ -244,6 +244,10 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub ocr_translate_signs: bool,
     #[serde(default = "default_true")]
+    pub ocr_scene_text: bool,
+    #[serde(default = "default_true")]
+    pub ocr_filter_decorative_signs: bool,
+    #[serde(default = "default_true")]
     pub prefer_ocr_over_auto_cc: bool,
     #[serde(default = "default_true")]
     pub ocr_gap_fill_whisper: bool,
@@ -384,6 +388,8 @@ impl Default for AppConfig {
             ocr_region: default_ocr_region(),
             ocr_suggestions: false,
             ocr_translate_signs: true,
+            ocr_scene_text: true,
+            ocr_filter_decorative_signs: true,
             prefer_ocr_over_auto_cc: true,
             ocr_gap_fill_whisper: true,
             skip_music_whisper: true,
@@ -435,6 +441,8 @@ pub struct ConfigPatch {
     pub ocr_region: Option<String>,
     pub ocr_suggestions: Option<bool>,
     pub ocr_translate_signs: Option<bool>,
+    pub ocr_scene_text: Option<bool>,
+    pub ocr_filter_decorative_signs: Option<bool>,
     pub prefer_ocr_over_auto_cc: Option<bool>,
     pub ocr_gap_fill_whisper: Option<bool>,
     pub skip_music_whisper: Option<bool>,
@@ -784,6 +792,12 @@ pub fn save_config(data_dir: &Path, patch: ConfigPatch) -> Result<AppConfig, Str
     if let Some(ts) = patch.ocr_translate_signs {
         cfg.ocr_translate_signs = ts;
     }
+    if let Some(st) = patch.ocr_scene_text {
+        cfg.ocr_scene_text = st;
+    }
+    if let Some(fd) = patch.ocr_filter_decorative_signs {
+        cfg.ocr_filter_decorative_signs = fd;
+    }
     if let Some(enabled) = patch.ocr_suggestions {
         cfg.ocr_suggestions = enabled;
     }
@@ -949,10 +963,17 @@ mod ocr_review_tests {
     fn ocr_review_defaults_off_for_old_config() {
         let config = AppConfig::default();
         assert!(!config.ocr_suggestions);
+        assert!(config.ocr_scene_text);
+        assert!(config.ocr_filter_decorative_signs);
         let mut old = serde_json::to_value(config).unwrap();
-        old.as_object_mut().unwrap().remove("ocrSuggestions");
+        let obj = old.as_object_mut().unwrap();
+        obj.remove("ocrSuggestions");
+        obj.remove("ocrSceneText");
+        obj.remove("ocrFilterDecorativeSigns");
         let restored: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!restored.ocr_suggestions);
+        assert!(restored.ocr_scene_text);
+        assert!(restored.ocr_filter_decorative_signs);
     }
 }
 

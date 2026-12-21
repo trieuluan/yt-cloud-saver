@@ -821,5 +821,18 @@ async function interactionCheck() {
   assert.match(css, /@media\s*\(max-width:\s*500px\)\s*\{[\s\S]*?\.ocr-review\s+\.ocr-topbar\s+\.ocr-h1\s*\{\s*font-size:\s*13\.5px/);
   assert.match(css, /@media\s*\(max-width:\s*680px\)\s*\{[^}]*\.summary-split\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
   assert.match(css, /@media\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\.diff-pair\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+
+  // Scene text & signs review tab (Chữ cảnh)
+  fixture.signs = [
+    { startMs: 1606500, endMs: 1608000, original: '静音模式。', translated: '', xPct: 27, yPct: 38, wPct: 44, hPct: 20, fgHex: '#1C1917', bgHex: '#EFE6D5', solidPlate: true, fontStyle: 'serif', kind: 'scene', reviewStatus: 'pending', confidence: 1.0, note: 'Giữa khung' },
+    { startMs: 4407000, endMs: 4409000, original: "I'm yours", translated: '', xPct: 23, yPct: 64, wPct: 7, hPct: 4, fgHex: '#fff', bgHex: '#000', solidPlate: false, fontStyle: 'sans', kind: 'decorative', reviewStatus: 'rejected', confidence: 1.0, note: 'Áo' },
+  ];
+  await window.openOcrReview('fixture.json', { initialState: 'sign' });
+  assert.match(panel.innerHTML, /Chữ cảnh/);
+  assert.match(panel.innerHTML, /静音模式。/);
+  assert.doesNotMatch(panel.innerHTML, /I'm yours/);
+  assert.match(panel.innerHTML, /Ẩn chữ trang trí trên áo \(1\)/);
+  await click({ signApprove: '0' });
+  assert.match(panel.innerHTML, /Đã đánh dấu Duyệt #S001/);
 }
 interactionCheck().catch((error) => { console.error(error); process.exitCode = 1; });

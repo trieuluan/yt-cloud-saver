@@ -110,6 +110,8 @@ const ocrSubOpts = document.getElementById('ocrSubOpts');
 const ocrRegionSelect = document.getElementById('ocrRegionSelect');
 const ocrSuggestionsInput = document.getElementById('ocrSuggestionsInput');
 const ocrSignsInput = document.getElementById('ocrSignsInput');
+const ocrSceneTextInput = document.getElementById('ocrSceneTextInput');
+const ocrFilterDecorativeInput = document.getElementById('ocrFilterDecorativeInput');
 const ocrGapFillInput = document.getElementById('ocrGapFillInput');
 const preferOcrInput = document.getElementById('preferOcrInput');
 const ocrMsg = document.getElementById('ocrMsg');
@@ -2019,6 +2021,7 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
   const duplicateCount = Number(sub.duplicateCount) || 0;
   const noiseCount = Number(sub.noiseCount) || 0;
   const reviewedCount = Number(sub.reviewedCount) || 0;
+  const pendingSignCount = Number(sub.pendingSignCount) || 0;
   const pendingCount = mismatchCount + duplicateCount + noiseCount;
   const isOcr = OcrReview.isOcrSource(sub.source);
   const title = sub.title || sub.fileName || '';
@@ -2092,9 +2095,12 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
     ? `${sourcePillHtml}<span class="sub-dot-badge clean"><span class="lib-badge-dot"></span>Đã sạch</span>${oldBadgeHtml}`
     : `${sourcePillHtml}${oldBadgeHtml}`;
 
-  const primaryCleanBtn = (isOcr || reviewedCount > 0)
-    ? `<button type="button" class="btn-ghost btn-xs" data-ocr-review="${escapeHtml(sub.fileName)}" data-ocr-review-state="history">Lịch sử sửa</button>`
+  const signReviewBtn = pendingSignCount > 0
+    ? `<button type="button" class="sub-btn sub-btn-sm" data-ocr-review="${escapeHtml(sub.fileName)}" data-ocr-review-state="sign">Chữ cảnh (${pendingSignCount}) ›</button>`
     : '';
+  const primaryCleanBtn = (isOcr || reviewedCount > 0)
+    ? `${signReviewBtn}<button type="button" class="btn-ghost btn-xs" data-ocr-review="${escapeHtml(sub.fileName)}" data-ocr-review-state="history">Lịch sử sửa</button>`
+    : signReviewBtn;
 
   return `
     <div class="sub-v2-card is-clean${recentCls}" data-sub-card="${escapeHtml(sub.fileName)}">
@@ -2621,6 +2627,8 @@ async function persistSettings() {
         ocrRegion: ocrRegionSelect ? ocrRegionSelect.value : 'auto',
         ocrSuggestions: Boolean(ocrSuggestionsInput?.checked),
         ocrTranslateSigns: ocrSignsInput ? ocrSignsInput.checked : true,
+        ocrSceneText: ocrSceneTextInput ? ocrSceneTextInput.checked : true,
+        ocrFilterDecorativeSigns: ocrFilterDecorativeInput ? ocrFilterDecorativeInput.checked : true,
         preferOcrOverAutoCc: preferOcrInput ? preferOcrInput.checked : true,
         ocrGapFillWhisper: ocrGapFillInput ? ocrGapFillInput.checked : true,
         skipMusicWhisper: skipMusicWhisperInput.checked,
@@ -2738,6 +2746,8 @@ async function loadState() {
       if (ocrRegionSelect) ocrRegionSelect.value = data.config.ocrRegion || 'auto';
       if (ocrSuggestionsInput) ocrSuggestionsInput.checked = Boolean(data.config.ocrSuggestions);
       if (ocrSignsInput) ocrSignsInput.checked = data.config.ocrTranslateSigns !== false;
+      if (ocrSceneTextInput) ocrSceneTextInput.checked = data.config.ocrSceneText !== false;
+      if (ocrFilterDecorativeInput) ocrFilterDecorativeInput.checked = data.config.ocrFilterDecorativeSigns !== false;
       if (preferOcrInput) preferOcrInput.checked = data.config.preferOcrOverAutoCc !== false;
       if (ocrGapFillInput) ocrGapFillInput.checked = data.config.ocrGapFillWhisper !== false;
       skipMusicWhisperInput.checked = data.config.skipMusicWhisper !== false;
@@ -2862,7 +2872,7 @@ async function deleteSavedKey(target, input) {
 document.getElementById('deleteAiKeyBtn')?.addEventListener('click', () => deleteSavedKey(`ai/${currentAiProvider}`, aiApiKeyInput));
 document.getElementById('deleteWhisperKeyBtn')?.addEventListener('click', () => deleteSavedKey('whisper/cloud', whisperCloudKeyInput));
 
-[targetLangSelect, geminiThinkingSelect, whisperLangSelect, whisperFallbackInput, preferWhisperInput, ocrRegionSelect, ocrSuggestionsInput, ocrSignsInput, ocrGapFillInput, preferOcrInput, skipMusicWhisperInput, speakerDiarizeInput].filter(Boolean).forEach((el) => el.addEventListener('change', () => {
+[targetLangSelect, geminiThinkingSelect, whisperLangSelect, whisperFallbackInput, preferWhisperInput, ocrRegionSelect, ocrSuggestionsInput, ocrSignsInput, ocrSceneTextInput, ocrFilterDecorativeInput, ocrGapFillInput, preferOcrInput, skipMusicWhisperInput, speakerDiarizeInput].filter(Boolean).forEach((el) => el.addEventListener('change', () => {
   renderYamnetSens(currentYamnetSens);
   renderOcrUI();
   persistSettings();

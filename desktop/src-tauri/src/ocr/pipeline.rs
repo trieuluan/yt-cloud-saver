@@ -1,6 +1,9 @@
 use crate::config::AppConfig;
-use crate::ocr::signs::{extract_frame_signs, merge_sign_frames, FrameSignCandidate};
-use crate::ocr::{create_ocr_backend, HardsubBox, LockedRoiInfo, OcrTextBox, SignCue};
+use crate::ocr::signs::{
+    extract_frame_signs, extract_frame_signs_full, is_bottom_dialogue_box, merge_sign_frames,
+    merge_sign_frames_with_options, FrameSignCandidate,
+};
+use crate::ocr::{create_ocr_backend, HardsubBox, LockedRoiInfo, OcrBackend, OcrTextBox, SignCue};
 use crate::tools::find_binary;
 use crate::translate::{lang_key, SubtitleCue};
 use std::collections::HashMap;
@@ -165,6 +168,143 @@ pub fn compute_center_diff_metrics(a: &[u8], b: &[u8], width: u32, height: u32) 
         (center_spikes as f32) / (center_samples as f32)
     };
     (mad, spike_ratio)
+}
+
+/// Computes a 4x3 tile-aware diff `(global_mad, max_tile_spike_ratio, is_scene_cut)` across `x: 3%..97%, y: 3%..86%`.
+pub fn compute_scene_grid_diff(a: &[u8], b: &[u8], width: u32, height: u32) -> (f32, f32, bool) {
+    if a.len() != b.len() || width < 16 || height < 12 {
+        return (255.0, 1.0, true);
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let x0 = w * 3 / 100;
+    let x1 = (w * 97 / 100).max(x0 + 1);
+    let y0 = h * 3 / 100;
+    let y1 = (h * 86 / 100).max(y0 + 1);
+    let step_x = ((x1 - x0) / 80).max(1);
+    let step_y = ((y1 - y0) / 42).max(1);
+
+    let mut tile_spikes = [0u32; 12];
+    let mut tile_totals = [0u32; 12];
+    let mut diff_sum = 0u64;
+    let mut total_samples = 0u64;
+
+    let mut y = y0;
+    while y < y1 {
+        let ty = (((y - y0) * 3) / (y1 - y0)).min(2);
+        let mut x = x0;
+        while x < x1 {
+            let tx = (((x - x0) * 4) / (x1 - x0)).min(3);
+            let idx = (y * w + x) * 3;
+            if idx + 2 < a.len() {
+                let dr = (a[idx] as i32 - b[idx] as i32).unsigned_abs();
+                let dg = (a[idx + 1] as i32 - b[idx + 1] as i32).unsigned_abs();
+                let db = (a[idx + 2] as i32 - b[idx + 2] as i32).unsigned_abs();
+                let max_ch = dr.max(dg).max(db);
+                diff_sum += max_ch as u64;
+                total_samples += 1;
+                let ti = ty * 4 + tx;
+                tile_totals[ti] += 1;
+                if max_ch >= 22 {
+                    tile_spikes[ti] += 1;
+                }
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    let global_mad = if total_samples == 0 {
+        255.0
+    } else {
+        diff_sum as f32 / total_samples as f32
+    };
+    let mut max_tile_spike = 0.0f32;
+    let mut strong_tiles = 0usize;
+    for i in 0..12 {
+        if tile_totals[i] > 0 {
+            let ratio = tile_spikes[i] as f32 / tile_totals[i] as f32;
+            max_tile_spike = max_tile_spike.max(ratio);
+            if ratio >= 0.15 {
+                strong_tiles += 1;
+            }
+        }
+    }
+    let is_scene_cut = global_mad >= 24.0 || strong_tiles >= 5;
+    (global_mad, max_tile_spike, is_scene_cut)
+}
+
+fn micro_crop_zoom_boxes(
+    backend: &mut dyn OcrBackend,
+    raw: &[u8],
+    w: u32,
+    h: u32,
+    lang_hint: &str,
+    dialogue_band_top: f32,
+    boxes: &mut [OcrTextBox],
+) {
+    let Some(img) = image::RgbImage::from_raw(w, h, raw.to_vec()) else {
+        return;
+    };
+    let mut upgraded = 0usize;
+    for b in boxes.iter_mut() {
+        if upgraded >= 3 {
+            break;
+        }
+        if is_bottom_dialogue_box(b, dialogue_band_top)
+            || !(0.25..0.60).contains(&b.confidence)
+            || !(0.015..0.25).contains(&b.height)
+        {
+            continue;
+        }
+        let norm = normalize_ocr_text(&b.text);
+        if norm.chars().count() < 2 || is_noise_or_watermark_token(&norm) {
+            continue;
+        }
+
+        let bw_px = b.width * w as f32;
+        let bh_px = b.height * h as f32;
+        let is_vertical = bh_px > bw_px * 1.6;
+        let pad_x = if is_vertical {
+            (bw_px * 0.50).max(20.0)
+        } else {
+            (bw_px * 0.28).max(12.0)
+        };
+        let pad_y = (bh_px * 0.28).max(12.0);
+        let rx = (b.x * w as f32 - pad_x).max(0.0).floor() as u32;
+        let ry = (b.y * h as f32 - pad_y).max(0.0).floor() as u32;
+        let rw = ((bw_px + pad_x * 2.0).ceil() as u32).min(w.saturating_sub(rx));
+        let rh = ((bh_px + pad_y * 2.0).ceil() as u32).min(h.saturating_sub(ry));
+        if rw < 8 || rh < 8 {
+            continue;
+        }
+
+        let crop = image::imageops::crop_imm(&img, rx, ry, rw, rh).to_image();
+        let up_w = ((rw as f32 * 2.5).round() as u32).clamp(16, 1280);
+        let up_h = ((rh as f32 * 2.5).round() as u32).clamp(16, 1280);
+        let zoomed = image::imageops::resize(&crop, up_w, up_h, image::imageops::FilterType::Triangle);
+        upgraded += 1;
+
+        if let Ok(z_boxes) = backend.recognize_image(zoomed.as_raw(), up_w, up_h, lang_hint) {
+            if let Some(best) = z_boxes
+                .into_iter()
+                .filter(|z| {
+                    let zn = normalize_ocr_text(&z.text);
+                    !zn.is_empty() && !is_noise_or_watermark_token(&zn)
+                })
+                .max_by(|a, c| {
+                    (a.confidence * (a.text.chars().count() as f32).sqrt())
+                        .partial_cmp(&(c.confidence * (c.text.chars().count() as f32).sqrt()))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            {
+                if best.confidence > b.confidence {
+                    b.text = best.text;
+                    b.confidence = best.confidence;
+                }
+            }
+        }
+    }
 }
 
 /// Parses video `(duration_ms, width, height)` directly from `ffmpeg -hide_banner -i <video>` stderr
@@ -1194,15 +1334,23 @@ where
     fs::create_dir_all(&seg_dir).map_err(|e| e.to_string())?;
 
     let scan_signs = config.ocr_translate_signs && session.locked_roi.y_top >= 0.25;
+    let scene_full_mode = scan_signs && config.ocr_scene_text;
     let roi_out_pattern = seg_dir.join("roi_%05d.jpg").to_string_lossy().to_string();
 
     let ff_status = if scan_signs {
-        let upper_h = session.locked_roi.y_top.clamp(0.25, 0.85);
         let sign_out_pattern = seg_dir.join("sign_%04d.jpg").to_string_lossy().to_string();
-        let filter_complex = format!(
-            "[0:v]split=2[vroi][vsign];[vroi]fps=4,crop=iw:ih*{:.4}:0:ih*{:.4},scale='min(1280,iw*2)':-2[outroi];[vsign]fps=1,crop=iw:ih*{upper_h:.4}:0:0,scale='min(640,iw)':-2[outsign]",
-            session.locked_roi.height, session.locked_roi.y_top
-        );
+        let filter_complex = if scene_full_mode {
+            format!(
+                "[0:v]split=2[vroi][vsign];[vroi]fps=4,crop=iw:ih*{:.4}:0:ih*{:.4},scale='min(1280,iw*2)':-2[outroi];[vsign]fps=2,scale='min(720,iw)':-2[outsign]",
+                session.locked_roi.height, session.locked_roi.y_top
+            )
+        } else {
+            let upper_h = session.locked_roi.y_top.clamp(0.25, 0.85);
+            format!(
+                "[0:v]split=2[vroi][vsign];[vroi]fps=4,crop=iw:ih*{:.4}:0:ih*{:.4},scale='min(1280,iw*2)':-2[outroi];[vsign]fps=1,crop=iw:ih*{upper_h:.4}:0:0,scale='min(640,iw)':-2[outsign]",
+                session.locked_roi.height, session.locked_roi.y_top
+            )
+        };
         Command::new(ffmpeg)
             .args([
                 "-y",
@@ -1286,6 +1434,8 @@ where
     let d_dir = data_dir.to_path_buf();
     let lang_hint = config.whisper_language.clone();
     let upper_ratio = session.locked_roi.y_top;
+    let dialogue_band_top = (session.locked_roi.y_top + 0.03).clamp(0.60, 0.88);
+    let sign_files_for_worker = sign_files.clone();
 
     let (seg_roi_frames, seg_sign_frames) = tokio::task::spawn_blocking(
         move || -> Result<(Vec<(u64, Vec<OcrTextBox>)>, Vec<(u64, Vec<FrameSignCandidate>)>), String> {
@@ -1325,13 +1475,122 @@ where
                 }
             }
 
-            let mut sign_res = Vec::with_capacity(sign_files.len());
-            if !sign_files.is_empty() {
+            let mut sign_res = Vec::with_capacity(sign_files_for_worker.len());
+            if !sign_files_for_worker.is_empty() && scene_full_mode {
+                let mut sign_backend = create_ocr_backend(&d_dir, 0.018)?;
+                let n = sign_files_for_worker.len();
+                let mut slot_cands: Vec<Option<Vec<FrameSignCandidate>>> = vec![None; n];
+                let mut even_cuts = vec![false; n];
+                let mut even_has_cands = vec![false; n];
+                let mut prev_even_rgb: Option<(u32, u32, Vec<u8>)> = None;
+                let mut prev_even_cands: Vec<FrameSignCandidate> = Vec::new();
+
+                // Pass 1: 1fps baseline (even indices) with 4x3 grid diff & micro-crop zoom
+                for s_idx in (0..n).step_by(2) {
+                    let Ok(img) = image::open(&sign_files_for_worker[s_idx]) else {
+                        slot_cands[s_idx] = Some(Vec::new());
+                        continue;
+                    };
+                    let rgb = img.to_rgb8();
+                    let (w, h) = rgb.dimensions();
+                    let raw = rgb.into_raw();
+
+                    let (changed, cut) = prev_even_rgb
+                        .as_ref()
+                        .map(|(pw, ph, pr)| {
+                            if *pw != w || *ph != h {
+                                return (true, true);
+                            }
+                            let (mad, tile_spike, is_cut) =
+                                compute_scene_grid_diff(pr, &raw, w, h);
+                            (mad >= 2.4 || tile_spike >= 0.022, is_cut)
+                        })
+                        .unwrap_or((true, true));
+                    even_cuts[s_idx] = cut;
+
+                    if !changed {
+                        even_has_cands[s_idx] = !prev_even_cands.is_empty();
+                        slot_cands[s_idx] = Some(prev_even_cands.clone());
+                    } else {
+                        let mut boxes = sign_backend.recognize_image(&raw, w, h, &lang_hint)?;
+                        micro_crop_zoom_boxes(
+                            sign_backend.as_mut(),
+                            &raw,
+                            w,
+                            h,
+                            &lang_hint,
+                            dialogue_band_top,
+                            &mut boxes,
+                        );
+                        let cands =
+                            extract_frame_signs_full(&boxes, &raw, w, h, dialogue_band_top);
+                        even_has_cands[s_idx] = !cands.is_empty();
+                        prev_even_cands = cands.clone();
+                        prev_even_rgb = Some((w, h, raw));
+                        slot_cands[s_idx] = Some(cands);
+                    }
+                }
+
+                // Pass 2: conditional +0.5s midpoint frames around scene cuts & sign boundaries
+                for s_idx in (1..n).step_by(2) {
+                    let prev_cut = even_cuts[s_idx - 1];
+                    let next_cut = s_idx + 1 < n && even_cuts[s_idx + 1];
+                    let prev_hit = even_has_cands[s_idx - 1];
+                    let next_hit = s_idx + 1 < n && even_has_cands[s_idx + 1];
+                    if !(prev_cut || next_cut || prev_hit != next_hit || prev_hit || next_hit) {
+                        continue;
+                    }
+                    let Ok(img) = image::open(&sign_files_for_worker[s_idx]) else {
+                        continue;
+                    };
+                    let rgb = img.to_rgb8();
+                    let (w, h) = rgb.dimensions();
+                    let raw = rgb.into_raw();
+
+                    let diff_prev = image::open(&sign_files_for_worker[s_idx - 1])
+                        .ok()
+                        .map(|pimg| {
+                            let prgb = pimg.to_rgb8();
+                            let (pw, ph) = prgb.dimensions();
+                            if pw != w || ph != h {
+                                return true;
+                            }
+                            let (mad, tile_spike, _) =
+                                compute_scene_grid_diff(prgb.as_raw(), &raw, w, h);
+                            mad >= 2.4 || tile_spike >= 0.022
+                        })
+                        .unwrap_or(true);
+                    if !diff_prev && !prev_cut && !next_cut {
+                        continue;
+                    }
+
+                    let mut boxes = sign_backend.recognize_image(&raw, w, h, &lang_hint)?;
+                    micro_crop_zoom_boxes(
+                        sign_backend.as_mut(),
+                        &raw,
+                        w,
+                        h,
+                        &lang_hint,
+                        dialogue_band_top,
+                        &mut boxes,
+                    );
+                    let cands =
+                        extract_frame_signs_full(&boxes, &raw, w, h, dialogue_band_top);
+                    slot_cands[s_idx] = Some(cands);
+                }
+
+                for (s_idx, cands_opt) in slot_cands.into_iter().enumerate() {
+                    if let Some(cands) = cands_opt {
+                        let ts_ms = seg_offset_ms + (s_idx as u64) * 500;
+                        sign_res.push((ts_ms, cands));
+                    }
+                }
+            } else if !sign_files_for_worker.is_empty() {
                 let mut sign_backend = create_ocr_backend(&d_dir, 0.022)?;
                 let mut prev_sign_rgb: Option<(u32, u32, Vec<u8>)> = None;
                 let mut prev_sign_cands: Vec<FrameSignCandidate> = Vec::new();
 
-                for (s_idx, path) in sign_files.iter().enumerate() {
+                for (s_idx, path) in sign_files_for_worker.iter().enumerate() {
                     let ts_ms = seg_offset_ms + (s_idx as u64) * 1000;
                     let Ok(img) = image::open(path) else {
                         sign_res.push((ts_ms, Vec::new()));
@@ -1403,13 +1662,39 @@ where
             &mut cues,
         );
     }
-    let _ = fs::remove_dir_all(&seg_dir);
-
     let signs = if scan_signs {
-        merge_sign_frames(&seg_sign_frames, 1000)
+        if scene_full_mode {
+            let mut merged = merge_sign_frames_with_options(
+                &seg_sign_frames,
+                500,
+                2050,
+                config.ocr_filter_decorative_signs,
+                true,
+            );
+            // Double-guard: drop any sign that duplicates an overlapping bottom-ROI dialogue cue
+            merged.retain(|s| {
+                !cues.iter().any(|c| {
+                    c.start_ms <= s.end_ms
+                        && s.start_ms <= c.end_ms
+                        && char_similarity(&c.original, &s.original) >= 0.75
+                })
+            });
+            let _ = crate::ocr::evidence::persist_segment_sign_evidence(
+                data_dir,
+                &session.video_id,
+                &sign_files,
+                500,
+                seg_offset_ms,
+                &mut merged,
+            );
+            merged
+        } else {
+            merge_sign_frames(&seg_sign_frames, 1000)
+        }
     } else {
         Vec::new()
     };
+    let _ = fs::remove_dir_all(&seg_dir);
 
     Ok((cues, signs))
 }
@@ -2088,5 +2373,160 @@ mod tests {
             merge_roi_frames_into_cues_for_target(&frames, 250, Some("Vietnamese"), true);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].original, "CHỊ VIÊN VIÊN, TỤI MÌNH VÀO THẬT HẢ?");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn eval_rmki_ysh_bw_scene_recall_and_speed() {
+        let vid = PathBuf::from(
+            "/var/folders/rz/3brxdcvd0h72fvwpr138f0jm0000gn/T/yt-cloud-saver/sub_rmKI_YSh_bw_7d1854d0/ocr_video.mp4",
+        );
+        if !vid.is_file() {
+            eprintln!("Sample video not found, skipping");
+            return;
+        }
+        let Some(ffmpeg) = find_binary("ffmpeg", Path::new("/opt/homebrew/bin")) else {
+            panic!("ffmpeg not found");
+        };
+        let sandbox = std::env::temp_dir().join(format!("ytcs_eval_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&sandbox).unwrap();
+        let data_dir = sandbox.join("data");
+        let tmp_dir = sandbox.join("tmp");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.ocr_translate_signs = true;
+        cfg.ocr_scene_text = true;
+        cfg.ocr_filter_decorative_signs = true;
+        cfg.ocr_suggestions = false;
+
+        let session = OcrVideoSession {
+            video_path: vid.clone(),
+            video_id: "rmKI_YSh_bw_eval".to_string(),
+            engine_name: "apple-vision".to_string(),
+            locked_roi: LockedRoiInfo {
+                y_top: 0.789,
+                height: 0.201,
+                hardsub_box: HardsubBox {
+                    bottom_pct: 6.5,
+                    height_pct: 12.0,
+                },
+            },
+            segments: vec![],
+            duration_ms: Some(7_342_400),
+            probe_has_target_hardsub: false,
+        };
+
+        let windows: &[(f64, f64)] = &[
+            (50.0, 12.0),
+            (1305.0, 10.0),
+            (1604.0, 8.0),
+            (1926.0, 10.0),
+            (3131.0, 8.0),
+            (4405.0, 14.0),
+        ];
+        let mut all_signs = Vec::new();
+        for (idx, &(ss, len)) in windows.iter().enumerate() {
+            let (cues, signs) = scan_video_ocr_segment(
+                &data_dir,
+                &ffmpeg,
+                &cfg,
+                &session,
+                &tmp_dir,
+                idx,
+                ss,
+                len,
+                50,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+            eprintln!("Window {ss}..{}: {} cues, {} signs", ss + len, cues.len(), signs.len());
+            for s in &signs {
+                eprintln!(
+                    "  SIGN [{}-{}] {:?} {:?} conf={:.2}: {}",
+                    s.start_ms, s.end_ms, s.kind, s.review_status, s.confidence, s.original
+                );
+            }
+            all_signs.extend(signs);
+        }
+
+        // Verify recall of the 6 confirmed scene/narrative targets
+        let has = |needle: &str| all_signs.iter().any(|s| s.original.contains(needle));
+        assert!(has("老城区深巷"), "Missing 54s 老城区深巷");
+        assert!(has("王教授") && has("江城大学"), "Missing 1309.5s 王教授/江城大学");
+        assert!(has("静音模式") || has("今晚分房睡"), "Missing 1608s paper");
+        assert!(has("女洗手间") && has("男洗手间"), "Missing 3134s 女/男洗手间");
+        assert!(has("生活超市"), "Missing 4405s 生活超市");
+
+        // Verify decorative text is classified Decorative + Rejected
+        let deco: Vec<_> = all_signs
+            .iter()
+            .filter(|s| s.original.to_lowercase().contains("yours") || s.original.to_lowercase().contains("mine"))
+            .collect();
+        for d in &deco {
+            assert_eq!(d.kind, crate::ocr::SignKind::Decorative);
+            assert_eq!(d.review_status, crate::ocr::SignReviewStatus::Rejected);
+        }
+
+        // Verify 0 duplicate (start_ms, end_ms, original)
+        let mut seen = std::collections::HashSet::new();
+        for s in &all_signs {
+            assert!(
+                seen.insert((s.start_ms, s.end_ms, s.original.clone())),
+                "Duplicate sign: {:?}",
+                s
+            );
+        }
+
+        // Verify 180s speed (baseline vs scene_full_mode)
+        let t0 = std::time::Instant::now();
+        let (base_cues, _) = scan_video_ocr_segment(
+            &data_dir,
+            &ffmpeg,
+            &AppConfig {
+                ocr_scene_text: false,
+                ..cfg.clone()
+            },
+            &session,
+            &tmp_dir,
+            100,
+            1500.0,
+            180.0,
+            50,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        let base_dur = t0.elapsed().as_secs_f64();
+
+        let t1 = std::time::Instant::now();
+        let (new_cues, new_signs) = scan_video_ocr_segment(
+            &data_dir,
+            &ffmpeg,
+            &cfg,
+            &session,
+            &tmp_dir,
+            101,
+            1500.0,
+            180.0,
+            50,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        let new_dur = t1.elapsed().as_secs_f64();
+
+        assert_eq!(base_cues.len(), new_cues.len(), "Bottom ROI cues must be preserved");
+        for (a, b) in base_cues.iter().zip(new_cues.iter()) {
+            assert_eq!((a.start_ms, a.end_ms, &a.original), (b.start_ms, b.end_ms, &b.original));
+        }
+        eprintln!(
+            "180s BENCH: baseline={base_dur:.2}s, scene_full={new_dur:.2}s (ratio={:.2}x), signs={}",
+            new_dur / base_dur.max(0.01),
+            new_signs.len()
+        );
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }

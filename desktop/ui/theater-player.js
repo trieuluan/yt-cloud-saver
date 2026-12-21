@@ -1229,7 +1229,7 @@ const TheaterPlayer = (() => {
       const cues = subBundle?.cues || [];
       const idx = findActiveCueIndex(cues, nowMs);
       const cue = idx >= 0 ? cues[idx] : null;
-      const activeSign = (subBundle?.signs || []).find((s) => nowMs >= s.startMs && nowMs <= s.endMs) || null;
+      const activeSign = (subBundle?.signs || []).find((s) => s.reviewStatus !== 'pending' && s.reviewStatus !== 'rejected' && Boolean(s.translated) && nowMs >= s.startMs && nowMs <= s.endMs) || null;
       renderSubOverlay(cue, activeSign);
       syncTransportUi(v);
 

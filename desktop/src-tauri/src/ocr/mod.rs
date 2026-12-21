@@ -51,6 +51,24 @@ pub struct LockedRoiInfo {
     pub hardsub_box: HardsubBox,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignKind {
+    #[default]
+    Narrative,
+    Scene,
+    Decorative,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignReviewStatus {
+    #[default]
+    Approved,
+    Pending,
+    Rejected,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignCue {
@@ -66,6 +84,16 @@ pub struct SignCue {
     pub bg_hex: String,
     pub solid_plate: bool,
     pub font_style: String,
+    #[serde(default)]
+    pub kind: SignKind,
+    #[serde(default)]
+    pub review_status: SignReviewStatus,
+    #[serde(default)]
+    pub confidence: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_file: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

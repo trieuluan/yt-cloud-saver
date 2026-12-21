@@ -85,6 +85,19 @@ pub fn sync_evidence_document(data_dir: &Path, video_id: &str, document: &mut Va
         evidence.insert("referencedImages".into(), json!(referenced));
         evidence.insert("availableImages".into(), json!(available_count));
     }
+    if let Some(signs) = document.get_mut("signs").and_then(Value::as_array_mut) {
+        for sign in signs {
+            let Some(file) = sign.get("evidenceFile").and_then(Value::as_str) else {
+                continue;
+            };
+            if !evidence_file_exists(&root, file) {
+                if let Some(obj) = sign.as_object_mut() {
+                    obj.remove("evidenceFile");
+                    changed = true;
+                }
+            }
+        }
+    }
     changed
 }
 
@@ -216,7 +229,47 @@ pub fn persist_segment_evidence(
     Ok(())
 }
 
-fn enforce_budget(root: &Path, max_files: usize, max_bytes: u64, cues: &mut [SubtitleCue]) {
+pub fn persist_segment_sign_evidence(
+    data_dir: &Path,
+    video_id: &str,
+    sign_files: &[PathBuf],
+    step_ms: u64,
+    seg_offset_ms: u64,
+    signs: &mut [crate::ocr::SignCue],
+) -> Result<(), String> {
+    if sign_files.is_empty() || signs.is_empty() || !valid_video_id(video_id) || step_ms == 0 {
+        return Ok(());
+    }
+    let root = evidence_root(data_dir, video_id);
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+
+    for sign in signs.iter_mut() {
+        let mid_ms = sign.start_ms.saturating_add(sign.end_ms) / 2;
+        let target_ms = mid_ms.max(seg_offset_ms);
+        let idx = ((target_ms - seg_offset_ms) / step_ms) as usize;
+        let source_file = sign_files
+            .get(idx)
+            .or_else(|| sign_files.get(idx.saturating_sub(1)))
+            .or_else(|| sign_files.last());
+        let Some(source_file) = source_file.filter(|p| p.is_file()) else {
+            continue;
+        };
+        let dest_name = format!("sign_{seg_offset_ms}_{target_ms}_{idx:05}.jpg");
+        let dest = root.join(&dest_name);
+        if fs::copy(source_file, &dest).is_ok() {
+            sign.evidence_file = Some(dest_name);
+        }
+    }
+    Ok(())
+}
+
+fn enforce_budget(
+    root: &Path,
+    max_files: usize,
+    max_bytes: u64,
+    cues: &mut [SubtitleCue],
+    signs: &mut [crate::ocr::SignCue],
+) {
     let mut referenced = BTreeMap::new();
     for (cue_index, cue) in cues.iter_mut().enumerate() {
         let Some(review) = cue.ocr_review.as_mut() else {
@@ -256,6 +309,28 @@ fn enforce_budget(root: &Path, max_files: usize, max_bytes: u64, cues: &mut [Sub
                 })
                 .or_insert(candidate);
         }
+    }
+    for (sign_idx, sign) in signs.iter().enumerate() {
+        let Some(ref file) = sign.evidence_file else {
+            continue;
+        };
+        if !evidence_file_exists(root, file) {
+            continue;
+        }
+        let priority = if sign.review_status == crate::ocr::SignReviewStatus::Pending {
+            0
+        } else {
+            1
+        };
+        let candidate = (priority, cues.len() + sign_idx, 0);
+        referenced
+            .entry(file.clone())
+            .and_modify(|current| {
+                if candidate < *current {
+                    *current = candidate;
+                }
+            })
+            .or_insert(candidate);
     }
 
     let Ok(entries) = fs::read_dir(root) else {
@@ -316,14 +391,32 @@ fn enforce_budget(root: &Path, max_files: usize, max_bytes: u64, cues: &mut [Sub
         evidence.images.retain(|image| keep.contains(&image.file));
         evidence.available_images = Some(evidence.images.len());
     }
+    for sign in signs.iter_mut() {
+        if sign
+            .evidence_file
+            .as_ref()
+            .is_some_and(|file| !keep.contains(file))
+        {
+            sign.evidence_file = None;
+        }
+    }
 }
 
 pub fn enforce_budget_for_cues(data_dir: &Path, video_id: &str, cues: &mut [SubtitleCue]) {
+    enforce_budget_for_cues_and_signs(data_dir, video_id, cues, &mut []);
+}
+
+pub fn enforce_budget_for_cues_and_signs(
+    data_dir: &Path,
+    video_id: &str,
+    cues: &mut [SubtitleCue],
+    signs: &mut [crate::ocr::SignCue],
+) {
     if !valid_video_id(video_id) {
         return;
     }
     let root = evidence_root(data_dir, video_id);
-    enforce_budget(&root, MAX_EVIDENCE_FILES, MAX_EVIDENCE_BYTES, cues);
+    enforce_budget(&root, MAX_EVIDENCE_FILES, MAX_EVIDENCE_BYTES, cues, signs);
 }
 
 pub fn delete_ocr_evidence(data_dir: &Path, video_id: &str) -> Result<(), String> {
@@ -554,7 +647,7 @@ mod tests {
                 referenced_images: Some(2),
                 available_images: Some(2),
             });
-            enforce_budget(&root, MAX_EVIDENCE_FILES, MAX_EVIDENCE_BYTES, &mut cues);
+            enforce_budget(&root, MAX_EVIDENCE_FILES, MAX_EVIDENCE_BYTES, &mut cues, &mut []);
             let evidence = cues[0]
                 .ocr_review
                 .as_ref()
@@ -606,7 +699,7 @@ mod tests {
             });
         }
 
-        enforce_budget(&root, 2, MAX_EVIDENCE_BYTES, &mut cues);
+        enforce_budget(&root, 2, MAX_EVIDENCE_BYTES, &mut cues, &mut []);
 
         assert!(cues[0]
             .ocr_review

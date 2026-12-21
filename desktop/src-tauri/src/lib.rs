@@ -993,6 +993,16 @@ async fn commit_ocr_review_changes(
 }
 
 #[tauri::command]
+async fn translate_review_signs(
+    state: State<'_, AppState>,
+    file_name: String,
+    items: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let cfg = load_config(&state.data_dir);
+    translate::translate_review_signs(&state.data_dir, &cfg, &file_name, items).await
+}
+
+#[tauri::command]
 async fn list_subtitle_backups(
     state: State<'_, AppState>, file_name: String,
 ) -> Result<Vec<subtitle_backup::SubtitleBackupEntry>, String> {
@@ -1573,6 +1583,7 @@ pub fn run() {
             reocr_subtitle_cache,
             restore_applied_cue,
             commit_ocr_review_changes,
+            translate_review_signs,
             list_subtitle_backups,
             restore_subtitle_backup,
             delete_subtitle_backup,
