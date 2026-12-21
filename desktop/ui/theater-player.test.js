@@ -696,6 +696,41 @@ test('hardsub alignment honors saved positions and uses a content-sized overlay'
   const css = fs.readFileSync(path.join(__dirname, 'styles.css'), 'utf8');
   assert.doesNotMatch(css, /\.tp-hardsub-mask/);
   assert.match(css, /\.tp-sub-overlay\s*\{[^}]*width:\s*max-content/s);
+  assert.match(css, /\.tp-sub-overlay\.is-hardsub-aligned\.bg-blur,\s*\.tp-sub-overlay\.is-hardsub-aligned\.bg-solid\s*\{[^}]*background:\s*rgba\(6, 7, 10, 0\.98\)/s);
+});
+
+test('bottom hardsub alignment, reset and drag respect video bounds', async () => {
+  const env = createMockDomEnv({
+    subResponse: { hardsubBox: { bottomPct: 3.8, heightPct: 10.3 }, cues: [{ startMs: 0, endMs: 2000, translated: 'Xin chào' }] },
+    layoutMemory: {},
+  });
+  try {
+    env.getNode('#tpStage').getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 500 });
+    await env.controller.openVideo({ videoId: 'bottom-hardsub' });
+    const overlay = env.getNode('#tpSubOverlay');
+    assert.equal(overlay.style.top, '91.05%');
+    overlay.offsetHeight = 100;
+    env.tick();
+    assert.equal(overlay.style.top, '90.00%');
+    overlay.offsetHeight = 0;
+    const reset = env.getNode('#tpResetSubPosBtn');
+    reset.closest = (selector) => selector === '#tpResetSubPosBtn' ? reset : null;
+    env.handlers.click({ target: reset });
+    assert.ok(Math.abs(env.savedPrefs.at(-1).subPosY - 91.05) < 0.001);
+    const tune = env.getNode('#tpSubTuneBtn');
+    tune.closest = (selector) => selector === '#tpSubTuneBtn' ? tune : null;
+    env.handlers.click({ target: tune });
+    overlay.closest = (selector) => selector === '#tpSubOverlay' ? overlay : null;
+    env.handlers.pointerdown({ target: overlay, stopPropagation() {} });
+    env.winHandlers.pointermove({ clientX: 500, clientY: 500 });
+    env.winHandlers.pointerup();
+    assert.equal(env.savedPrefs.at(-1).subPosY, 96);
+    overlay.offsetHeight = 100;
+    env.handlers.pointerdown({ target: overlay, stopPropagation() {} });
+    env.winHandlers.pointermove({ clientX: 500, clientY: 500 });
+    env.winHandlers.pointerup();
+    assert.equal(env.savedPrefs.at(-1).subPosY, 90);
+  } finally { env.cleanup(); }
 });
 
 test('browser TTS uses speechSynthesis vi-VN instead of /tts endpoint', async () => {

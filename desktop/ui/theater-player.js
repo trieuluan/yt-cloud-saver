@@ -461,10 +461,19 @@ const TheaterPlayer = (() => {
       }
     };
 
+    const clampSubY = (value, minimum = 18) => {
+      const height = container.querySelector('#tpSubOverlay')?.offsetHeight || 0;
+      const videoHeight = getStageVideoRect().height;
+      const maximum = videoHeight > 0 ? Math.min(96, 100 - height * 50 / videoHeight) : 96;
+      return Math.max(minimum, Math.min(Math.max(minimum, maximum), value));
+    };
+
+    const hardsubCenterY = (box) => 100 - Number(box.bottomPct ?? 12) - Number(box.heightPct ?? 12) * 0.5;
+
     const alignSubToHardsub = () => {
       const box = subBundle?.hardsubBox;
       if (hardsubMaskOn && !subPosManual && box) {
-        subPosY = Math.max(18, Math.min(86, 100 - Number(box.bottomPct || 12) - Number(box.heightPct || 12) * 0.5));
+        subPosY = clampSubY(hardsubCenterY(box));
       }
     };
 
@@ -477,7 +486,7 @@ const TheaterPlayer = (() => {
       const sh = Math.max(1, Number(stageRect?.height) || vRect.height || 495);
 
       const pxX = vRect.left + (subPosX / 100) * vRect.width;
-      const pxY = vRect.top + (subPosY / 100) * vRect.height;
+      const pxY = vRect.top + ((subPosManual ? subPosY : clampSubY(subPosY)) / 100) * vRect.height;
 
       if (box) {
         box.style.left = `${((pxX / sw) * 100).toFixed(2)}%`;
@@ -1983,7 +1992,7 @@ const TheaterPlayer = (() => {
           const ny = ((clientY - stageRect.top - vRect.top) / vRect.height) * 100;
           if (Math.abs(nx - 50) < 3) nx = 50;
           subPosX = Math.max(15, Math.min(85, Math.round(nx * 10) / 10));
-          subPosY = Math.max(16, Math.min(86, Math.round(ny * 10) / 10));
+          subPosY = clampSubY(Math.round(ny * 10) / 10, 16);
           subPosManual = true;
           renderSubPopover();
         };
@@ -2317,7 +2326,7 @@ const TheaterPlayer = (() => {
         subPosX = 50;
         const ocrBox = subBundle?.hardsubBox;
         subPosY = ocrBox
-          ? Math.max(18, Math.min(86, 100 - Number(ocrBox.bottomPct || 12) - Number(ocrBox.heightPct || 12) * 0.5))
+          ? clampSubY(hardsubCenterY(ocrBox))
           : 78;
         subPosManual = true;
         renderSubPopover();
