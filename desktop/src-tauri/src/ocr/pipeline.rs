@@ -1,12 +1,11 @@
 use crate::config::AppConfig;
 use crate::ocr::signs::{extract_frame_signs, merge_sign_frames, FrameSignCandidate};
 use crate::ocr::{create_ocr_backend, HardsubBox, LockedRoiInfo, OcrTextBox, SignCue};
-use crate::tools::{find_binary, ytdlp_command};
+use crate::tools::find_binary;
 use crate::translate::{lang_key, SubtitleCue};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 pub struct OcrVideoSession {
@@ -544,132 +543,6 @@ fn char_bag_overlap(a: &str, b: &str) -> f32 {
     common as f32 / max_len as f32
 }
 
-async fn download_lowres_video_for_ocr<F>(
-    ytdlp: &Path,
-    ffmpeg: &Path,
-    bin_dir: &Path,
-    config: &AppConfig,
-    url: &str,
-    video_id: &str,
-    tmp_dir: &Path,
-    on_event: &F,
-) -> Result<PathBuf, String>
-where
-    F: Fn(crate::translate::TranslateEvent),
-{
-    let video_path = tmp_dir.join("ocr_video.mp4");
-    if video_path.is_file() {
-        return Ok(video_path);
-    }
-
-    // Strictly prefer H.264 (avc1) 360p/480p over AV1 (av01) so ffmpeg decodes 3-4x faster
-    // with minimal CPU and clean container timestamps!
-    let mut args = vec![
-        "--newline".to_string(),
-        "--no-playlist".to_string(),
-        "-f".to_string(),
-        "bv*[vcodec^=avc1][height<=360]/bv*[vcodec^=avc1][height<=480]/b[vcodec^=avc1][height<=480]/bv*[vcodec^=avc1][height<=720]/bv*[height<=360]/bv*[height<=480]/b[height<=480]/b".to_string(),
-        "-o".to_string(),
-        video_path.to_string_lossy().to_string(),
-    ];
-    if !config.cookies_browser.is_empty() {
-        args.push("--cookies-from-browser".to_string());
-        args.push(config.cookies_browser.clone());
-    }
-    args.push(url.to_string());
-
-    on_event(crate::translate::TranslateEvent::stage(
-        6,
-        "prepare",
-        "downloading_video",
-        "download_video",
-        "Downloading lightweight H.264 video stream for OCR...",
-    ));
-    let mut child = ytdlp_command(ytdlp, bin_dir, tmp_dir)?
-        .args(&args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("Failed to spawn yt-dlp for OCR video: {e}"))?;
-
-    if let Some(stdout) = child.stdout.take() {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(idx) = line.find("[download]") {
-                if let Some(pct_idx) = line[idx + 10..].find('%') {
-                    if let Some(num) = line[idx + 10..idx + 10 + pct_idx]
-                        .trim()
-                        .split_whitespace()
-                        .last()
-                    {
-                        if let Ok(val) = num.parse::<f64>() {
-                            let p = 6 + ((val.clamp(0.0, 100.0) * 0.08) as u8);
-                            on_event(crate::translate::TranslateEvent::stage(
-                                p,
-                                "prepare",
-                                "downloading_video",
-                                "download_video",
-                                format!("Downloading OCR video stream {}%", val.round() as u8),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| format!("yt-dlp OCR video failed: {e}"))?;
-
-    if out.status.success() && video_path.is_file() {
-        return Ok(video_path);
-    }
-
-    let stream_url = format!("http://127.0.0.1:{}/stream/{}", config.port, video_id);
-    on_event(crate::translate::TranslateEvent::stage(
-        12,
-        "prepare",
-        "downloading_video",
-        "download_video",
-        "Trying Cloud video stream for Hardsub OCR...",
-    ));
-    let ff_out = Command::new(ffmpeg)
-        .args([
-            "-y",
-            "-i",
-            &stream_url,
-            "-an",
-            "-vf",
-            "scale='min(640,iw)':-2",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "30",
-            &video_path.to_string_lossy(),
-        ])
-        .output()
-        .await;
-
-    if let Ok(o) = ff_out {
-        if o.status.success() && video_path.is_file() {
-            return Ok(video_path);
-        }
-    }
-
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    Err(stderr
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("Failed to download video stream for Hardsub OCR")
-        .to_string())
-}
-
 fn list_sorted_jpegs(dir: &Path, prefix: &str) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .ok()
@@ -883,6 +756,7 @@ pub async fn prepare_video_ocr_session_local<F>(
     bin_dir: &Path,
     config: &AppConfig,
     local_video: &Path,
+    url: &str,
     video_id: &str,
     tmp_dir: &Path,
     force_ocr: bool,
@@ -895,7 +769,7 @@ where
         data_dir,
         bin_dir,
         config,
-        "",
+        url,
         video_id,
         tmp_dir,
         force_ocr,
@@ -922,16 +796,10 @@ where
     let ffmpeg = find_binary("ffmpeg", bin_dir)
         .ok_or_else(|| "ffmpeg is required for Hardsub Video OCR".to_string())?;
 
-    let video_path = if let Some(path) = local_video {
-        path.to_path_buf()
-    } else {
-        let ytdlp =
-            find_binary("yt-dlp", bin_dir).ok_or_else(|| "yt-dlp is not installed".to_string())?;
-        download_lowres_video_for_ocr(
-            &ytdlp, &ffmpeg, bin_dir, config, url, video_id, tmp_dir, on_event,
-        )
-        .await?
-    };
+    let video_path = crate::media_source::resolve_media(
+        data_dir, bin_dir, config, local_video, url, video_id,
+        &tmp_dir.join("ocr_video.mp4"), crate::media_source::MediaKind::Video,
+    ).await?;
 
     let probe_meta = Command::new(&ffmpeg)
         .kill_on_drop(local_video.is_some())

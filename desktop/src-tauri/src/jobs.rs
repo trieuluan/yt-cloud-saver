@@ -3,7 +3,7 @@ use crate::tools::{
     build_env_path, find_binary, scan_remote_videos, scan_subtitle_video_ids, verify_remote_ready,
     CloudFileInfo, ytdlp_command,
 };
-use crate::translate::{classify_track_error, iso639_2_lang_code, languages_match, load_cached_subtitles, translate_video_subtitles, translate_video_subtitles_with_options, write_srt_file, SubtitleBundle, TrackError, TranslateEvent, ALREADY_TARGET_LANG_PREFIX};
+use crate::translate::{classify_track_error, iso639_2_lang_code, languages_match, load_cached_subtitles, translate_video_subtitles_with_options, write_srt_file, SubtitleBundle, TrackError, TranslateEvent, ALREADY_TARGET_LANG_PREFIX};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -898,6 +898,46 @@ if [ -f "$(dirname "$0")/fail" ]; then exit 1; fi
         fs::write(manager.bin_dir.join("fail"), "").unwrap();
         assert!(manager.download_video(&fixture(), &work, "safari").await.is_err());
         assert!(!work.join(".ytdlp-tmp").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_uses_downloaded_file_without_second_ytdlp_media_download() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("save-media-{}", Uuid::new_v4()));
+        let bin = root.join("bin");
+        let work = root.join("job");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let script = |name: &str, text: &str| {
+            let path = bin.join(name);
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        script("rclone", "#!/bin/sh\nif [ \"$1\" = config ]; then echo 'token = fake'; exit 0; fi\nexit 1\n");
+        script("yt-dlp", &format!("#!/bin/sh\ncase \" $* \" in *' --dump-single-json '*) echo '{{}}';; *' --skip-download '*) exit 0;; *) echo media >> '{}/media-downloads';; esac\n", root.display()));
+        script("ffprobe", "#!/bin/sh\nprintf '%s' '{\"format\":{\"duration\":\"10\"},\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\"}]}'\n");
+        script("ffmpeg", &format!("#!/bin/sh\necho \"$*\" >> '{}/ffmpeg.log'\nfor arg do output=\"$arg\"; done\ncase \"$output\" in *%03d*) output=$(printf \"$output\" 0);; esac\nprintf media > \"$output\"\n", root.display()));
+        script("whisper-cli", "#!/bin/sh\nexit 1\n");
+        let mut job = fixture();
+        job.url = "https://www.youtube.com/watch?v=video123456".into();
+        job.video_id = Some("video123456".into());
+        job.file_name = Some("downloaded.mp4".into());
+        job.remote = "fake:videos".into();
+        fs::write(work.join("downloaded.mp4"), "media").unwrap();
+        let manager = JobManager::new(root.clone(), bin);
+        manager.inner.lock().await.jobs.push(job.clone());
+        let mut config = AppConfig::default();
+        config.temp_dir = root.join("temp").to_string_lossy().into_owned();
+        config.group_by_channel = false;
+        config.subtitle_mode = SubtitleEmbedMode::Always;
+        config.ocr_mode = "off".into();
+        config.use_whisper_fallback = true;
+        let _ = manager.execute_pipeline(&job, &work, &config).await;
+        let log = fs::read_to_string(root.join("ffmpeg.log")).unwrap();
+        assert!(log.contains("downloaded.mp4"), "local audio extraction not reached: {log}");
+        assert!(!root.join("media-downloads").exists(), "yt-dlp downloaded media again");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4533,13 +4573,15 @@ impl JobManager {
                                     )
                                     .await
                                 } else {
-                                    translate_video_subtitles(
+                                    crate::translate::translate_video_subtitles_inner(
                                         &self.data_dir,
                                         &self.bin_dir,
                                         config,
                                         &job.url,
                                         vid,
                                         &job.title,
+                                        false,
+                                        Some(&file_path),
                                         |event| {
                                             let _ = tx.send(event);
                                         },

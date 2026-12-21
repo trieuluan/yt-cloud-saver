@@ -483,10 +483,13 @@ async fn warmup_stream(State(st): State<ServerState>, Json(body): Json<StreamWar
 async fn stream_video(
     State(st): State<ServerState>,
     Path(video_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(local_path) = resolve_local_video_path(&st, &video_id).await {
-        return serve_local_file_range(&local_path, &headers).await;
+    if query.get("source").map(String::as_str) != Some("cloud") {
+        if let Some(local_path) = resolve_local_video_path(&st, &video_id).await {
+            return serve_local_file_range(&local_path, &headers).await;
+        }
     }
 
     let Some(file_info) = st.jobs.get_saved_file(&video_id).await else {
