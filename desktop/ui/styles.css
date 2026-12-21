@@ -7367,6 +7367,20 @@ body {
 
 .theater-layout { display: grid; grid-template-columns: minmax(0, 1fr) clamp(284px, 27vw, 334px); gap: 13px; flex: 1; min-height: 0; }
 .theater-main { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; }
+.tp-subtitle-status:not([hidden]) { padding: 8px 12px; background: var(--bg-s1, #141414); color: var(--text-1, #f1f1f1); }
+.tp-subtitle-status .chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid; border-radius: 999px; font-size: 12px; white-space: nowrap; }
+.tp-subtitle-status .chip.busy { color: #fcd34d; background: rgba(245,158,11,.13); border-color: rgba(245,158,11,.32); }
+.tp-subtitle-status .chip.ok { color: #5eead4; background: rgba(20,184,166,.13); border-color: rgba(20,184,166,.30); }
+.tp-subtitle-status .chip.err { color: #fda4af; background: rgba(244,63,94,.13); border-color: rgba(244,63,94,.32); }
+.tp-subtitle-status .chip.idle { color: #aaa; background: transparent; border-color: rgba(255,255,255,.14); }
+.tp-subtitle-status .chip i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.tp-subtitle-status .seek { height: 6px; background: rgba(255,255,255,.14); border-radius: 3px; margin: 6px 0; }
+.tp-subtitle-status .seg { height: 100%; background: #5eead4; border-radius: inherit; }
+.tp-subtitle-status .meta { color: var(--text-3, #aaa); font-size: 12px; }
+.tp-subtitle-actions { display: inline-flex; gap: 8px; margin-left: 8px; }
+.tp-subtitle-actions button { background: #1b1b1b; color: #f1f1f1; border: 1px solid rgba(255,255,255,.14); border-radius: 8px; padding: 6px 10px; font: inherit; cursor: pointer; }
+.tp-subtitle-actions button:focus-visible { outline: 2px solid #3ea6ff; outline-offset: 2px; }
+@media (max-width: 480px) { .tp-subtitle-actions { display: flex; margin: 8px 0 0; } }
 
 .tp-stage {
   position: relative;

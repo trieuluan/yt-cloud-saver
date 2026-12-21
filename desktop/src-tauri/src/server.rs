@@ -269,14 +269,105 @@ async fn post_translate(
     (StatusCode::ACCEPTED, Json(json!({ "cached": false, "job": job })))
 }
 
+#[derive(Clone)]
+struct SubtitleState {
+    data_dir: PathBuf,
+    jobs: Arc<JobManager>,
+    #[cfg(test)]
+    on_enqueue: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+}
+
+impl axum::extract::FromRef<ServerState> for SubtitleState {
+    fn from_ref(state: &ServerState) -> Self {
+        Self { data_dir: state.data_dir.clone(), jobs: state.jobs.clone(), #[cfg(test)] on_enqueue: None }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct SubtitleQuery { since: Option<u64> }
+
+fn subtitle_response(bundle: &crate::translate::SubtitleBundle, since: Option<u64>) -> serde_json::Value {
+    if since == Some(bundle.rev) { return json!({"unchanged":true, "version":bundle.rev}); }
+    let mut value = json!(bundle);
+    value["version"] = json!(bundle.rev);
+    value["complete"] = json!(bundle.is_complete());
+    value
+}
+
 async fn get_subtitles(
-    State(st): State<ServerState>,
+    State(st): State<SubtitleState>,
     Path(video_id): Path<String>,
+    Query(query): Query<SubtitleQuery>,
 ) -> impl IntoResponse {
     let cfg = load_config(&st.data_dir);
     match load_cached_subtitles(&st.data_dir, &video_id, &cfg.target_lang) {
-        Some(bundle) => (StatusCode::OK, Json(json!(bundle))),
+        Some(bundle) => (StatusCode::OK, Json(subtitle_response(&bundle, query.since))),
         None => (StatusCode::NOT_FOUND, Json(json!({ "error": "No cached subtitles" }))),
+    }
+}
+
+async fn get_subtitle_status(State(st): State<SubtitleState>, Path(video_id): Path<String>) -> impl IntoResponse {
+    let cfg = load_config(&st.data_dir);
+    let running = st.jobs.translation_running(&video_id).await;
+    match load_cached_subtitles(&st.data_dir, &video_id, &cfg.target_lang) {
+        Some(bundle) => (StatusCode::OK, Json(json!({"version": bundle.rev, "coverage": &bundle.coverage, "coverage_pct": crate::translate::coverage_pct(&bundle), "complete": bundle.is_complete(), "job_running": running, "failed_count": bundle.cues.iter().filter(|cue| cue.state == crate::translate::CueState::Failed && !cue.user_edited).count()}))),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error":"No cached subtitles", "job_running":running}))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SubtitleRetryBody { video_id: String }
+
+async fn post_subtitle_retry(State(st): State<SubtitleState>, headers: HeaderMap, Json(body): Json<SubtitleRetryBody>) -> impl IntoResponse {
+    let origins: Vec<_> = headers.get_all(header::ORIGIN).iter().collect();
+    if origins.len() != 1 || !origins[0].to_str().is_ok_and(is_trusted_origin) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"origin not allowed"})));
+    }
+    if body.video_id.is_empty() || !body.video_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid video id"})));
+    }
+    let cfg = load_config(&st.data_dir);
+    match crate::translate::retry_failed_cues(&st.data_dir, &body.video_id, &cfg.target_lang) {
+        Ok(applied) => {
+            if !applied {
+                let pending = load_cached_subtitles(&st.data_dir, &body.video_id, &cfg.target_lang)
+                    .is_some_and(|bundle| !bundle.is_complete() && bundle.cues.iter().any(|cue| !cue.user_edited && cue.state == crate::translate::CueState::Pending));
+                if !pending || st.jobs.translation_running(&body.video_id).await {
+                    return (StatusCode::OK, Json(json!({"applied":false,"queued":false})));
+                }
+            }
+            #[cfg(test)]
+            if let Some(on_enqueue) = &st.on_enqueue {
+                on_enqueue(&body.video_id);
+                return (StatusCode::OK, Json(json!({"applied":applied,"queued":true})));
+            }
+            let jobs = st.jobs.list().await;
+            let source = jobs.iter().find(|job| job.video_id.as_deref() == Some(&body.video_id) && crate::media_source::valid_youtube_media_url(&job.url));
+            if let Some(job) = source {
+                st.jobs.enqueue_translate(job.url.clone(), body.video_id.clone(), job.title.clone()).await;
+                (StatusCode::OK, Json(json!({"applied":applied,"queued":true})))
+            } else {
+                (StatusCode::OK, Json(json!({"applied":applied,"queued":false,"reason":"No source URL found"})))
+            }
+        },
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"retry failed"}))),
+    }
+}
+
+#[derive(Deserialize)]
+struct FocusBody { video_id: String, position_sec: f64 }
+
+async fn post_subtitle_focus(State(st): State<SubtitleState>, Path(video_id): Path<String>, headers: HeaderMap, Json(body): Json<FocusBody>) -> impl IntoResponse {
+    let origin_ok = headers.get_all(header::ORIGIN).iter().collect::<Vec<_>>();
+    if origin_ok.len() != 1 || !origin_ok[0].to_str().is_ok_and(is_trusted_origin) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"origin not allowed"})));
+    }
+    if video_id != body.video_id || !body.position_sec.is_finite() || body.position_sec < 0.0 {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid focus"})));
+    }
+    match st.jobs.focus_translation(&video_id, body.position_sec).await {
+        Ok(applied) => (StatusCode::OK, Json(json!({"applied":applied}))),
+        Err(()) => (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":"rate limited"}))),
     }
 }
 
@@ -799,6 +890,9 @@ pub async fn start_server(state: ServerState) {
         .route("/sync", post(post_sync))
         .route("/translate", post(post_translate))
         .route("/subtitles/{video_id}", get(get_subtitles))
+        .route("/subtitles/{video_id}/status", get(get_subtitle_status))
+        .route("/subtitles/{video_id}/focus", post(post_subtitle_focus))
+        .route("/retry", post(post_subtitle_retry))
         .route("/subtitles/{video_id}/cast", post(post_subtitles_cast))
         .route("/stream/warmup", post(warmup_stream))
         .route("/stream/{video_id}", get(stream_video))
@@ -831,6 +925,16 @@ pub async fn start_server(state: ServerState) {
 #[cfg(test)]
 mod origin_tests {
     use super::is_trusted_origin;
+
+    #[test]
+    fn subtitle_versions_and_complete_are_reported() {
+        let bundle: crate::translate::SubtitleBundle = serde_json::from_value(serde_json::json!({"videoId":"v","targetLang":"vi","source":"fixture","rev":3,"partial":true,"cues":[{"startMs":0,"endMs":1000,"original":"a","translated":"a","state":"failed"}]})).unwrap();
+        assert_eq!(super::subtitle_response(&bundle, Some(3)), serde_json::json!({"unchanged":true,"version":3}));
+        let response = super::subtitle_response(&bundle, Some(2));
+        assert_eq!(response["version"], 3);
+        assert_eq!(response["complete"], false);
+        assert_eq!(response["cues"][0]["state"], "failed");
+    }
 
     #[test]
     fn allowlist_blocks_web_pages_allows_our_clients() {
@@ -868,6 +972,99 @@ mod http_api_tests {
             .expect("curl available");
         assert!(out.status.success(), "curl {full:?} failed: {out:?}");
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn subtitle_http_status_since_and_focus() {
+        let dir = std::env::temp_dir().join(format!("ytcs-subtitle-http-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("subtitles")).unwrap();
+        let bundle = json!({"videoId":"fixture", "targetLang":"Vietnamese", "source":"youtube-cc", "schemaVersion":2, "rev":7, "partial":true, "cues":[{"id":"a", "startMs":100, "endMs":200, "original":"hello", "translated":"xin chào", "state":"final"}, {"id":"b", "startMs":300, "endMs":400, "original":"bye", "translated":"", "state":"pending"}]});
+        std::fs::write(dir.join("subtitles/fixture_Vietnamese.json"), serde_json::to_vec(&bundle).unwrap()).unwrap();
+        let jobs = JobManager::new(dir.clone(), dir.clone());
+        let app = Router::new()
+            .route("/subtitles/{video_id}", get(get_subtitles))
+            .route("/subtitles/{video_id}/status", get(get_subtitle_status))
+            .route("/subtitles/{video_id}/focus", post(post_subtitle_focus))
+        .route("/retry", post(post_subtitle_retry))
+            .layer(axum::middleware::from_fn(reject_foreign_origin))
+            .with_state(SubtitleState { data_dir: dir.clone(), jobs: jobs.clone(), on_enqueue: None });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}/subtitles/fixture", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let parse = |url: &str| -> serde_json::Value { serde_json::from_str(&curl(&["-s", url])).unwrap() };
+        let status = parse(&format!("{base}/status"));
+        assert_eq!(status["version"], 7);
+        assert_eq!(status["coverage"], json!([{"startMs":100,"endMs":200}]));
+        assert_eq!(status["complete"], false);
+        assert_eq!(status["job_running"], false);
+        assert_eq!(status["failed_count"], 0);
+        assert_eq!(parse(&format!("{base}?since=7")), json!({"unchanged":true,"version":7}));
+        let full = parse(&format!("{base}?since=6"));
+        assert_eq!(full["cues"].as_array().unwrap().len(), 2);
+        assert_eq!(full["cues"][0]["translated"], "xin chào");
+        let focus_url = format!("{base}/focus");
+        let body = r#"{"video_id":"fixture","position_sec":42.5}"#;
+        let post = |origin: &str| curl(&["-s", "-w", "\\n%{http_code}", "-H", &format!("Origin: {origin}"), "-H", "Content-Type: application/json", "--data", body, &focus_url]);
+        assert!(post("https://evil.example").ends_with("\n403"));
+        assert_eq!(post("tauri://localhost"), "{\"applied\":false}\n200");
+        jobs.test_set_translation_running("fixture").await;
+        assert_eq!(post("tauri://localhost"), "{\"applied\":true}\n200");
+        assert_eq!(jobs.test_focus_position("fixture").await, Some(42.5));
+        assert_eq!(crate::translate::get_playhead("fixture"), Some(42_500));
+        crate::translate::clear_playhead("fixture");
+        assert!(post("tauri://localhost").ends_with("\n429"));
+        assert_eq!(parse(&format!("{base}/status"))["job_running"], true);
+        let retry_url = base.replace("/subtitles/fixture", "/retry");
+        let retry = |origin: &str| curl(&["-s", "-w", "\\n%{http_code}", "-H", &format!("Origin: {origin}"), "-H", "Content-Type: application/json", "--data", r#"{"video_id":"fixture"}"#, &retry_url]);
+        assert!(retry("https://evil.example").ends_with("\n403"));
+        assert_eq!(retry("tauri://localhost"), "{\"applied\":false,\"queued\":false}\n200");
+        let mut failed = bundle.clone();
+        failed["cues"][1]["state"] = json!("failed");
+        std::fs::write(dir.join("subtitles/fixture_Vietnamese.json"), serde_json::to_vec(&failed).unwrap()).unwrap();
+        assert_eq!(parse(&format!("{base}/status"))["failed_count"], 1);
+        assert_eq!(retry("tauri://localhost"), "{\"applied\":true,\"queued\":false,\"reason\":\"No source URL found\"}\n200");
+        let retried = parse(&base);
+        assert_eq!(retried["cues"][1]["state"], "pending");
+        assert_eq!(retried["version"], 8);
+        assert_eq!(retry("tauri://localhost"), "{\"applied\":false,\"queued\":false}\n200");
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn retry_http_enqueues_only_failed_cues() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("retry-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("subtitles")).unwrap();
+        let path = dir.join("subtitles/fixture_Vietnamese.json");
+        let mut bundle = json!({"videoId":"fixture","targetLang":"Vietnamese","source":"youtube-cc","schemaVersion":2,"rev":1,"partial":false,"cues":[{"id":"a","startMs":0,"endMs":1000,"original":"hello","translated":"xin chào","state":"final"}]});
+        std::fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let app = Router::new().route("/retry", post(post_subtitle_retry)).with_state(SubtitleState {
+            data_dir: dir.clone(), jobs: JobManager::new(dir.clone(), dir.clone()),
+            on_enqueue: Some(Arc::new(move |id| { assert_eq!(id, "fixture"); count.fetch_add(1, Ordering::SeqCst); })),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}/retry", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let retry = |origin: &str| curl(&["-s", "-w", "\\n%{http_code}", "-H", &format!("Origin: {origin}"), "-H", "Content-Type: application/json", "--data", r#"{"video_id":"fixture"}"#, &url]);
+        assert_eq!(retry("tauri://localhost"), "{\"applied\":false,\"queued\":false}\n200");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        bundle["cues"][0]["state"] = json!("failed");
+        std::fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+        assert!(retry("https://evil.example").ends_with("\n403"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(retry("tauri://localhost"), "{\"applied\":true,\"queued\":true}\n200");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["cues"][0]["state"], "pending");
+        assert_eq!(retry("tauri://localhost"), "{\"applied\":false,\"queued\":true}\n200");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // multi_thread: curl blocks this task, the spawned axum server must still run.

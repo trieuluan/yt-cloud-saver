@@ -10,6 +10,78 @@ use tokio::process::Command;
 
 pub const ALREADY_TARGET_LANG_PREFIX: &str = "ALREADY_TARGET_LANG:";
 
+static PLAYHEADS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+pub(crate) fn set_playhead(video_id: &str, ms: u64) {
+    PLAYHEADS.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_owned(), ms);
+}
+pub(crate) fn get_playhead(video_id: &str) -> Option<u64> {
+    PLAYHEADS.lock().unwrap_or_else(|e| e.into_inner()).get(video_id).copied()
+}
+pub(crate) fn clear_playhead(video_id: &str) {
+    PLAYHEADS.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CueState { #[default] Pending, Tentative, Final, Failed, Passthrough, Stale }
+
+fn playhead_cue_index(cues: &[SubtitleCue], position_sec: f64) -> usize {
+    let ms = (position_sec.max(0.0) * 1000.0) as u64;
+    cues.iter().position(|cue| cue.end_ms >= ms).unwrap_or_else(|| cues.len().saturating_sub(1))
+}
+
+// ponytail: caller must map user-edited cues to Final until the scheduler accepts SubtitleCue.
+fn plan_batches(cues: &[CueState], playhead_idx: usize, batch_size: usize, window: usize) -> Vec<std::ops::Range<usize>> {
+    if cues.is_empty() || batch_size == 0 { return Vec::new(); }
+    let playhead = playhead_idx.min(cues.len() - 1);
+    let lo = playhead.saturating_sub(window);
+    let hi = playhead.saturating_add(window).saturating_add(1).min(cues.len());
+    let eligible = |i: usize| !matches!(cues[i], CueState::Final | CueState::Passthrough);
+    let mut ranges = Vec::new();
+    for segment in [lo..hi, 0..lo, hi..cues.len()] {
+        let mut i = segment.start;
+        while i < segment.end {
+            if !eligible(i) { i += 1; continue; }
+            let start = i;
+            while i < segment.end && i - start < batch_size && eligible(i) { i += 1; }
+            ranges.push(start..i);
+        }
+    }
+    ranges.sort_by_key(|r| {
+        let priority = if r.start < hi && r.end > lo { 0 } else { 1 };
+        let distance = if playhead < r.start { r.start - playhead } else { playhead.saturating_sub(r.end - 1) };
+        (priority, distance, r.start)
+    });
+    ranges
+}
+
+fn ordered_batch_ranges(len: usize, playhead_idx: usize) -> Vec<std::ops::Range<usize>> {
+    if playhead_idx == 0 {
+        return (0..len).step_by(TRANSLATE_BATCH_SIZE).map(|start| start..start.saturating_add(TRANSLATE_BATCH_SIZE).min(len)).collect();
+    }
+    plan_batches(&vec![CueState::Pending; len], playhead_idx, TRANSLATE_BATCH_SIZE, 40)
+}
+
+#[derive(Default)]
+struct Generation(std::sync::atomic::AtomicU64);
+impl Generation {
+    fn bump(&self, from: f64, to: f64) -> u64 {
+        use std::sync::atomic::Ordering;
+        if (to - from).abs() > 60.0 { self.0.fetch_add(1, Ordering::SeqCst) + 1 } else { self.0.load(Ordering::SeqCst) }
+    }
+    fn is_current(&self, generation: u64) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) == generation
+    }
+}
+
+fn within_translation_quota(requests: usize, limit: usize) -> bool { limit == 0 || requests < limit }
+
+fn seek_requires_replan(planned_ms: u64, current_ms: Option<u64>) -> bool {
+    current_ms.is_some_and(|current| planned_ms.abs_diff(current) > 60_000)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubtitleCue {
@@ -17,6 +89,14 @@ pub struct SubtitleCue {
     pub end_ms: u64,
     pub original: String,
     pub translated: String,
+    #[serde(default)]
+    pub state: CueState,
+    #[serde(default)]
+    pub user_edited: bool,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,13 +223,9 @@ pub fn set_cached_ocr_decision(
     } else {
         review.remove("decision");
     }
+    document["rev"] = json!(bundle.rev.checked_add(1).ok_or("Subtitle revision exhausted")?);
     let data = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
-    let temp = path.with_extension(format!("review-{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&temp, &data).map_err(|error| error.to_string())?;
-    if let Err(error) = fs::rename(&temp, &path) {
-        let _ = fs::remove_file(temp);
-        return Err(error.to_string());
-    }
+    atomic_cache_write(&path, &data)?;
     Ok(cache_token(&data))
 }
 
@@ -244,14 +320,13 @@ fn write_applied_cue(
     }
     cue.insert("original".into(), Value::String(text.to_string()));
     cue.insert("translated".into(), Value::String(translated.to_string()));
+    cue.insert("userEdited".into(), Value::Bool(true));
+    cue.insert("state".into(), Value::String("final".into()));
     cue.remove("ocrReview");
+    let rev = document.get("rev").and_then(Value::as_u64).unwrap_or(0).checked_add(1).ok_or("Subtitle revision exhausted")?;
+    document["rev"] = json!(rev);
     let data = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
-    let temp = path.with_extension(format!("review-{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&temp, &data).map_err(|error| error.to_string())?;
-    if let Err(error) = fs::rename(&temp, &path) {
-        let _ = fs::remove_file(temp);
-        return Err(error.to_string());
-    }
+    atomic_cache_write(&path, &data)?;
     Ok(cache_token(&data))
 }
 
@@ -293,6 +368,8 @@ pub fn restore_applied_cue(
     cue.insert("original".into(), Value::String(original.to_string()));
     cue.insert("translated".into(), Value::String(translated.to_string()));
     cue.insert("ocrReview".into(), ocr_review);
+    let revision = document.get("rev").and_then(Value::as_u64).unwrap_or(0).checked_add(1).ok_or("Subtitle revision exhausted")?;
+    document["rev"] = json!(revision);
     let data = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
     atomic_cache_write(&path, &data)?;
     Ok(cache_token(&data))
@@ -567,7 +644,13 @@ pub(crate) fn cache_token(raw: &[u8]) -> String {
 
 pub(crate) fn atomic_cache_write(path: &Path, raw: &[u8]) -> Result<(), String> {
     let temp = path.with_extension(format!("queue-{}.tmp", uuid::Uuid::new_v4()));
-    if let Err(error) = fs::write(&temp, raw) {
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        file.write_all(raw)?;
+        file.sync_all()
+    })();
+    if let Err(error) = write_result {
         let _ = fs::remove_file(&temp);
         return Err(error.to_string());
     }
@@ -941,8 +1024,21 @@ pub fn get_ocr_evidence_image(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CoverageInterval { pub start_ms: u64, pub end_ms: u64 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SubtitleBundle {
     pub video_id: String,
+    #[serde(default)] pub schema_version: u32,
+    #[serde(default)] pub rev: u64,
+    #[serde(default)] pub media_fingerprint: String,
+    #[serde(default)] pub source_fp: String,
+    #[serde(default)] pub config_fp: String,
+    #[serde(default)] pub model_version: String,
+    #[serde(default)] pub prompt_version: String,
+    #[serde(default)] pub coverage: Vec<CoverageInterval>,
+    #[serde(default)] pub raw_coverage: Vec<CoverageInterval>,
     #[serde(default)]
     pub title: String,
     pub target_lang: String,
@@ -968,6 +1064,12 @@ pub struct SubtitleBundle {
     pub cues: Vec<SubtitleCue>,
 }
 
+impl SubtitleBundle {
+    pub fn is_complete(&self) -> bool {
+        !self.partial && !self.cues.is_empty() && self.cues.iter().all(|cue| cue.user_edited || matches!(cue.state, CueState::Final | CueState::Passthrough))
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubtitleSummary {
@@ -987,6 +1089,7 @@ pub struct SubtitleSummary {
     pub size_bytes: u64,
     pub is_old_version: bool,
     pub is_draft: bool,
+    pub complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     pub backup_count: usize,
@@ -1045,6 +1148,10 @@ fn take_source_override(data_dir: &Path, video_id: &str) -> Option<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawCuesCache {
+    #[serde(default)]
+    schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_fingerprint: Option<String>,
     source: String,
     #[serde(default)]
     ocr_engine: Option<String>,
@@ -1066,6 +1173,14 @@ fn load_raw_cache(data_dir: &Path, video_id: &str) -> Option<RawCuesCache> {
     serde_json::from_str(&raw).ok()
 }
 
+fn load_raw_cache_for_media(data_dir: &Path, video_id: &str, fingerprint: &str) -> Option<RawCuesCache> {
+    load_raw_cache(data_dir, video_id).filter(|cache| raw_cache_matches_media(cache, fingerprint))
+}
+
+fn raw_cache_matches_media(cache: &RawCuesCache, fingerprint: &str) -> bool {
+    cache.media_fingerprint.as_deref().is_none_or(|stored| stored == fingerprint)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn save_raw_cache_ext(
     data_dir: &Path,
@@ -1078,12 +1193,15 @@ fn save_raw_cache_ext(
     partial: bool,
     completed_chunks: usize,
     total_chunks: usize,
+    media_fingerprint: Option<&str>,
 ) -> Result<(), String> {
     let path = raw_cache_path(data_dir, video_id);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let cache = RawCuesCache {
+        schema_version: 2,
+        media_fingerprint: media_fingerprint.map(str::to_owned),
         source: source.to_string(),
         ocr_engine,
         hardsub_box,
@@ -1123,6 +1241,8 @@ fn save_raw_cache(
         partial,
         completed_chunks,
         total_chunks,
+        // ponytail: this legacy whisper helper has no media identity; thread it from the extraction session before enabling cache validation.
+        None,
     )
 }
 
@@ -1567,6 +1687,7 @@ async fn transcribe_chunk_cloud(
                 let start_ms = offset_ms + (seg_start * 1000.0) as u64;
                 let end_ms = offset_ms + (seg_end * 1000.0) as u64;
                 cues.push(SubtitleCue {
+                    state: Default::default(), user_edited: false, id: String::new(), version: 0,
                     start_ms,
                     end_ms,
                     original: text,
@@ -1577,6 +1698,7 @@ async fn transcribe_chunk_cloud(
             }
             if cues.is_empty() && !parsed.text.trim().is_empty() {
                 cues.push(SubtitleCue {
+                    state: Default::default(), user_edited: false, id: String::new(), version: 0,
                     start_ms: offset_ms,
                     end_ms: offset_ms + 10_000,
                     original: parsed.text.trim().to_string(),
@@ -1614,7 +1736,7 @@ struct IndexedSubtitleLine {
     t: String,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct TranslationMemory {
     glossary: Vec<(String, String)>,
     cast: BTreeMap<String, String>,
@@ -2158,31 +2280,71 @@ async fn translate_cue_batches<F: Fn(TranslateEvent)>(
     on_event: &F,
     progress: u8,
     total_duration_ms: Option<u64>,
-) -> Result<(), String> {
+    playhead_ms: Option<u64>,
+    requests: &mut usize,
+) -> Result<bool, String> {
     let title_opt = (!title.trim().is_empty()).then_some(title);
-    for (b_idx, batch) in cues.chunks_mut(TRANSLATE_BATCH_SIZE).enumerate() {
-        let prev_context = build_prev_context(translated_all, memory);
+    let playhead_idx = playhead_ms.map(|ms| playhead_cue_index(cues, ms as f64 / 1000.0)).unwrap_or(0);
+    let mut pending: std::collections::VecDeque<_> = ordered_batch_ranges(cues.len(), playhead_idx).into();
+    let mut planned_ms = playhead_ms.unwrap_or(0);
+    let generation = Generation::default();
+    while let Some(range) = pending.pop_front() {
+        if let Some(current) = get_playhead(video_id) {
+            if seek_requires_replan(planned_ms, Some(current)) {
+                generation.bump(planned_ms as f64 / 1000.0, current as f64 / 1000.0);
+                planned_ms = current;
+                let states: Vec<_> = cues.iter().map(|c| if c.user_edited { CueState::Final } else { c.state }).collect();
+                pending = plan_batches(&states, playhead_cue_index(cues, current as f64 / 1000.0), TRANSLATE_BATCH_SIZE, 40).into();
+                continue;
+            }
+        }
+        if !within_translation_quota(*requests, latest_cfg.translate_max_requests_per_video) {
+            eprintln!("[translate] request quota reached for {video_id}; subtitles remain partial");
+            return Ok(true);
+        }
+        *requests += 1;
+        let batch_generation = generation.bump(0.0, 0.0);
+        let batch = &mut cues[range.clone()];
+        let before = batch.to_vec();
+        let mut batch_memory = memory.clone();
+        // ponytail: memory remains global; filter context to preceding cues when per-batch memory is available.
+        let previous: Vec<_> = translated_all.iter().filter(|cue| cue.start_ms < batch[0].start_ms).cloned().collect();
+        let prev_context = build_prev_context(&previous, memory);
         let hint_slice = speaker_hints.map(|all| {
-            let start = b_idx * TRANSLATE_BATCH_SIZE;
-            let end = (start + batch.len()).min(all.len());
-            &all[start.min(all.len())..end]
+            let start = range.start.min(all.len());
+            let end = range.end.min(all.len());
+            &all[start..end]
         });
         translate_batch_exact(
             latest_cfg,
             batch,
             &prev_context,
             title_opt,
-            memory,
+            &mut batch_memory,
             hint_slice,
         )
         .await?;
-        for cue in batch.iter_mut() {
-            if cue.translated.is_empty() {
-                cue.translated = cue.original.clone();
+        if let Some(current) = get_playhead(video_id) {
+            if seek_requires_replan(planned_ms, Some(current)) {
+                generation.bump(planned_ms as f64 / 1000.0, current as f64 / 1000.0);
             }
+        }
+        if !generation.is_current(batch_generation) {
+            batch.clone_from_slice(&before);
+            pending.push_front(range);
+            continue;
+        }
+        *memory = batch_memory;
+        for cue in batch.iter_mut() {
+            if cue.translated.trim().is_empty() {
+                cue.state = CueState::Failed;
+                cue.translated = cue.original.clone();
+            } else { cue.state = CueState::Final; }
             translated_all.push(cue.clone());
         }
+        translated_all.sort_by_key(|cue| cue.start_ms);
         let mut partial_bundle = SubtitleBundle {
+            schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
             ocr_review_history: Vec::new(),
             video_id: video_id.to_string(),
             title: if title.trim().is_empty() {
@@ -2212,7 +2374,7 @@ async fn translate_cue_batches<F: Fn(TranslateEvent)>(
             total_duration_ms,
         ));
     }
-    Ok(())
+    Ok(false)
 }
 
 fn is_skipped_sign_translation(s: &str) -> bool {
@@ -2340,11 +2502,87 @@ pub fn update_cached_subtitle_cast(
             document[field] = serde_json::to_value(value).map_err(|error| error.to_string())?;
         }
     }
+    bundle.rev = bundle.rev.checked_add(1).ok_or("Subtitle revision exhausted")?;
+    document["rev"] = json!(bundle.rev);
     atomic_cache_write(
         &path,
         &serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?,
     )?;
     Ok(bundle)
+}
+
+fn migrate_cache(mut bundle: SubtitleBundle) -> SubtitleBundle {
+    if bundle.schema_version < 2 {
+        for cue in &mut bundle.cues {
+            cue.state = if cue.user_edited { CueState::Final }
+                else if bundle.source.ends_with("-target") { CueState::Passthrough }
+                else if cue.translated.trim().is_empty() || cue.translated.trim() == cue.original.trim() { CueState::Failed }
+                else { CueState::Final };
+        }
+        bundle.schema_version = 2;
+    }
+    refresh_coverage(&mut bundle);
+    bundle
+}
+
+fn media_fingerprint(path: &Path, duration_ms: u64) -> Result<String, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut hash = Sha256::new();
+    hash.update(len.to_le_bytes());
+    hash.update(duration_ms.to_le_bytes());
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
+    hash.update(&buffer[..n]);
+    file.seek(SeekFrom::Start(len.saturating_sub(buffer.len() as u64))).map_err(|e| e.to_string())?;
+    let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
+    hash.update(&buffer[..n]);
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn compute_media_fingerprint(path: Option<&Path>, video_id: &str, duration_ms: u64) -> Result<String, String> {
+    match path {
+        Some(path) => media_fingerprint(path, duration_ms),
+        None => Ok(cache_token(format!("remote|{video_id}|{duration_ms}").as_bytes())),
+    }
+}
+
+fn refresh_coverage(bundle: &mut SubtitleBundle) {
+    let mut coverage: Vec<CoverageInterval> = Vec::new();
+    for (i, cue) in bundle.cues.iter_mut().enumerate() {
+        if cue.id.is_empty() { cue.id = cache_token(format!("{}|{}|{}", cue.start_ms, cue.original.trim(), i).as_bytes()); }
+        if cue.user_edited || matches!(cue.state, CueState::Final | CueState::Tentative | CueState::Passthrough) {
+            if let Some(last) = coverage.last_mut() {
+                if cue.start_ms <= last.end_ms { last.end_ms = last.end_ms.max(cue.end_ms); continue; }
+            }
+            coverage.push(CoverageInterval { start_ms: cue.start_ms, end_ms: cue.end_ms });
+        }
+    }
+    bundle.coverage = coverage;
+    bundle.partial |= bundle.cues.iter().any(|c| !c.user_edited && !matches!(c.state, CueState::Final | CueState::Passthrough));
+}
+
+pub fn coverage_pct(bundle: &SubtitleBundle) -> u8 {
+    if bundle.cues.is_empty() { return 0; }
+    if bundle.is_complete() { return 100; }
+    let start = bundle.cues.iter().map(|c| c.start_ms).min().unwrap();
+    let end = bundle.cues.iter().map(|c| c.end_ms).max().unwrap();
+    if end <= start { return 0; }
+    let mut ranges: Vec<_> = bundle.coverage.iter().filter_map(|c| {
+        let a = c.start_ms.max(start);
+        let b = c.end_ms.min(end);
+        (b > a).then_some((a, b))
+    }).collect();
+    ranges.sort_unstable();
+    let mut covered = 0u64;
+    let mut last = start;
+    for (a, b) in ranges {
+        covered += b.saturating_sub(a.max(last));
+        last = last.max(b);
+    }
+    ((u128::from(covered) * 100) / u128::from(end - start)).min(100) as u8
 }
 
 pub fn load_cached_subtitles(
@@ -2353,16 +2591,95 @@ pub fn load_cached_subtitles(
     target_lang: &str,
 ) -> Option<SubtitleBundle> {
     let raw = fs::read_to_string(cache_path(data_dir, video_id, target_lang)).ok()?;
-    serde_json::from_str(&raw).ok()
+    serde_json::from_str(&raw).ok().map(migrate_cache)
+}
+
+pub fn retry_failed_cues(data_dir: &Path, video_id: &str, target_lang: &str) -> Result<bool, String> {
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|e| e.to_string())?;
+    let Some(mut bundle) = load_cached_subtitles(data_dir, video_id, target_lang) else { return Ok(false); };
+    let ranges = failed_cue_ranges(&bundle.cues);
+    if ranges.is_empty() { return Ok(false); }
+    for range in ranges {
+        for cue in &mut bundle.cues[range] {
+            cue.state = CueState::Pending;
+            cue.version = cue.version.checked_add(1).ok_or("Cue version exhausted")?;
+        }
+    }
+    bundle.partial = true;
+    bundle.rev = bundle.rev.checked_add(1).ok_or("Subtitle revision exhausted")?;
+    refresh_coverage(&mut bundle);
+    let data = serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?;
+    atomic_cache_write(&cache_path(data_dir, video_id, target_lang), &data)?;
+    Ok(true)
+}
+
+pub fn edit_cue(data_dir: &Path, video_id: &str, target_lang: &str, cue_id: &str, expected_rev: u64, translated: &str) -> Result<SubtitleBundle, String> {
+    if translated.trim().is_empty() { return Err("Translation cannot be empty".into()); }
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|e| e.to_string())?;
+    let mut bundle = load_cached_subtitles(data_dir, video_id, target_lang).ok_or("Subtitle cache not found")?;
+    if bundle.rev != expected_rev { return Err("Subtitle cache changed; reload".into()); }
+    let cue = bundle.cues.iter_mut().find(|cue| cue.id == cue_id).ok_or("Cue not found")?;
+    cue.translated = translated.trim().to_string();
+    cue.user_edited = true;
+    cue.state = CueState::Final;
+    cue.version = cue.version.checked_add(1).ok_or("Cue version exhausted")?;
+    let path = cache_path(data_dir, video_id, target_lang);
+    let raw = fs::read(&path).map_err(|e| e.to_string())?;
+    let old: SubtitleBundle = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    if old.schema_version < 2 {
+        let backup = path.with_extension("v1.bak");
+        if !backup.exists() { atomic_cache_write(&backup, &raw)?; }
+    }
+    bundle.rev = bundle.rev.checked_add(1).ok_or("Subtitle revision exhausted")?;
+    refresh_coverage(&mut bundle);
+    let data = serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?;
+    atomic_cache_write(&path, &data)?;
+    Ok(bundle)
 }
 
 fn save_cached_subtitles(data_dir: &Path, bundle: &mut SubtitleBundle) -> Result<(), String> {
     let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|e| e.to_string())?;
+    save_cached_subtitles_locked(data_dir, bundle)
+}
+
+fn save_cached_subtitles_locked(data_dir: &Path, bundle: &mut SubtitleBundle) -> Result<(), String> {
     crate::ocr::evidence::enforce_budget_for_cues(data_dir, &bundle.video_id, &mut bundle.cues);
     let path = cache_path(data_dir, &bundle.video_id, &bundle.target_lang);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    if let Ok(old_raw) = fs::read(&path) {
+        if let Ok(old) = serde_json::from_slice::<SubtitleBundle>(&old_raw) {
+            if old.schema_version < 2 {
+                let backup = path.with_extension("v1.bak");
+                if !backup.exists() { atomic_cache_write(&backup, &old_raw)?; }
+            }
+            bundle.rev = bundle.rev.max(old.rev);
+            let changed_media = !old.media_fingerprint.is_empty() && !bundle.media_fingerprint.is_empty()
+                && old.media_fingerprint != bundle.media_fingerprint;
+            for old_cue in old.cues.iter().filter(|cue| cue.user_edited) {
+                if changed_media {
+                    if let Some(cue) = bundle.cues.iter_mut().find(|cue| cue.start_ms == old_cue.start_ms && cue.end_ms == old_cue.end_ms && cue.original == old_cue.original) {
+                        cue.translated = old_cue.translated.clone();
+                        cue.user_edited = true;
+                        cue.state = old_cue.state.clone();
+                        cue.version = old_cue.version;
+                    }
+                    continue;
+                }
+                if let Some(cue) = bundle.cues.iter_mut().find(|cue| !cue.id.is_empty() && cue.id == old_cue.id) {
+                    *cue = old_cue.clone();
+                } else {
+                    let matches: Vec<_> = bundle.cues.iter().enumerate().filter(|(_, cue)| cue.start_ms == old_cue.start_ms && cue.end_ms == old_cue.end_ms).map(|(index, _)| index).collect();
+                    if matches.len() != 1 { return Err("Cannot safely merge edited cue".into()); }
+                    bundle.cues[matches[0]] = old_cue.clone();
+                }
+            }
+        }
+    }
+    bundle.schema_version = 2;
+    bundle.rev = bundle.rev.checked_add(1).ok_or("Subtitle revision exhausted")?;
+    refresh_coverage(bundle);
     let json = serde_json::to_vec_pretty(bundle).map_err(|e| e.to_string())?;
     atomic_cache_write(&path, &json)
 }
@@ -2452,6 +2769,7 @@ fn parse_vtt_or_srt(content: &str) -> Vec<SubtitleCue> {
             }
         }
         cues.push(SubtitleCue {
+            state: Default::default(), user_edited: false, id: String::new(), version: 0,
             start_ms,
             end_ms: end_ms.max(start_ms + 500),
             original: text,
@@ -3079,7 +3397,7 @@ fn split_pending_cues_from_checkpoint(
     raw_cues: &[SubtitleCue],
     translated_cues: &[SubtitleCue],
 ) -> (Vec<SubtitleCue>, Vec<SubtitleCue>) {
-    let mut done = translated_cues.to_vec();
+    let mut done: Vec<_> = translated_cues.iter().filter(|cue| cue.user_edited || matches!(cue.state, CueState::Final | CueState::Passthrough)).cloned().collect();
     dedupe_checkpoint_cues(&mut done);
     let mut remaining = Vec::new();
     for raw in raw_cues {
@@ -3095,7 +3413,20 @@ fn split_pending_cues_from_checkpoint(
             remaining.push(raw.clone());
         }
     }
+    remaining.sort_by_key(|cue| cue.start_ms);
     (done, remaining)
+}
+
+pub fn failed_cue_ranges(cues: &[SubtitleCue]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < cues.len() {
+        if cues[i].state != CueState::Failed || cues[i].user_edited { i += 1; continue; }
+        let start = i;
+        while i < cues.len() && cues[i].state == CueState::Failed && !cues[i].user_edited { i += 1; }
+        ranges.push(start..i);
+    }
+    ranges
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3175,7 +3506,8 @@ where
     let total_segs = session.segments.len().max(1);
     let engine_name = session.engine_name.clone();
     let hardsub_box = Some(session.locked_roi.hardsub_box);
-    let existing_raw = load_raw_cache(data_dir, video_id)
+    let fingerprint = compute_media_fingerprint(local_media_path, video_id, total_duration_ms.unwrap_or(0))?;
+    let existing_raw = load_raw_cache_for_media(data_dir, video_id, &fingerprint)
         .filter(|r| r.partial && r.source.starts_with("hardsub-ocr"));
     let start_seg_idx = existing_raw
         .as_ref()
@@ -3249,13 +3581,15 @@ where
             match translate_batch_exact(config, batch, &prev_context, title_opt, &mut memory, None).await {
                 Ok(()) => {
                     for cue in batch.iter_mut() {
-                        if cue.translated.is_empty() {
+                        if cue.translated.trim().is_empty() {
+                            cue.state = CueState::Failed;
                             cue.translated = cue.original.clone();
-                        }
+                        } else { cue.state = CueState::Final; }
                         translated_all.push(cue.clone());
                     }
                     dedupe_checkpoint_cues(&mut translated_all);
                     let mut partial_bundle = SubtitleBundle {
+                        schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
                         ocr_review_history: Vec::new(),
                         video_id: video_id.to_string(),
                         title: safe_title.clone(),
@@ -3340,6 +3674,7 @@ where
                     true,
                     seg_idx,
                     total_segs,
+                    Some(&fingerprint),
                 ));
                 on_event(TranslateEvent::track_error(scan_pct, "ocr", &ocr_err, &ocr_err));
                 on_event(TranslateEvent::track_waiting(scan_pct, "translate"));
@@ -3409,6 +3744,7 @@ where
             seg_idx + 1 < total_segs,
             seg_idx + 1,
             total_segs,
+            Some(&fingerprint),
         ));
 
         on_event(TranslateEvent::milestone(
@@ -3433,12 +3769,14 @@ where
         if passthrough_target_hardsub {
             for cue in seg_cues.iter_mut() {
                 cue.translated = cue.original.clone();
+                cue.state = CueState::Passthrough;
                 translated_all.push(cue.clone());
             }
             dedupe_checkpoint_cues(&mut translated_all);
             signs_all.clear();
             let is_final_seg = seg_idx + 1 >= total_segs;
             let mut partial_bundle = SubtitleBundle {
+                schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
                 ocr_review_history: Vec::new(),
                 video_id: video_id.to_string(),
                 title: safe_title.clone(),
@@ -3530,9 +3868,10 @@ where
                 break;
             }
             for cue in batch.iter_mut() {
-                if cue.translated.is_empty() {
+                if cue.translated.trim().is_empty() {
+                    cue.state = CueState::Failed;
                     cue.translated = cue.original.clone();
-                }
+                } else { cue.state = CueState::Final; }
                 translated_all.push(cue.clone());
             }
             dedupe_checkpoint_cues(&mut translated_all);
@@ -3540,6 +3879,7 @@ where
             let is_final_seg_and_batch =
                 seg_idx + 1 >= total_segs && (b_idx + 1) * TRANSLATE_BATCH_SIZE >= seg_cues_len;
             let mut partial_bundle = SubtitleBundle {
+                schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
                 ocr_review_history: Vec::new(),
                 video_id: video_id.to_string(),
                 title: safe_title.clone(),
@@ -3573,6 +3913,7 @@ where
         // Even if a segment had only signs and 0 dialogue cues, persist partial bundle
         if seg_cues.is_empty() && !signs_all.is_empty() {
             let mut partial_bundle = SubtitleBundle {
+                schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
                 ocr_review_history: Vec::new(),
                 video_id: video_id.to_string(),
                 title: safe_title.clone(),
@@ -3630,6 +3971,7 @@ where
             false,
             total_segs,
             total_segs,
+            Some(&fingerprint),
         ));
         return Err(tr_err);
     }
@@ -3730,7 +4072,7 @@ fn select_vtt(dir: &Path, target: &str, video_language: &str) -> Vec<PathBuf> {
 
 fn caption_source(cues: &mut [SubtitleCue], manual: bool, lang: &str, target: &str) -> &'static str {
     if manual && languages_match(lang, target) {
-        for cue in cues { cue.translated = cue.original.clone(); }
+        for cue in cues { cue.translated = cue.original.clone(); cue.state = CueState::Passthrough; }
         "youtube-cc-target"
     } else {
         "youtube-cc"
@@ -4325,6 +4667,8 @@ where
         .map(TranslationMemory::from_bundle)
         .unwrap_or_default();
     let mut translated_all: Vec<SubtitleCue> = existing_partial.map(|b| b.cues).unwrap_or_default();
+    let mut requests = 0usize;
+    let mut quota_exhausted = false;
 
     if existing_raw.is_some() && !raw_all.is_empty() {
         on_event(TranslateEvent::milestone(
@@ -4346,7 +4690,7 @@ where
             "translate",
             "Resuming translation of already transcribed chunk...",
         ));
-        translate_cue_batches(
+        quota_exhausted = translate_cue_batches(
             &mut raw_all[start_idx..],
             &mut translated_all,
             data_dir,
@@ -4358,6 +4702,8 @@ where
             on_event,
             22,
             total_duration_ms,
+            get_playhead(video_id),
+            &mut requests,
         )
         .await?;
     }
@@ -4604,6 +4950,7 @@ where
         if languages_match(whisper_lang, &latest_cfg.target_lang) {
             for cue in chunk_cues.iter_mut() {
                 cue.translated = cue.original.clone();
+                cue.state = CueState::Passthrough;
                 translated_all.push(cue.clone());
             }
             dedupe_checkpoint_cues(&mut translated_all);
@@ -4626,7 +4973,7 @@ where
                     chunk_idx + 1
                 ),
             ));
-            translate_cue_batches(
+            quota_exhausted |= translate_cue_batches(
                 &mut chunk_cues,
                 &mut translated_all,
                 data_dir,
@@ -4638,6 +4985,8 @@ where
                 on_event,
                 tr_pct,
                 total_duration_ms,
+                get_playhead(video_id),
+                &mut requests,
             )
             .await?;
         }
@@ -4646,6 +4995,9 @@ where
     let _ = fs::remove_dir_all(tmp_dir);
     if raw_all.is_empty() {
         return Err("Whisper produced empty subtitles".to_string());
+    }
+    if quota_exhausted {
+        return Err("Translation request quota reached; subtitles remain partial".to_string());
     }
     Ok(ExtractedRawBundle {
         source: "whisper".to_string(),
@@ -5146,6 +5498,10 @@ where
     .await
 }
 
+fn progressive_translation_done(partial: bool, cues: &[SubtitleCue], signs: &[crate::ocr::SignCue]) -> bool {
+    !partial && cues.iter().all(|c| !c.translated.is_empty()) && signs.iter().all(|s| !s.translated.is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn translate_video_subtitles_inner<F>(
     data_dir: &Path,
@@ -5261,6 +5617,8 @@ where
                                 false,
                                 0,
                                 0,
+                                // ponytail: extraction does not return media duration; pass its session fingerprint here once available.
+                                None,
                             ));
                         }
                         (
@@ -5298,10 +5656,12 @@ where
 
     // If extract_raw_cues already translated each chunk progressively, skip re-translating already translated cues
     let latest_cfg = config;
-    let already_done = cues.iter().all(|c| !c.translated.is_empty())
-        && signs.iter().all(|s| !s.translated.is_empty());
+    let existing_partial = load_cached_subtitles(data_dir, video_id, &latest_cfg.target_lang)
+        .filter(|b| b.partial);
+    let already_done = progressive_translation_done(existing_partial.is_some(), &cues, &signs);
     if already_done && (!cues.is_empty() || !signs.is_empty()) {
         let mut bundle = SubtitleBundle {
+            schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
             ocr_review_history: Vec::new(),
             video_id: video_id.to_string(),
             title: title.to_string(),
@@ -5333,8 +5693,6 @@ where
         return Ok(bundle);
     }
 
-    let existing_partial = load_cached_subtitles(data_dir, video_id, &latest_cfg.target_lang)
-        .filter(|b| b.partial);
     if let Some(ref b) = existing_partial {
         extracted_memory = TranslationMemory::from_bundle(b);
         if !b.signs.is_empty() {
@@ -5390,9 +5748,10 @@ where
         )
         .await?;
         for cue in chunk.iter_mut() {
-            if cue.translated.is_empty() {
+            if cue.translated.trim().is_empty() {
+                cue.state = CueState::Failed;
                 cue.translated = cue.original.clone();
-            }
+            } else { cue.state = CueState::Final; }
             translated_all.push(cue.clone());
         }
         dedupe_checkpoint_cues(&mut translated_all);
@@ -5400,6 +5759,7 @@ where
         // Persist progressive partial subtitles after every batch so playback & resume work seamlessly
         let is_last = translated_all.len() >= total_cues;
         let mut partial_bundle = SubtitleBundle {
+            schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
             ocr_review_history: Vec::new(),
             video_id: video_id.to_string(),
             title: title.to_string(),
@@ -5427,6 +5787,7 @@ where
     }
 
     let mut bundle = SubtitleBundle {
+        schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
         ocr_review_history: Vec::new(),
         video_id: video_id.to_string(),
         title: title.to_string(),
@@ -5442,11 +5803,13 @@ where
         signs,
         cues: translated_all,
     };
+    refresh_coverage(&mut bundle);
     if let Err(err) = save_cached_subtitles(data_dir, &mut bundle) {
         eprintln!("[cache] subtitle cache write failed (kept raw cache for resume): {err}");
-    } else {
+    } else if !bundle.partial {
         let _ = fs::remove_file(raw_cache_path(data_dir, video_id));
     }
+    if bundle.partial { return Err("Translation incomplete: cues need retry".to_string()); }
     emit(TranslateEvent::milestone(
         100,
         "complete",
@@ -5528,8 +5891,10 @@ pub fn list_cached_subtitles(data_dir: &Path) -> Vec<SubtitleSummary> {
         let is_draft = mismatch_count + duplicate_count + noise_count > 0;
         let (backup_count, backup_total_bytes, backup_duplicate_count) =
             crate::subtitle_backup::summarize(&backups, &file_name);
+        let complete = migrate_cache(bundle.clone()).is_complete();
         out.push((
             SubtitleSummary {
+                complete,
                 file_name,
                 title: if bundle.title.is_empty() {
                     bundle.video_id.clone()
@@ -5627,6 +5992,7 @@ pub fn prepare_retranslate_from_cache(
         .cues
         .iter()
         .map(|c| SubtitleCue {
+            state: Default::default(), user_edited: false, id: String::new(), version: 0,
             start_ms: c.start_ms,
             end_ms: c.end_ms,
             original: c.original.clone(),
@@ -5657,6 +6023,7 @@ pub fn prepare_retranslate_from_cache(
         false,
         0,
         0,
+        (!bundle.media_fingerprint.is_empty()).then_some(bundle.media_fingerprint.as_str()),
     )?;
     let _ = fs::remove_file(&path);
     Ok((bundle.video_id, bundle.title))
@@ -5874,6 +6241,7 @@ fn duplicate_resolutions(cues: &[SubtitleCue]) -> (Vec<bool>, BTreeMap<usize, (u
 
 pub fn write_srt_file(bundle: &SubtitleBundle, dest: &Path) -> Result<(), String> {
     let normalized = SubtitleBundle {
+        schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
         ocr_review_history: Vec::new(),
         video_id: bundle.video_id.clone(),
         title: bundle.title.clone(),
@@ -6068,6 +6436,320 @@ pub async fn restore_subtitles_from_cloud(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn migrate_legacy_cache_conservatively() {
+        let raw = serde_json::json!({"videoId":"v","targetLang":"vi","source":"youtube-cc","partial":false,"cues":[{"startMs":0,"endMs":500,"original":"hello","translated":"hello"},{"startMs":600,"endMs":900,"original":"bye","translated":"tạm biệt"},{"startMs":1000,"endMs":1400,"original":"same","translated":"same","userEdited":true}]});
+        let b = super::migrate_cache(serde_json::from_value(raw).unwrap());
+        assert_eq!(b.schema_version, 2);
+        assert_eq!(b.cues[0].state, super::CueState::Failed);
+        assert_eq!(b.cues[1].state, super::CueState::Final);
+        assert!(b.cues[2].user_edited);
+        assert!(b.partial);
+        assert_eq!(b.coverage.len(), 2);
+    }
+
+    #[test]
+    fn media_fingerprint_changes_with_content_and_duration() {
+        let dir = std::env::temp_dir().join(format!("ytcs-fp-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&dir, b"fixture one").unwrap();
+        let first = super::media_fingerprint(&dir, 1000).unwrap();
+        assert_ne!(first, super::media_fingerprint(&dir, 2000).unwrap());
+        std::fs::write(&dir, b"fixture two").unwrap();
+        assert_ne!(first, super::media_fingerprint(&dir, 1000).unwrap());
+        std::fs::remove_file(dir).unwrap();
+    }
+
+    #[test]
+    fn edit_cue_checks_revision_and_survives_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("ytcs-edit-{}", uuid::Uuid::new_v4()));
+        let raw = serde_json::json!({"videoId":"v","targetLang":"vi","source":"youtube-cc","partial":true,"cues":[{"startMs":0,"endMs":500,"original":"hello","translated":"hello"}]});
+        let mut bundle = super::migrate_cache(serde_json::from_value(raw).unwrap());
+        super::save_cached_subtitles(&dir, &mut bundle).unwrap();
+        let id = bundle.cues[0].id.clone();
+        let edited = super::edit_cue(&dir, "v", "vi", &id, bundle.rev, "xin chào").unwrap();
+        assert!(edited.partial);
+        assert!(edited.cues[0].user_edited);
+        assert!(super::edit_cue(&dir, "v", "vi", &id, bundle.rev, "stale").is_err());
+        super::save_cached_subtitles(&dir, &mut bundle).unwrap();
+        assert_eq!(bundle.cues[0].translated, "xin chào");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn playhead_store_roundtrip() {
+        super::set_playhead("playhead-store-fixture", 200_000);
+        assert_eq!(super::get_playhead("playhead-store-fixture"), Some(200_000));
+        super::clear_playhead("playhead-store-fixture");
+        assert_eq!(super::get_playhead("playhead-store-fixture"), None);
+    }
+
+    #[test]
+    fn playhead_maps_to_cue_and_clamps() {
+        let cues = vec![super::SubtitleCue { start_ms: 0, end_ms: 999, original: "a".into(), translated: String::new(), state: super::CueState::Pending, user_edited: false, id: String::new(), version: 0, speaker: None, ocr_review: None }, super::SubtitleCue { start_ms: 1000, end_ms: 1999, original: "b".into(), translated: String::new(), state: super::CueState::Pending, user_edited: false, id: String::new(), version: 0, speaker: None, ocr_review: None }];
+        assert_eq!(super::playhead_cue_index(&cues, 1.5), 1);
+        assert_eq!(super::playhead_cue_index(&cues, 0.0), 0);
+        assert_eq!(super::playhead_cue_index(&cues, 10.0), 1);
+        assert_eq!(super::playhead_cue_index(&[], 10.0), 0);
+    }
+
+    #[test]
+    fn ordered_ranges_start_at_playhead_or_preserve_sequential_order() {
+        let ranges = super::ordered_batch_ranges(400, 200);
+        assert!(ranges[0].contains(&200));
+        assert!(ranges.iter().all(|r| r.len() <= super::TRANSLATE_BATCH_SIZE));
+        let mut indexes: Vec<_> = ranges.into_iter().flatten().collect();
+        indexes.sort_unstable();
+        assert_eq!(indexes, (0..400).collect::<Vec<_>>());
+        assert_eq!(super::ordered_batch_ranges(400, 0), vec![0..80, 80..160, 160..240, 240..320, 320..400]);
+    }
+
+    #[test]
+    fn coverage_pct_unions_intervals() {
+        let mut bundle: super::SubtitleBundle = serde_json::from_value(serde_json::json!({"videoId":"test","targetLang":"vi","source":"test","partial":true,"cues":[]})).unwrap();
+        assert_eq!(super::coverage_pct(&bundle), 0);
+        bundle.cues = serde_json::from_value(serde_json::json!([{"startMs":0,"endMs":100,"original":"a","translated":"","state":"pending"}])).unwrap();
+        bundle.coverage = vec![super::CoverageInterval { start_ms: 0, end_ms: 30 }, super::CoverageInterval { start_ms: 20, end_ms: 50 }];
+        assert_eq!(super::coverage_pct(&bundle), 50);
+        bundle.cues[0].state = super::CueState::Final;
+        bundle.partial = false;
+        assert_eq!(super::coverage_pct(&bundle), 100);
+    }
+
+    #[test]
+    fn benchmark_progressive_fixture_600() {
+        use super::{CueState, CoverageInterval};
+        let started = std::time::Instant::now();
+        let mut bundle: super::SubtitleBundle = serde_json::from_value(serde_json::json!({"videoId":"fixture","targetLang":"vi","source":"fixture","partial":true,"cues":[]})).unwrap();
+        bundle.cues = (0..600).map(|i| serde_json::from_value(serde_json::json!({"startMs":i*1000,"endMs":(i+1)*1000,"original":format!("cue {i}"),"translated":"","state":"pending"})).unwrap()).collect();
+        let first = super::ordered_batch_ranges(600, 200);
+        assert!(first[0].contains(&200));
+        let generation = super::Generation::default();
+        let old = generation.bump(0.0, 0.0);
+        let mut previous = 0;
+        let mut requests = 0;
+        let quota = 3;
+        let mut ranges = first.clone();
+        let mut done_before_seek = Vec::new();
+        while !ranges.is_empty() && super::within_translation_quota(requests, quota) {
+            let range = ranges.remove(0);
+            requests += 1;
+            for cue in &mut bundle.cues[range.clone()] { cue.state = CueState::Final; cue.translated = "fixture".into(); }
+            bundle.coverage.push(CoverageInterval { start_ms: range.start as u64 * 1000, end_ms: range.end as u64 * 1000 });
+            let pct = super::coverage_pct(&bundle);
+            assert!(pct >= previous);
+            previous = pct;
+            if requests == 1 {
+                done_before_seek = range.collect();
+                assert!(super::seek_requires_replan(200_000, Some(500_000)));
+                generation.bump(200.0, 500.0);
+                assert!(!generation.is_current(old));
+                let states: Vec<_> = bundle.cues.iter().map(|cue| cue.state).collect();
+                ranges = super::plan_batches(&states, 500, super::TRANSLATE_BATCH_SIZE, 40);
+                assert!(ranges[0].contains(&500));
+            }
+        }
+        assert!(done_before_seek.iter().all(|&i| bundle.cues[i].state == CueState::Final));
+        assert_eq!(requests, quota);
+        assert!(!ranges.is_empty());
+        assert!(bundle.partial && !bundle.is_complete());
+        assert_eq!(bundle.cues.len(), 600);
+        let done = bundle.cues.iter().filter(|c| c.state == CueState::Final).count();
+        eprintln!("fixture_600: first={:?}, seek=500, requests={requests}, translated={done}, coverage={previous}%, partial={}, elapsed_us={}", first[0], bundle.partial, started.elapsed().as_micros());
+    }
+
+    #[test]
+    fn quota_and_seek_decisions() {
+        let count = |used: &mut usize, max: usize, ranges: usize| {
+            let mut sent = 0;
+            while sent < ranges && super::within_translation_quota(*used, max) {
+                *used += 1;
+                sent += 1;
+            }
+            (sent, sent < ranges)
+        };
+        let mut unlimited = 0;
+        assert_eq!(count(&mut unlimited, 0, 10), (10, false));
+        let mut budget = 0;
+        assert_eq!(count(&mut budget, 3, 5), (3, true));
+        let mut shared = 0;
+        assert_eq!(count(&mut shared, 3, 2), (2, false));
+        assert_eq!(count(&mut shared, 3, 4), (1, true));
+        assert_eq!(shared, 3);
+        assert!(!super::seek_requires_replan(0, None));
+        assert!(!super::seek_requires_replan(0, Some(60_000)));
+        assert!(super::seek_requires_replan(0, Some(60_001)));
+        let generation = super::Generation::default();
+        let before = generation.bump(0.0, 0.0);
+        if super::seek_requires_replan(0, Some(60_001)) { generation.bump(0.0, 60.001); }
+        assert!(!generation.is_current(before));
+    }
+
+    #[test]
+    fn progressive_done_respects_partial_cache() {
+        let mut cues: Vec<super::SubtitleCue> = serde_json::from_value(serde_json::json!([
+            {"startMs":0,"endMs":1000,"original":"a","translated":"A","state":"final"},
+            {"startMs":1000,"endMs":2000,"original":"b","translated":"B","state":"pending"}
+        ])).unwrap();
+        assert!(!super::progressive_translation_done(true, &cues, &[]));
+        cues[1].state = super::CueState::Final;
+        assert!(super::progressive_translation_done(false, &cues, &[]));
+        cues[1].user_edited = true;
+        assert!(super::progressive_translation_done(false, &cues, &[]));
+    }
+
+    #[test]
+    fn resume_preserves_final_and_user_edits() {
+        use super::CueState::*;
+        let states = [Final, Final, Final, Failed, Failed, Pending, Pending, Pending, Pending, Pending];
+        let raw: Vec<super::SubtitleCue> = states.iter().enumerate().map(|(i, _)| serde_json::from_value(serde_json::json!({"startMs":i*2000,"endMs":i*2000+1000,"original":format!("cue {i}"),"translated":""})).unwrap()).collect();
+        let mut checkpoint = raw.clone();
+        for (cue, state) in checkpoint.iter_mut().zip(states) { cue.state = state; }
+        checkpoint[5].user_edited = true;
+        let (done, pending) = super::split_pending_cues_from_checkpoint(&raw, &checkpoint);
+        assert_eq!(done.len(), 4);
+        assert_eq!(pending.iter().map(|c| c.start_ms).collect::<Vec<_>>(), vec![6000, 8000, 12000, 14000, 16000, 18000]);
+        assert_eq!(super::failed_cue_ranges(&checkpoint), vec![3..5]);
+    }
+
+    #[test]
+    fn batch_plan_prioritizes_playhead_without_duplicates() {
+        use super::CueState::*;
+        let cues = [Pending, Final, Pending, Pending, Pending, Pending, Pending, Passthrough, Pending];
+        let batches = super::plan_batches(&cues, 4, 2, 2);
+        assert_eq!(batches, vec![4..6, 2..4, 6..7, 0..1, 8..9]);
+        let indexes: Vec<_> = batches.into_iter().flatten().collect();
+        assert_eq!(indexes.len(), 7);
+        let mut sorted = indexes.clone(); sorted.sort_unstable(); sorted.dedup();
+        assert_eq!(sorted.len(), indexes.len());
+        assert!(super::plan_batches(&cues, 0, 0, 2).is_empty());
+        let generation = super::Generation::default();
+        let initial = generation.bump(0.0, 60.0);
+        assert!(generation.is_current(initial));
+        let next = generation.bump(0.0, 60.1);
+        assert!(!generation.is_current(initial));
+        assert!(generation.is_current(next));
+        assert!(super::within_translation_quota(999, 0));
+        assert!(super::within_translation_quota(1, 2));
+        assert!(!super::within_translation_quota(2, 2));
+        assert_eq!(crate::config::AppConfig::default().translate_max_requests_per_video, 0);
+    }
+
+    #[test]
+    fn raw_writer_reader_rejects_changed_media() {
+        let dir = std::env::temp_dir().join(format!("ytcs-raw-fp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("media");
+        std::fs::write(&media, b"A").unwrap();
+        let a = super::compute_media_fingerprint(Some(&media), "v", 1000).unwrap();
+        let cue: super::SubtitleCue = serde_json::from_value(serde_json::json!({"startMs":0,"endMs":100,"original":"old","translated":"old"})).unwrap();
+        super::save_raw_cache_ext(&dir, "v", "hardsub-ocr", None, None, &[], &[cue], true, 1, 2, Some(&a)).unwrap();
+        assert_eq!(super::load_raw_cache_for_media(&dir, "v", &a).unwrap().cues.len(), 1);
+        std::fs::write(&media, b"B").unwrap();
+        let b = super::compute_media_fingerprint(Some(&media), "v", 1000).unwrap();
+        assert!(super::load_raw_cache_for_media(&dir, "v", &b).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_raw_cache_gets_fingerprint_when_rewritten() {
+        let dir = std::env::temp_dir().join(format!("ytcs-legacy-fp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("subtitles")).unwrap();
+        std::fs::write(super::raw_cache_path(&dir, "v"), br#"{"source":"hardsub-ocr","cues":[]}"#).unwrap();
+        let legacy = super::load_raw_cache_for_media(&dir, "v", "B").unwrap();
+        assert!(legacy.media_fingerprint.is_none());
+        super::save_raw_cache_ext(&dir, "v", &legacy.source, None, None, &[], &legacy.cues, false, 0, 0, Some("B")).unwrap();
+        let updated = super::load_raw_cache_for_media(&dir, "v", "B").unwrap();
+        assert_eq!(updated.schema_version, 2);
+        assert_eq!(updated.media_fingerprint.as_deref(), Some("B"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn raw_cache_fingerprint_accepts_legacy_and_rejects_mismatch() {
+        let mut raw: super::RawCuesCache = serde_json::from_value(serde_json::json!({"source":"hardsub-ocr", "cues":[]})).unwrap();
+        assert!(super::raw_cache_matches_media(&raw, "B"));
+        raw.media_fingerprint = Some("A".into());
+        assert!(!super::raw_cache_matches_media(&raw, "B"));
+        assert!(super::raw_cache_matches_media(&raw, "A"));
+    }
+
+    #[test]
+    fn compute_media_fingerprint_distinguishes_sources() {
+        let dir = std::env::temp_dir().join(format!("ytcs-media-fp-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&dir, b"one").unwrap();
+        let first = super::compute_media_fingerprint(Some(&dir), "v", 1000).unwrap();
+        std::fs::write(&dir, b"two").unwrap();
+        assert_ne!(first, super::compute_media_fingerprint(Some(&dir), "v", 1000).unwrap());
+        assert_ne!(super::compute_media_fingerprint(None, "v", 1000).unwrap(), super::compute_media_fingerprint(None, "v", 2000).unwrap());
+        assert_ne!(super::compute_media_fingerprint(None, "v", 1000).unwrap(), super::compute_media_fingerprint(None, "other", 1000).unwrap());
+        std::fs::remove_file(dir).unwrap();
+    }
+
+    #[test]
+    fn changed_fingerprint_preserves_only_matching_user_edits() {
+        let dir = std::env::temp_dir().join(format!("ytcs-fingerprint-{}", uuid::Uuid::new_v4()));
+        let raw = serde_json::json!({"videoId":"v","targetLang":"vi","source":"youtube-cc","partial":true,"mediaFingerprint":"old","cues":[{"startMs":0,"endMs":500,"original":"hello","translated":"sửa tay","userEdited":true}, {"startMs":500,"endMs":900,"original":"old","translated":"cũ","userEdited":true}]});
+        let mut old: super::SubtitleBundle = serde_json::from_value(raw).unwrap();
+        super::save_cached_subtitles(&dir, &mut old).unwrap();
+        let mut new = old.clone();
+        new.media_fingerprint = "new".into();
+        for cue in &mut new.cues { cue.user_edited = false; cue.translated = "mới".into(); }
+        new.cues[1].original = "different".into();
+        super::save_cached_subtitles(&dir, &mut new).unwrap();
+        assert_eq!(new.cues[0].translated, "sửa tay");
+        assert!(new.cues[0].user_edited);
+        assert_eq!(new.cues[1].translated, "mới");
+        assert!(!new.cues[1].user_edited);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cache_checkpoint_keeps_user_edits() {
+        let dir = std::env::temp_dir().join(format!("ytcs-v2-{}", uuid::Uuid::new_v4()));
+        let raw = serde_json::json!({"videoId":"v","targetLang":"vi","source":"youtube-cc","partial":true,"cues":[{"startMs":0,"endMs":500,"original":"hello","translated":"sửa tay","userEdited":true}]});
+        let mut old: super::SubtitleBundle = serde_json::from_value(raw).unwrap();
+        old.cues[0].state = super::CueState::Final;
+        super::save_cached_subtitles(&dir, &mut old).unwrap();
+        let mut new = old.clone();
+        new.cues[0].user_edited = false;
+        new.cues[0].translated = "máy".into();
+        super::save_cached_subtitles(&dir, &mut new).unwrap();
+        let loaded = super::load_cached_subtitles(&dir, "v", "vi").unwrap();
+        assert_eq!(loaded.cues[0].translated, "sửa tay");
+        assert!(loaded.cues[0].user_edited);
+        assert!(loaded.partial);
+        assert_eq!(loaded.rev, 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cast_update_advances_cache_revision() {
+        let dir = std::env::temp_dir().join(format!("ytcs-cast-{}", uuid::Uuid::new_v4()));
+        let raw = serde_json::json!({"videoId":"v","targetLang":"vi","source":"youtube-cc","partial":true,"cues":[{"startMs":0,"endMs":500,"original":"hello","translated":"hello"}]});
+        let mut bundle = super::migrate_cache(serde_json::from_value(raw).unwrap());
+        super::save_cached_subtitles(&dir, &mut bundle).unwrap();
+        let updated = super::update_cached_subtitle_cast(&dir, "v", "vi", Some(std::collections::BTreeMap::from([("A".into(), "B".into())])), None).unwrap();
+        assert_eq!(updated.rev, bundle.rev + 1);
+        assert_eq!(super::load_cached_subtitles(&dir, "v", "vi").unwrap().rev, updated.rev);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_cache_write_replaces_and_cleans_up_on_failure() {
+        let dir = std::env::temp_dir().join(format!("ytcs-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("cache.json");
+        std::fs::write(&path, b"old").unwrap();
+        super::atomic_cache_write(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let target_dir = dir.join("target");
+        std::fs::create_dir(&target_dir).unwrap();
+        assert!(super::atomic_cache_write(&target_dir, b"bad").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn manual_subtitle_languages_and_track_priority() {
         use super::{select_vtt, subtitle_languages};
@@ -6872,6 +7554,7 @@ esac
     fn ocr_review_duplicate_decisions_resolve_on_export() {
         use crate::ocr::suggestion::{Suggestion, SuggestionKind};
         let cue = |start, end, kind, decision| SubtitleCue {
+            state: Default::default(), user_edited: false, id: String::new(), version: 0,
             start_ms: start,
             end_ms: end,
             original: "同一句".into(),
@@ -6890,6 +7573,7 @@ esac
             }),
         };
         let bundle_with = |decision| SubtitleBundle {
+            schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
             ocr_review_history: Vec::new(),
             video_id: "test".into(),
             title: String::new(),
@@ -6971,6 +7655,7 @@ esac
 
     fn mk_cue(start_ms: u64, end_ms: u64, original: &str) -> SubtitleCue {
         SubtitleCue {
+            state: Default::default(), user_edited: false, id: String::new(), version: 0,
             start_ms,
             end_ms,
             original: original.to_string(),
@@ -7101,6 +7786,7 @@ esac
         mem.merge(g, Some("Bàn việc ở viện dưỡng lão".to_string()));
 
         let bundle = SubtitleBundle {
+            schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
             ocr_review_history: Vec::new(),
             video_id: "vid1".to_string(),
             title: "Title".to_string(),
@@ -7189,6 +7875,7 @@ esac
     #[test]
     fn test_normalize_cues_for_mov_text_invariants() {
         let mk_tr = |s: u64, e: u64, tr: &str| SubtitleCue {
+            state: Default::default(), user_edited: false, id: String::new(), version: 0,
             start_ms: s,
             end_ms: e,
             original: tr.to_string(),
@@ -7532,6 +8219,7 @@ mod version_label_tests {
     #[test]
     fn b5c_checkpoint_retry_no_duplicate_or_lost_cues() {
         let cue = |start_ms, end_ms, orig: &str, tr: &str| SubtitleCue {
+            state: Default::default(), user_edited: false, id: String::new(), version: 0,
             start_ms,
             end_ms,
             original: orig.to_string(),
@@ -7546,11 +8234,13 @@ mod version_label_tests {
             cue(9500, 11000, "Fourth line", ""),
         ];
         // Simulate partial checkpoint containing cues 1 & 2 (with a duplicate of cue 1).
-        let partial_translated = vec![
+        let mut partial_translated = vec![
             cue(1000, 3000, "First line", "Dòng đầu"),
             cue(1000, 3000, "First line", ""),
             cue(3500, 6000, "Second line", "Dòng hai"),
         ];
+        partial_translated[0].state = CueState::Final;
+        partial_translated[2].state = CueState::Final;
 
         let (mut done, pending) = split_pending_cues_from_checkpoint(&raw_cues, &partial_translated);
         assert_eq!(done.len(), 2, "duplicate cue must be collapsed");

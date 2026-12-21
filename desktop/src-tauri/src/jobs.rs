@@ -3330,6 +3330,7 @@ struct InnerState {
     cancels: HashMap<String, oneshot::Sender<()>>,
     translation_queue: HashMap<String, (AppConfig, String, bool)>,
     running_jobs: HashSet<String>,
+    subtitle_focus: HashMap<String, (std::time::Instant, f64)>,
     saved_ids: HashSet<String>,
     saved_files: HashMap<String, CloudFileInfo>,
     subtitled_ids: Option<HashSet<String>>,
@@ -3360,6 +3361,43 @@ pub struct JobManager {
 }
 
 impl JobManager {
+    #[cfg(test)]
+    pub(crate) async fn test_set_translation_running(&self, video_id: &str) {
+        let mut state = self.inner.lock().await;
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "id":"fixture-job", "kind":"translate", "url":"", "videoId":video_id,
+            "title":"fixture", "channelName":"", "timestamp":0, "quality":"", "remote":"",
+            "status":"running", "progress":0, "stageText":"", "fileName":null,
+            "error":null, "createdAt":"", "updatedAt":""
+        })).unwrap();
+        state.running_jobs.insert(job.id.clone());
+        state.jobs.push(job);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_focus_position(&self, video_id: &str) -> Option<f64> {
+        self.inner.lock().await.subtitle_focus.get(video_id).map(|(_, position)| *position)
+    }
+
+    pub async fn focus_translation(&self, video_id: &str, position_sec: f64) -> Result<bool, ()> {
+        let mut state = self.inner.lock().await;
+        if !state.jobs.iter().any(|job| job.kind == "translate" && job.video_id.as_deref() == Some(video_id) && state.running_jobs.contains(&job.id)) { return Ok(false); }
+        let now = std::time::Instant::now();
+        if state.subtitle_focus.get(video_id).is_some_and(|(last, _)| now.duration_since(*last) < std::time::Duration::from_secs(1)) { return Err(()); }
+        state.subtitle_focus.insert(video_id.to_string(), (now, position_sec));
+        crate::translate::set_playhead(video_id, (position_sec * 1000.0) as u64);
+        Ok(true)
+    }
+
+    pub(crate) async fn translation_focus(&self, video_id: &str) -> Option<f64> {
+        self.inner.lock().await.subtitle_focus.get(video_id).map(|(_, position)| *position)
+    }
+
+    pub async fn translation_running(&self, video_id: &str) -> bool {
+        let state = self.inner.lock().await;
+        state.jobs.iter().any(|job| job.kind == "translate" && job.video_id.as_deref() == Some(video_id) && state.running_jobs.contains(&job.id))
+    }
+
     pub fn new(data_dir: PathBuf, bin_dir: PathBuf) -> Arc<Self> {
         let jobs = Self::load_history(&data_dir);
         let cache = Self::load_saved_cache(&data_dir);
@@ -3375,6 +3413,7 @@ impl JobManager {
                 cancels: HashMap::new(),
                 translation_queue: HashMap::new(),
                 running_jobs: HashSet::new(),
+                subtitle_focus: HashMap::new(),
                 saved_ids: cache.ids.into_iter().collect(),
                 saved_files: cache.files,
                 subtitled_ids: None,
@@ -3840,6 +3879,11 @@ impl JobManager {
             }
 
             match res {
+                Ok(bundle) if !bundle.is_complete() => {
+                    let error = "Translation incomplete: subtitles still partial".to_string();
+                    mgr.mark_translation_track_error_if_unset(&job_id, &error).await;
+                    mgr.update_job(&job_id, Some("error"), None, Some(JobStage::Code("failed")), None, Some(error)).await;
+                }
                 Ok(bundle) => {
                     {
                         let mut state = mgr.inner.lock().await;
@@ -3899,6 +3943,10 @@ impl JobManager {
                 let mut state = mgr.inner.lock().await;
                 state.cancels.remove(&job_id);
                 state.running_jobs.remove(&job_id);
+                if let Some(video_id) = state.jobs.iter().find(|job| job.id == job_id).and_then(|job| job.video_id.clone()) {
+                    state.subtitle_focus.remove(&video_id);
+                    crate::translate::clear_playhead(&video_id);
+                }
             }
             mgr.pump().await;
         });
@@ -4543,7 +4591,7 @@ impl JobManager {
             let cached_bundle = video_id
                 .as_deref()
                 .and_then(|vid| load_cached_subtitles(&self.data_dir, vid, &config.target_lang))
-                .filter(|b| !b.partial && !b.cues.is_empty());
+                .filter(|b| b.is_complete());
             if let Some(bundle) = cached_bundle {
                 self.update_job(&job.id, None, Some(99), Some(JobStage::Code("embedding_subs")), None, None).await;
                 let mux_res = write_and_mux_bundle(ffmpeg.as_deref(), job_dir, &file_path, &bundle).await;
@@ -5275,6 +5323,7 @@ mod library_tests {
 
     fn sub(video_id: &str, title: &str) -> SubtitleSummary {
         SubtitleSummary {
+            complete: true,
             file_name: format!("{video_id}_vi.json"),
             video_id: video_id.to_string(),
             title: title.to_string(),

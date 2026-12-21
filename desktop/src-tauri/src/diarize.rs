@@ -786,6 +786,7 @@ mod tests {
         };
         let cues = vec![
             SubtitleCue {
+                state: Default::default(), user_edited: false, id: String::new(), version: 0,
                 start_ms: 0,
                 end_ms: 360,
                 original: "short".into(),
@@ -794,6 +795,7 @@ mod tests {
                 ocr_review: None,
             },
             SubtitleCue {
+                state: Default::default(), user_edited: false, id: String::new(), version: 0,
                 start_ms: 1600,
                 end_ms: 4500,
                 original: "world".into(),
@@ -804,6 +806,7 @@ mod tests {
         ];
         let cues_2 = vec![
             SubtitleCue {
+                state: Default::default(), user_edited: false, id: String::new(), version: 0,
                 start_ms: 5000,
                 end_ms: 5360,
                 original: "short".into(),
@@ -812,6 +815,7 @@ mod tests {
                 ocr_review: None,
             },
             SubtitleCue {
+                state: Default::default(), user_edited: false, id: String::new(), version: 0,
                 start_ms: 6600,
                 end_ms: 9500,
                 original: "world".into(),

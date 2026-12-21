@@ -446,6 +446,7 @@ mod tests {
             evidence: None,
         };
         SubtitleCue {
+            state: Default::default(), user_edited: false, id: String::new(), version: 0,
             start_ms,
             end_ms,
             original: original.to_string(),

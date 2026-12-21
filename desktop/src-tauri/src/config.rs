@@ -149,6 +149,8 @@ impl Default for PlayerPrefs {
 pub struct AppConfig {
     #[serde(default)]
     pub config_version: u32,
+    #[serde(default)]
+    pub translate_max_requests_per_video: usize,
     pub port: u16,
     pub host: String,
     pub rclone_remote: String,
@@ -314,6 +316,7 @@ impl Default for AppConfig {
             .to_string();
         Self {
             config_version: 2,
+            translate_max_requests_per_video: 0,
             port: 4873,
             host: "127.0.0.1".to_string(),
             rclone_remote: "gdrive:YouTube Saved".to_string(),

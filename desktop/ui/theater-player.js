@@ -157,6 +157,7 @@ const TheaterPlayer = (() => {
     let customQueueTitle = null;
     let librarySnapshot = [];
     let subBundle = null;
+    let subtitlePoll = null;
     let subLoading = false;
     let subMode = 'bilingual';
     let lastActiveSubMode = 'bilingual';
@@ -462,6 +463,8 @@ const TheaterPlayer = (() => {
     };
 
     const teardownMedia = () => {
+      subtitlePoll?.stop();
+      subtitlePoll = null;
       mediaLoadSeq += 1;
       clearTimeout(seekTimer);
       pendingSeekTarget = null;
@@ -648,8 +651,14 @@ const TheaterPlayer = (() => {
         box.classList.add('hidden');
         return;
       }
-      const vi = cue.translated || '';
       const orig = cue.original || '';
+      if (['pending', 'failed'].includes(cue.state) && !cue.userEdited) {
+        const html = `<div class="sub-line-orig" style="opacity:.6;font-size:${fontSize}px;">${escapeHtml(orig)}</div><div class="sub-line-orig" style="font-size:11px;">${cue.state === 'failed' ? 'dịch lỗi' : 'chưa dịch'}</div>`;
+        if (box.innerHTML !== html) box.innerHTML = html;
+        box.classList.remove('hidden');
+        return;
+      }
+      const vi = cue.translated || '';
       let html = '';
       if ((subMode === 'bilingual' || subMode === 'translated') && vi) {
         html += `<div class="sub-line-vi" style="font-size:${fontSize}px;">${escapeHtml(vi)}</div>`;
@@ -661,7 +670,7 @@ const TheaterPlayer = (() => {
         box.classList.add('hidden');
         return;
       }
-      box.innerHTML = html;
+      if (box.innerHTML !== html) box.innerHTML = html;
       box.classList.remove('hidden');
     };
 
@@ -799,9 +808,13 @@ const TheaterPlayer = (() => {
       if (!currentItem) return;
       const cues = subBundle?.cues || [];
       const q = cueSearchQuery.trim().toLowerCase();
+      const nowMs = (container.querySelector('#tpVideo')?.currentTime || 0) * 1000;
+      const activeIndex = Math.max(0, findActiveCueIndex(cues, nowMs));
+      const start = Math.max(0, activeIndex - 20);
       const filteredCues = cues
         .map((c, idx) => ({ c, idx }))
-        .filter(({ c }) => {
+        .filter(({ c, idx }) => {
+          if (!q && subBundle?.partial) return idx >= start && idx < start + 40;
           if (!q) return true;
           return String(c.translated || '').toLowerCase().includes(q)
             || String(c.original || '').toLowerCase().includes(q)
@@ -936,6 +949,13 @@ const TheaterPlayer = (() => {
 
         <div class="theater-layout">
           <div class="theater-main">
+            <div id="tpSubtitleStatus" class="tp-subtitle-status" hidden>
+              <span class="chip" role="status" aria-live="polite"><i></i><span class="lbl">Đang chuẩn bị phụ đề…</span></span>
+              <div class="seek" role="progressbar" aria-label="Phụ đề đã dịch" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="seg done"></div></div>
+              <span class="meta">Coverage 0%</span>
+              <div class="tp-subtitle-actions"><button type="button" aria-label="Thử lại các dòng lỗi" data-sub-retry hidden>Thử lại</button>
+              <button type="button" aria-label="Tiếp tục dịch phụ đề" data-sub-resume hidden>Tiếp tục dịch</button></div>
+            </div>
             <div class="tp-stage" id="tpStage">
               <video id="tpVideo" src="${escapeHtml(streamUrl)}" poster="${escapeHtml(thumbUrl)}" playsinline preload="metadata"></video>
               <div id="tpLoadingOverlay" class="tp-loading${isStagedPaused ? ' hidden' : ''}" role="status" aria-live="polite">
@@ -1156,6 +1176,8 @@ const TheaterPlayer = (() => {
           syncTransportUi(v);
         };
         v.onseeking = () => {
+          subtitlePoll?.focus();
+          updateDynamicPanels();
           stopDub(true);
           syncTransportUi(v);
         };
@@ -1488,6 +1510,11 @@ const TheaterPlayer = (() => {
         if (e.detail !== 2) videoClickTimer = setTimeout(() => togglePlayback(e.target, true), 220);
         return;
       }
+      if (e.target.closest('[data-sub-retry], [data-sub-resume]')) {
+        const id = currentItem?.videoId;
+        if (id) fetch(`${getServerBase()}/retry`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ video_id: id }) }).catch(() => {});
+        return;
+      }
       if (e.target.closest('[data-tp-mini-expand]')) { onExpandMini?.(); return; }
       if (e.target.closest('[data-tp-mini-close]')) {
         setStagedPaused(true);
@@ -1782,6 +1809,25 @@ const TheaterPlayer = (() => {
         ]);
         if (loadSeq !== mediaLoadSeq || currentItem?.videoId !== item.videoId) return;
         subBundle = subRes;
+        if (subRes?.partial && typeof SubtitleSource !== 'undefined' && typeof SubtitleMerge !== 'undefined') {
+          subtitlePoll = SubtitleSource.pollSubtitles({
+            base, videoId: item.videoId, initial: subRes, merge: SubtitleMerge.applyBundle,
+            position: () => container.querySelector('#tpVideo')?.currentTime || 0,
+            onStatus: (status) => {
+              if (loadSeq !== mediaLoadSeq || currentItem?.videoId !== item.videoId) return;
+              const root = container.querySelector('#tpSubtitleStatus');
+              if (root && typeof SubtitleStatus !== 'undefined') { root.hidden = false; SubtitleStatus.render(root, status); }
+            },
+            onBundle: (next) => {
+              if (loadSeq !== mediaLoadSeq || currentItem?.videoId !== item.videoId) return;
+              const body = container.querySelector('#tpDrawerBody');
+              const scrollTop = body?.scrollTop;
+              subBundle = next;
+              updateDynamicPanels();
+              if (body && scrollTop != null) body.scrollTop = scrollTop;
+            },
+          });
+        }
         subLoading = false;
         const pill = container.querySelector('#tpSourcePill');
         if (infoRes?.source && pill) {

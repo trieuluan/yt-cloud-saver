@@ -390,6 +390,7 @@ pub fn merge_roi_frames_into_cues_for_target(
             if let Some(fin) = cur.take() {
                 if fin.frame_count >= 2 || fin.best_conf >= 0.74 {
                     cues.push(SubtitleCue {
+                        state: Default::default(), user_edited: false, id: String::new(), version: 0,
                         start_ms: fin.start_ms,
                         end_ms: fin.end_ms,
                         original: fin.best_text,
@@ -426,6 +427,7 @@ pub fn merge_roi_frames_into_cues_for_target(
             let finished = cur.take().unwrap();
             if finished.frame_count >= 2 || finished.best_conf >= 0.74 {
                 cues.push(SubtitleCue {
+                    state: Default::default(), user_edited: false, id: String::new(), version: 0,
                     start_ms: finished.start_ms,
                     end_ms: finished.end_ms.min(ts_ms),
                     original: finished.best_text,
@@ -449,6 +451,7 @@ pub fn merge_roi_frames_into_cues_for_target(
     if let Some(fin) = cur {
         if fin.frame_count >= 2 || fin.best_conf >= 0.74 {
             cues.push(SubtitleCue {
+                state: Default::default(), user_edited: false, id: String::new(), version: 0,
                 start_ms: fin.start_ms,
                 end_ms: fin.end_ms,
                 original: fin.best_text,
@@ -1377,6 +1380,7 @@ mod tests {
     fn ocr_review_roi_preserves_original_and_short_cue() {
         let mut cues = merge_roi_frames_into_cues(&[], 250);
         cues.push(SubtitleCue {
+            state: Default::default(), user_edited: false, id: String::new(), version: 0,
             start_ms: 0,
             end_ms: 500,
             original: "没生气".into(),
@@ -1405,6 +1409,7 @@ mod tests {
     fn ocr_review_roi_preserves_background_and_sign_suggestions() {
         let mut cues = vec![
             SubtitleCue {
+                state: Default::default(), user_edited: false, id: String::new(), version: 0,
                 start_ms: 0,
                 end_ms: 250,
                 original: "Sate Day".into(),
@@ -1413,6 +1418,7 @@ mod tests {
                 ocr_review: None,
             },
             SubtitleCue {
+                state: Default::default(), user_edited: false, id: String::new(), version: 0,
                 start_ms: 500,
                 end_ms: 750,
                 original: "测试文字".into(),
@@ -1458,6 +1464,7 @@ mod tests {
     fn ocr_review_marks_adjacent_duplicate_cue_at_1000ms_gap() {
         let mut cues = vec![
             SubtitleCue {
+                state: Default::default(), user_edited: false, id: String::new(), version: 0,
                 start_ms: 0,
                 end_ms: 500,
                 original: "不见不散".into(),
@@ -1466,6 +1473,7 @@ mod tests {
                 ocr_review: None,
             },
             SubtitleCue {
+                state: Default::default(), user_edited: false, id: String::new(), version: 0,
                 start_ms: 1500,
                 end_ms: 2000,
                 original: "不见不散".into(),
@@ -1474,6 +1482,7 @@ mod tests {
                 ocr_review: None,
             },
             SubtitleCue {
+                state: Default::default(), user_edited: false, id: String::new(), version: 0,
                 start_ms: 3001,
                 end_ms: 3501,
                 original: "不见不散".into(),
@@ -1526,6 +1535,7 @@ mod tests {
     fn ocr_review_ignores_adjacent_cues_with_different_text() {
         let mut cues = vec![
             SubtitleCue {
+                state: Default::default(), user_edited: false, id: String::new(), version: 0,
                 start_ms: 0,
                 end_ms: 500,
                 original: "不见不散".into(),
@@ -1534,6 +1544,7 @@ mod tests {
                 ocr_review: None,
             },
             SubtitleCue {
+                state: Default::default(), user_edited: false, id: String::new(), version: 0,
                 start_ms: 600,
                 end_ms: 1100,
                 original: "让项目组明天对接".into(),
@@ -1542,6 +1553,7 @@ mod tests {
                 ocr_review: None,
             },
             SubtitleCue {
+                state: Default::default(), user_edited: false, id: String::new(), version: 0,
                 start_ms: 1200,
                 end_ms: 1700,
                 original: "你刚才不是说她不在乎物质吗".into(),

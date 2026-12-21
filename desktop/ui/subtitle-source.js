@@ -168,7 +168,41 @@ const SubtitleSource = (() => {
     return `<span class="${cls}" tabindex="0" data-tooltip="${escapeHtml(tooltipMain)}" data-tooltip-sub="${escapeHtml(tooltipSub)}"><span class="sub-source-icon" aria-hidden="true">${iconSvg}</span><span class="sub-source-label">${escapeHtml(meta.label)}</span>${engineHtml}</span>`;
   };
 
+  function pollSubtitles({ base, videoId, initial, fetchFn = fetch, merge, onBundle, onStatus = () => {}, position, setTimer = setTimeout, clearTimer = clearTimeout }) {
+    let current = initial, stopped = false, timer, lastFocus = 0;
+    const endpoint = `${base}/subtitles/${encodeURIComponent(videoId)}`;
+    async function focus() {
+      try { await fetchFn(`${endpoint}/focus`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ video_id: videoId, position_sec: Math.max(0, Number(position()) || 0) }) }); } catch {}
+    }
+    async function tick() {
+      if (stopped) return;
+      try {
+        const response = await fetchFn(`${endpoint}/status`);
+        if (response.ok) {
+          const status = await response.json();
+          if (stopped) return;
+          onStatus(status);
+          if (status.version !== current?.rev) {
+            const data = await fetchFn(`${endpoint}?since=${encodeURIComponent(current?.rev ?? '')}`);
+            if (data.ok) {
+              const next = await data.json();
+              if (stopped) return;
+              const merged = merge(current, next);
+              if (merged !== current) { current = merged; onBundle(merged); }
+            }
+          }
+          if (status.complete) return;
+        }
+        if (Date.now() - lastFocus >= 5000) { lastFocus = Date.now(); await focus(); }
+      } catch {}
+      if (!stopped) timer = setTimer(tick, 2000);
+    }
+    timer = setTimer(tick, 2000);
+    return { stop() { stopped = true; clearTimer(timer); }, focus };
+  }
+
   return {
+    pollSubtitles,
     formatSourceLabel,
     formatOcrEngine,
     inferJobSource,

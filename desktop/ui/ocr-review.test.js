@@ -251,6 +251,7 @@ async function interactionCheck() {
     signs: [],
   };
   let commitMode = 'ok';
+  let exportCalls = 0;
   let deferredCommit = null;
   let committed = null;
   const invoke = async (command, args) => {
@@ -284,6 +285,7 @@ async function interactionCheck() {
     if (command === 'get_dashboard_state') return { config: { maxSubtitleBackups: 1 } };
     if (['restore_subtitle_backup', 'delete_subtitle_backup', 'clear_subtitle_backups', 'dedup_subtitle_backups'].includes(command)) { backupCalls.push(command); return {}; }
     if (command === 'export_subtitle_srt') {
+      exportCalls++;
       return '/tmp/Clean Video.srt';
     }
     if (command === 'commit_ocr_review_changes') {
@@ -298,7 +300,7 @@ async function interactionCheck() {
     }
   };
   const window = {};
-  vm.runInNewContext(fs.readFileSync(require.resolve('./ocr-review.js'), 'utf8'), { window, document, invoke, escapeHtml: (value) => String(value), console });
+  vm.runInNewContext(fs.readFileSync(require.resolve('./ocr-review.js'), 'utf8'), { window, document, invoke, SubtitleStatus: require('./subtitle-status.js'), escapeHtml: (value) => String(value), console });
 
   const click = (dataset, attributes = []) => listeners.click[1]({
     target: {
@@ -320,6 +322,11 @@ async function interactionCheck() {
     },
   });
 
+  fixture.complete = false;
+  await window.openOcrReview('fixture.json');
+  await click({}, ['data-history-export']);
+  assert.equal(exportCalls, 0, 'incomplete bundle must not invoke export');
+  delete fixture.complete;
   // 0 changes state: open preview before staging anything
   await window.openOcrReview('fixture.json');
   assert.match(panel.innerHTML, /Duyệt &amp; Sửa Sub/);

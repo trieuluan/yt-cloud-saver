@@ -546,6 +546,7 @@ window.showSaveResultBanner = (fileName, title, result) => {
   if (!banner) return;
   const subs = typeof latestTranslations !== 'undefined' && Array.isArray(latestTranslations) ? latestTranslations : [];
   const subInfo = subs.find((item) => item.fileName === fileName);
+  const exportAllowed = () => typeof SubtitleStatus === 'undefined' || SubtitleStatus.canExport(subInfo);
   const maxBackups = typeof latestMaxSubtitleBackups !== 'undefined' ? latestMaxSubtitleBackups : 3;
   const cacheSizeText = subInfo?.sizeBytes ? ` (${formatStorageBytes(subInfo.sizeBytes)})` : '';
   const backupName = result.backupFileName || (result.backupPath ? String(result.backupPath).split(/[\\/]/).pop() : '') || `${fileName}.bak`;
@@ -578,7 +579,7 @@ window.showSaveResultBanner = (fileName, title, result) => {
     </div>
     <div class="save-banner-actions">
       <div class="save-banner-action-group">
-        <button type="button" class="sub-btn sub-btn-primary" data-save-export>↓ Xuất .srt</button>
+        <button type="button" class="sub-btn sub-btn-primary" data-save-export ${exportAllowed() ? '' : 'disabled title="Chờ dịch xong"'}>↓ Xuất .srt</button>
         <button type="button" class="sub-btn" data-save-history>Lịch sử sửa</button>
         <button type="button" class="sub-btn" data-save-undo>↶ Hoàn tác</button>
       </div>
@@ -632,6 +633,7 @@ window.showSaveResultBanner = (fileName, title, result) => {
       } else if (button.hasAttribute('data-save-open-folder')) {
         await invoke('open_subtitles_folder');
       } else if (button.hasAttribute('data-save-export')) {
+        if (!exportAllowed()) return;
         const path = await invoke('export_subtitle_srt', { fileName, mode: 'bilingual' });
         lastExportPath = path;
         const msgWrap = banner.querySelector('[data-save-export-msg]');
@@ -1942,6 +1944,7 @@ function computeSubBadges(sub, pendingCount) {
 
 function renderSubMoreMenu(sub, isOpen = false) {
   const file = escapeHtml(sub.fileName);
+  const exportDisabled = typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(sub) ? 'disabled title="Chờ dịch xong"' : '';
   const vid = sub.videoId || '';
   const hasYt = isYouTubeVideoId(vid);
   const ytUrl = `https://youtu.be/${escapeHtml(vid)}`;
@@ -1964,11 +1967,11 @@ function renderSubMoreMenu(sub, isOpen = false) {
         </button>
         <div class="menu-sep"></div>
         <div class="menu-section-label">Xuất .srt &amp; liên kết</div>
-        <button type="button" role="menuitem" class="export-option has-hint" data-export-sub="${file}" data-export-mode="translated">
+        <button type="button" role="menuitem" class="export-option has-hint" ${exportDisabled} data-export-sub="${file}" data-export-mode="translated">
           <span>↓ Xuất .srt (${escapeHtml(sub.targetLang || 'Dịch')})</span><span class="menu-opt-hint">Mặc định</span>
         </button>
-        <button type="button" role="menuitem" class="export-option" data-export-sub="${file}" data-export-mode="original">↓ Xuất .srt (Sub gốc)</button>
-        <button type="button" role="menuitem" class="export-option" data-export-sub="${file}" data-export-mode="bilingual">↓ Xuất .srt (Song ngữ)</button>
+        <button type="button" role="menuitem" class="export-option" ${exportDisabled} data-export-sub="${file}" data-export-mode="original">↓ Xuất .srt (Sub gốc)</button>
+        <button type="button" role="menuitem" class="export-option" ${exportDisabled} data-export-sub="${file}" data-export-mode="bilingual">↓ Xuất .srt (Song ngữ)</button>
         <button type="button" role="menuitem" class="export-option" data-sub-reveal="${file}">Hiện file trong Finder</button>
         ${
           hasYt
@@ -2458,7 +2461,7 @@ function renderTranslateCard(job, cachedItems = [], allJobs = []) {
     const pending = retryPending.has(job.id);
     action = `<button class="icon-btn" type="button" data-retry="${escapeHtml(job.id)}" title="${escapeHtml(reason || (pending ? 'Đang thử lại' : 'Thử lại'))}" ${reason || pending ? 'disabled' : ''}><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5 3v10l8-5Z"/></svg></button>`;
   } else if (key === 'done' && exportSub) {
-    action = `<button class="icon-btn" type="button" data-export-sub="${escapeHtml(exportSub.fileName)}" data-export-mode="translated" title="Export .srt"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3v6M5.5 7 8 9.5 10.5 7M4 12.5h8"/></svg></button>`;
+    action = `<button class="icon-btn" type="button" data-export-sub="${escapeHtml(exportSub.fileName)}" data-export-mode="translated" ${typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(exportSub) ? 'disabled title="Chờ dịch xong"' : 'title="Export .srt"'}><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3v6M5.5 7 8 9.5 10.5 7M4 12.5h8"/></svg></button>`;
   }
 
   const progressHtml = key === 'running'
@@ -3830,6 +3833,8 @@ jobsList.addEventListener('click', async (e) => {
     await invoke('delete_job', { id: deleteId });
     await loadState();
   } else if (exportSub) {
+    const sub = latestTranslations.find((item) => item.fileName === exportSub);
+    if (typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(sub)) return;
     jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
     try {
       const savedPath = await invoke('export_subtitle_srt', { fileName: exportSub, mode: exportMode });

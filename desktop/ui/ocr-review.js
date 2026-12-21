@@ -1355,7 +1355,7 @@ if (typeof document !== 'undefined') {
           <div class="empty-title">Không có thay đổi nào</div>
           <div class="empty-desc">Bản phụ đề này đã sạch sẵn (${fmtCount(origCount)} cue giữ nguyên), chưa phát sinh thao tác sửa, xoá hoặc gộp cue nào.</div>
           <div class="action-group" style="margin-top:4px;">
-            <button type="button" class="sub-btn sub-btn-primary" data-history-export ${busy ? 'disabled' : ''}>↓ Xuất .srt</button>
+            <button type="button" class="sub-btn sub-btn-primary" data-history-export ${busy || (typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(bundle)) ? 'disabled title="Chờ dịch xong"' : ''}>↓ Xuất .srt</button>
             <button type="button" class="btn-ghost" data-history-open-folder ${busy ? 'disabled' : ''}>📁 Mở thư mục sub</button>
           </div>
         </div>
@@ -1405,7 +1405,7 @@ if (typeof document !== 'undefined') {
             <span class="ocr-h1">Lịch sử sửa</span>
             <span class="badge-clean">● Đã sạch</span>
           </div>
-          <button type="button" class="btn-ghost btn-xs" data-history-export ${busy ? 'disabled' : ''}>↓ Xuất .srt</button>
+          <button type="button" class="btn-ghost btn-xs" data-history-export ${busy || (typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(bundle)) ? 'disabled title="Chờ dịch xong"' : ''}>↓ Xuất .srt</button>
         </div>
         <div class="video-meta-bar">
           <span class="video-meta-title">${escape(bundle.title || fileName)}</span>
@@ -1822,6 +1822,7 @@ if (typeof document !== 'undefined') {
       return;
     }
     if (button.hasAttribute('data-history-export')) {
+      if (typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(bundle)) return;
       busy = true;
       message = '';
       render();
