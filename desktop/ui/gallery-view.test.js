@@ -55,7 +55,7 @@ function gallery(item, state = {}, callbacks = {}) {
   const restore = () => Object.assign(global, old);
   try {
     const controller = createController({ container, getDownloadState: () => state, ...callbacks });
-    controller.render([item]);
+    controller.render(Array.isArray(item) ? item : [item]);
     return {
       html: grid.children[0].innerHTML,
       get moreMenuHtml() { return slots.galMoreMenuSlot.innerHTML; },
@@ -67,6 +67,7 @@ function gallery(item, state = {}, callbacks = {}) {
           return await handlers.click({
             stopPropagation() {},
             target: {
+              checked: attributes.checked,
               classList: { contains: (c) => classList.includes(c) },
               closest(selector) {
                 if (selector.startsWith('#') && attributes.id === selector.slice(1)) return this;
@@ -196,6 +197,93 @@ test('Escape closes topmost overlay only, restores focus to trigger, and outside
   assert.match(view.moreMenuHtml, /class="floating-more-menu"/);
   await view.click({});
   assert.equal(view.moreMenuHtml, '');
+});
+
+test('active jobs lock subtitle creation menu actions', async () => {
+  for (const status of ['queued', 'running', 'downloading', 'uploading']) {
+    const view = gallery(remote, {}, { getTranslateJob: () => ({ id: 'job-1', status }) });
+    await view.click({ 'data-gal-more': 'video-1' });
+    assert.match(view.moreMenuHtml, /Huỷ tạo sub/);
+    assert.match(view.moreMenuHtml, /\+ Lưu vào Playlist/);
+    assert.match(view.moreMenuHtml, /Mở link YouTube gốc/);
+    assert.match(view.moreMenuHtml, /Đang tạo sub — bấm ✕ trên thẻ để huỷ/);
+    for (const act of ['create-auto', 'create-ocr', 'create-whisper']) {
+      assert.match(view.moreMenuHtml, new RegExp(`<button\\b(?=[^>]*data-gal-m-act="${act}")(?=[^>]*aria-disabled="true")[^>]*>`), `${status}: ${act}`);
+    }
+  }
+});
+
+test('active job rejects delegated subtitle clicks, including stale menu actions', async () => {
+  const calls = [];
+  const view = gallery(remote, {}, {
+    getTranslateJob: () => ({ id: 'job-1', status: 'downloading' }),
+    onCreateSubtitle: (...args) => calls.push(args),
+    onRetranslate: (...args) => calls.push(args),
+    onReocr: (...args) => calls.push(args),
+    onRewhisper: (...args) => calls.push(args),
+  });
+  for (const act of ['create-auto', 'force-auto', 'create-ocr', 'create-whisper', 'retranslate', 'reocr', 'rewhisper']) {
+    await view.click({ 'data-gal-m-act': act, 'data-gal-vid': 'video-1', 'data-gal-file': 'sub.srt' });
+  }
+  assert.deepEqual(calls, []);
+});
+
+test('batch skips active jobs even when selected', async () => {
+  const calls = [];
+  const idle = { ...remote, videoId: 'idle' };
+  const view = gallery([remote, idle], {}, {
+    getTranslateJob: (id) => id === 'video-1' ? { id: 'job-1', status: 'queued' } : null,
+    onCreateSubtitleBatch: (items) => calls.push(items.map((item) => item.videoId)),
+  });
+  await view.click({ 'data-gal-select-vid': 'video-1', checked: true });
+  await view.click({ 'data-gal-select-vid': 'idle', checked: true });
+  await view.click({ 'data-gal-batch-sub-open': '' });
+  await view.click({ 'data-gal-bm-confirm': '' });
+  assert.deepEqual(calls, [['idle']]);
+});
+
+test('idle subtitle actions remain enabled and callable', async () => {
+  const calls = [];
+  const view = gallery(remote, {}, { onCreateSubtitle: (...args) => calls.push(args) });
+  await view.click({ 'data-gal-more': 'video-1' });
+  for (const act of ['create-auto', 'create-ocr', 'create-whisper']) {
+    const button = view.moreMenuHtml.match(new RegExp(`<button\\b[^>]*data-gal-m-act="${act}"[^>]*>`));
+    assert.ok(button, act);
+    assert.doesNotMatch(button[0], /\bdisabled\b/);
+  }
+  await view.click({ 'data-gal-m-act': 'create-ocr', 'data-gal-vid': 'video-1' });
+  assert.deepEqual(calls, [[remote, { allowAutoSkip: false, forceSource: 'ocr' }]]);
+});
+
+test('incomplete SRT cannot be exported from gallery', async () => {
+  const old = global.SubtitleStatus;
+  global.SubtitleStatus = require('./subtitle-status');
+  try {
+    const calls = [];
+    const view = gallery({ ...remote, subCache: { fileName: 'sub.srt', complete: false } }, {}, { onExportSrt: (...args) => calls.push(args) });
+    await view.click({ 'data-gal-more': 'video-1' });
+    assert.match(view.moreMenuHtml, /data-gal-m-act="export-vi"[^>]* disabled/);
+    await view.click({ 'data-gal-m-act': 'export-vi', 'data-gal-file': 'sub.srt' });
+    assert.deepEqual(calls, []);
+  } finally { global.SubtitleStatus = old; }
+});
+
+test('cached SRT remains exportable while its job is active', async () => {
+  const calls = [];
+  const view = gallery({ ...remote, subCache: { fileName: 'sub.srt' } }, {}, {
+    getTranslateJob: () => ({ id: 'job-1', status: 'uploading' }),
+    onExportSrt: (...args) => calls.push(args),
+  });
+  await view.click({ 'data-gal-more': 'video-1' });
+  for (const [act, format] of [['export-vi', 'translated'], ['export-bi', 'bilingual']]) {
+    const button = view.moreMenuHtml.match(new RegExp(`<button\\b[^>]*data-gal-m-act="${act}"[^>]*>`));
+    assert.ok(button, act);
+    assert.doesNotMatch(button[0], /\bdisabled\b/);
+    await view.click({ 'data-gal-m-act': act, 'data-gal-file': 'sub.srt' });
+    await view.click({ 'data-gal-more': 'video-1' });
+    assert.deepEqual(calls.at(-1), ['sub.srt', format]);
+  }
+  assert.equal(calls.length, 2);
 });
 
 test('more menu items expose two-line AppTooltip attributes on both subtitled and unsubtitled cards', async () => {

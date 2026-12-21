@@ -7301,7 +7301,8 @@ body {
 .menu-opt:hover:not(:disabled) { background: rgba(255, 255, 255, 0.08); }
 .menu-opt.primary-opt { color: #d8eeff; }
 .menu-opt.danger { color: #fda4af; }
-.menu-opt:disabled { opacity: 0.42; cursor: not-allowed; }
+.menu-opt:disabled, .menu-opt.is-locked { opacity: 0.42; cursor: not-allowed; }
+.menu-opt.is-locked { color: var(--text-3); }
 .sab-breakdown { font-size: 11.5px; color: var(--text-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .sab-breakdown strong { color: #cfe8ff; font-weight: 650; }
 

@@ -99,12 +99,15 @@ const GalleryView = (() => {
     let batchIncludeExisting = false;
     let batchProbing = false;
 
+    const isSubRunning = (item) => ['queued', 'running', 'downloading', 'uploading'].includes(String(getTranslateJob(item.videoId)?.status || '').toLowerCase());
+    const lockedMenuActions = new Set(['retranslate', 'reocr', 'rewhisper', 'force-auto', 'create-auto', 'create-ocr', 'create-whisper', 'restore-cloud']);
+
     const resolveSubState = (item) => {
       const vid = item.videoId;
       if (probingIds.has(vid)) return 'probing';
       const tJob = getTranslateJob ? getTranslateJob(vid) : null;
       const status = String(tJob?.status || '').toLowerCase();
-      if (status === 'downloading' || status === 'uploading') return 'running';
+      if (status === 'running' || status === 'downloading' || status === 'uploading') return 'running';
       if (status === 'queued') return 'queued';
       if (item.subCache) return 'done';
       if (item.hasSub === true) return 'cloud_only_sub';
@@ -121,6 +124,7 @@ const GalleryView = (() => {
     };
 
     const isNoSubBacklog = (item) => {
+      if (isSubRunning(item)) return false;
       const st = resolveSubState(item);
       return st === 'nosub' || st === 'uncertain' || st === 'error' || st === 'blocked';
     };
@@ -545,8 +549,10 @@ const GalleryView = (() => {
         return;
       }
       const vid = item.videoId;
-      const subState = resolveSubState(item);
+      const running = isSubRunning(item);
+      const subState = running && item.subCache ? 'done' : running && item.hasSub === true ? 'cloud_only_sub' : resolveSubState(item);
       const subFile = item.subCache?.fileName || '';
+      const exportDisabled = typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(item.subCache);
       const tools = getToolReadiness ? getToolReadiness() : {};
       const ocrHint = escapeHtml(tools.ocrEngineName || 'OCR');
       const whisperHint = tools.whisperReady ? 'Audio' : 'Cần cài';
@@ -567,10 +573,10 @@ const GalleryView = (() => {
           </button>
           <div class="menu-sep"></div>
           <div class="menu-sec-label">Xuất .srt</div>
-          <button type="button" class="menu-opt" role="menuitem" data-gal-m-act="export-vi" data-gal-file="${escapeHtml(subFile)}" data-tooltip="Lưu file phụ đề .srt ra máy tính" data-tooltip-sub="Có thêm tuỳ chọn xuất Song ngữ ngay bên dưới">
+          <button type="button" class="menu-opt" role="menuitem" data-gal-m-act="export-vi" data-gal-file="${escapeHtml(subFile)}"${exportDisabled ? ' disabled aria-disabled="true" title="Chờ dịch xong"' : ''} data-tooltip="Lưu file phụ đề .srt ra máy tính" data-tooltip-sub="Có thêm tuỳ chọn xuất Song ngữ ngay bên dưới">
             <span>↓ Xuất .srt (Tiếng Việt)</span><span class="menu-opt-hint">Mặc định</span>
           </button>
-          <button type="button" class="menu-opt" role="menuitem" data-gal-m-act="export-bi" data-gal-file="${escapeHtml(subFile)}" data-tooltip="Lưu file phụ đề .srt song ngữ (gốc + tiếng Việt)" data-tooltip-sub="Hiển thị đồng thời cả hai ngôn ngữ">
+          <button type="button" class="menu-opt" role="menuitem" data-gal-m-act="export-bi" data-gal-file="${escapeHtml(subFile)}"${exportDisabled ? ' disabled aria-disabled="true" title="Chờ dịch xong"' : ''} data-tooltip="Lưu file phụ đề .srt song ngữ (gốc + tiếng Việt)" data-tooltip-sub="Hiển thị đồng thời cả hai ngôn ngữ">
             <span>↓ Xuất .srt (Song ngữ)</span><span class="menu-opt-hint">Gốc + Việt</span>
           </button>`;
       } else if (subState === 'same_hardsub' || subState === 'same_audio') {
@@ -611,12 +617,20 @@ const GalleryView = (() => {
           </button>`;
       }
 
+      if (running) {
+        subSection = subSection.replace(/<button([^>]*data-gal-m-act="([^"]+)"[^>]*)>([\s\S]*?)<\/button>/g, (match, attrs, action, body) => {
+          if (!lockedMenuActions.has(action)) return match;
+          return `<button${attrs.replace('class="menu-opt', 'class="menu-opt is-locked').replace(/data-tooltip="[^"]*"/, 'data-tooltip="Đang tạo sub — bấm ✕ trên thẻ để huỷ"').replace(/ data-tooltip-sub="[^"]*"/, '')} aria-disabled="true">${body.replace(/<span class="menu-opt-hint">[^<]*<\/span>/, '<span class="menu-opt-hint">Đang chạy</span>')}</button>`;
+        });
+      }
+
       const ytAction = isYoutube
         ? `<a class="menu-opt" role="menuitem" href="https://youtu.be/${escapeHtml(vid)}" target="_blank" rel="noopener noreferrer"><span>↗ Mở link YouTube gốc</span><span class="menu-opt-hint">YouTube</span></a>`
         : `<button type="button" class="menu-opt" role="menuitem" disabled><span>↗ Mở link YouTube gốc</span><span class="menu-opt-hint">File máy</span></button>`;
 
       slot.innerHTML = `
         <div class="floating-more-menu" role="menu" aria-label="Thao tác video và phụ đề">
+          ${running && getTranslateJob(vid)?.id ? `<button type="button" class="menu-opt" role="menuitem" data-gal-cancel-sub="${escapeHtml(getTranslateJob(vid).id)}"><span>✕ Huỷ tạo sub</span></button><div class="menu-sep"></div>` : ''}
           ${subSection}
           <div class="menu-sep"></div>
           <div class="menu-sec-label">Video &amp; Lưu trữ</div>
@@ -663,7 +677,9 @@ const GalleryView = (() => {
         slot.innerHTML = '';
         return;
       }
-      const pool = latestItems.filter((i) => batchTargetIds.includes(i.videoId));
+      const selected = latestItems.filter((i) => batchTargetIds.includes(i.videoId));
+      const runningCount = selected.filter(isSubRunning).length;
+      const pool = selected.filter((i) => !isSubRunning(i));
       const foreignList = pool.filter((i) => classifyBatchBucket(i) === 'foreign');
       const uncertainList = pool.filter((i) => classifyBatchBucket(i) === 'uncertain');
       const sameLangList = pool.filter((i) => classifyBatchBucket(i) === 'same_lang');
@@ -733,7 +749,8 @@ const GalleryView = (() => {
               </button>
             </div>
             <div class="bm-estimate">
-              <div class="bm-est-row"><span>Quy mô xử lý thực tế</span><span>${effective.length}/${pool.length} video (${CloudLibrary.formatDuration(totalSec) || '0:00'})</span></div>
+              ${runningCount ? `<div class="bm-est-row"><span>${runningCount} đang chạy, bỏ qua</span></div>` : ''}
+              <div class="bm-est-row"><span>Quy mô xử lý thực tế</span><span>${effective.length}/${selected.length} video (${CloudLibrary.formatDuration(totalSec) || '0:00'})</span></div>
               ${skippedSameCnt > 0 ? `<div class="bm-est-row saved"><span>Tiết kiệm nhờ quét ngôn ngữ</span><span>Bỏ qua ${skippedSameCnt} video gốc Việt (${CloudLibrary.formatDuration(skippedSameSec) || '0:00'})</span></div>` : ''}
               <div class="bm-est-row"><span>Nguồn đọc &amp; băng thông Drive</span><span>${localCnt} Offline · ${driveCnt} stream Drive (~${estStreamMb} MB đệm, 0 GB tải MP4)</span></div>
               <div class="bm-est-row"><span>Ước lượng câu &amp; thời gian</span><span>~${estCues} câu · ~${estMinLow}–${estMinHigh} phút (Đường dịch chung)</span></div>
@@ -980,6 +997,7 @@ const GalleryView = (() => {
       batchIncludeExisting = false;
       const needProbe = latestItems.filter(
         (i) => batchTargetIds.includes(i.videoId)
+          && !isSubRunning(i)
           && !i.subCache
           && i.hasSub !== true
           && !i.langProbe,
@@ -1079,6 +1097,7 @@ const GalleryView = (() => {
       if (e.target.closest('[data-gal-bm-confirm]') && onCreateSubtitleBatch) {
         const pool = latestItems.filter((i) => batchTargetIds.includes(i.videoId));
         const targets = pool.filter((i) => {
+          if (isSubRunning(i)) return false;
           const b = classifyBatchBucket(i);
           if (b === 'foreign' || b === 'uncertain') return true;
           if (b === 'same_lang') return batchForceSameLang;
@@ -1114,6 +1133,9 @@ const GalleryView = (() => {
         const vid = menuActEl.getAttribute('data-gal-vid');
         const fileName = menuActEl.getAttribute('data-gal-file');
         const item = latestItems.find((i) => i.videoId === vid);
+        const exportItem = latestItems.find((i) => i.subCache?.fileName === fileName);
+        if (act.startsWith('export-') && exportItem && typeof SubtitleStatus !== 'undefined' && !SubtitleStatus.canExport(exportItem.subCache)) return;
+        if (menuActEl.getAttribute('aria-disabled') === 'true' || (item && isSubRunning(item) && lockedMenuActions.has(act))) return;
         if (act === 'delete-sub' && fileName && onDeleteSubtitle) {
           if (armedDeleteFile !== fileName) {
             armedDeleteFile = fileName;
