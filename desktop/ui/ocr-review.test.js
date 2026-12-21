@@ -506,6 +506,87 @@ async function interactionCheck() {
   await click({}, ['data-commit-save']);
   assert.equal(committed[0].action, 'delete');
 
+  // Adjacent staged trim and duplicate merge must reach the backend together.
+  fixture.cues = [
+    { ...cue, startMs: 0, endMs: 1000, translated: 'a' },
+    { original: 'duplicate', translated: 'b', startMs: 900, endMs: 2000, ocrReview: { suggestion: { kind: 'duplicate' } } },
+  ];
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  await click({ stage: 'replace' });
+  await click({ openItem: 'ocr:1' });
+  await click({ stage: 'merge' });
+  committed = null;
+  await click({}, ['data-commit-save']);
+  assert.deepEqual(Array.from(committed || [], (change) => change.action), ['replace', 'merge']);
+
+  // Deleting the first cue is compatible when the merge keeps the second.
+  fixture.cues = [
+    { ...backgroundCue, startMs: 0, endMs: 1000 },
+    { original: 'long duplicate', startMs: 900, endMs: 2000, ocrReview: { suggestion: { kind: 'duplicate' } } },
+  ];
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  await click({ stage: 'delete' });
+  await click({ openItem: 'ocr:1' });
+  await click({ stage: 'merge' });
+  await click({}, ['data-go-preview']);
+  assert.match(panel.innerHTML, /2 → 1 cue \(-1\)/);
+  committed = null;
+  await click({}, ['data-commit-save']);
+  assert.deepEqual(Array.from(committed || [], (change) => change.action), ['delete', 'merge']);
+
+  // Deleting the chosen merge target conflicts and identifies both cues.
+  fixture.cues = [
+    { ...backgroundCue, original: 'noise that is much longer', startMs: 0, endMs: 1000 },
+    { original: 'A', startMs: 900, endMs: 2000, ocrReview: { suggestion: { kind: 'duplicate' } } },
+  ];
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  await click({ stage: 'delete' });
+  await click({ openItem: 'ocr:1' });
+  await click({ stage: 'merge' });
+  committed = null;
+  await click({}, ['data-commit-save']);
+  assert.equal(committed, null);
+  assert.match(panel.innerHTML, /cue #1 đụng thao tác gộp cue #1–#2/);
+  assert.match(panel.innerHTML, /Hoàn tác/);
+  dialogChoice = 'discard';
+  await window.closeOcrReview();
+  dialogChoice = 'cancel';
+
+  // A deletion adjacent to, but outside, the duplicate pair is independent.
+  fixture.cues = [
+    { ...backgroundCue, startMs: 0, endMs: 500 },
+    { original: 'A', startMs: 1000, endMs: 2000 },
+    { original: 'A', startMs: 2000, endMs: 3000, ocrReview: { suggestion: { kind: 'duplicate' } } },
+    { ...backgroundCue, startMs: 3000, endMs: 3500 },
+  ];
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  await click({ stage: 'delete' });
+  await click({ openItem: 'ocr:2' });
+  await click({ stage: 'merge' });
+  await click({ openItem: 'ocr:3' });
+  await click({ stage: 'delete' });
+  committed = null;
+  await click({}, ['data-commit-save']);
+  assert.deepEqual(Array.from(committed || [], (change) => change.action), ['delete', 'merge', 'delete']);
+
+  // Consecutive duplicate pairs must be submitted as a complete chain.
+  fixture.cues = [0, 1, 2].map((i) => ({
+    original: 'A', translated: 'A', startMs: i * 1000, endMs: (i + 1) * 1000,
+    ...(i ? { ocrReview: { suggestion: { kind: 'duplicate' } } } : {}),
+  }));
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:1' });
+  await click({ stage: 'merge' });
+  await click({ openItem: 'ocr:2' });
+  await click({ stage: 'merge' });
+  committed = null;
+  await click({}, ['data-commit-save']);
+  assert.deepEqual(Array.from(committed || [], (change) => change.cueIndex), [1, 2]);
+
   // Do not silently discard a staged edit on the other cue of a duplicate pair.
   fixture.cues = [
     { ...cue, startMs: 0, endMs: 1000, translated: 'a' },
@@ -521,7 +602,7 @@ async function interactionCheck() {
   dialogChoice = null;
   const editText = { value: 'bản sửa chưa lưu' };
   listeners.submit[0]({ target: { matches: () => true, elements: { text: editText } }, preventDefault() {} });
-  assert.match(lastDialog.innerHTML, /Cue này đang được gộp/);
+  assert.match(lastDialog.innerHTML, /Cue #2 đang được gộp với cue #1/);
   assert.equal(editText.value, 'bản sửa chưa lưu');
   lastDialog.close();
   await new Promise((resolve) => setImmediate(resolve));
@@ -530,7 +611,7 @@ async function interactionCheck() {
   committed = null;
   await click({}, ['data-commit-save']);
   assert.equal(committed, null);
-  assert.match(panel.innerHTML, /Cue trước có thay đổi chưa lưu/);
+  assert.match(panel.innerHTML, /cue #1 đụng thao tác gộp cue #1–#2/);
   dialogChoice = 'discard';
   assert.equal(await window.closeOcrReview(), true);
   dialogChoice = 'cancel';

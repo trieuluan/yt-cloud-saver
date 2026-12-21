@@ -439,8 +439,38 @@ pub fn commit_ocr_review_changes(
             .and_then(Value::as_array_mut)
             .ok_or("Missing cues array")?;
 
+        let original_cues = cues.clone();
+        let conflict = |i: usize| format!("Xung đột cue #{} và #{}; hãy Hoàn tác thay đổi liên quan", i + 1, i + 2);
+        let mut seen = std::collections::BTreeSet::new();
         for change in &changes {
-            let cue = cues.get(change.cue_index).ok_or("Cue not found")?;
+            if !seen.insert(change.cue_index) { return Err(conflict(change.cue_index)); }
+            let cue = original_cues.get(change.cue_index).ok_or("Cue not found")?;
+            if cue.get("startMs").and_then(Value::as_u64) != Some(change.expected_start_ms)
+                || cue.get("original").and_then(Value::as_str) != Some(change.expected_original.as_str()) {
+                return Err(format!("Cue #{} changed; reload the review", change.cue_index + 1));
+            }
+        }
+        for change in &changes {
+            if matches!(change.action.as_str(), "merge" | "keep_first" | "keep_second") {
+                let prev = change.cue_index.checked_sub(1).ok_or("Missing previous cue")?;
+                let target = match change.action.as_str() { "keep_first" => prev, "keep_second" => change.cue_index, _ => change.keep_index.unwrap_or(change.cue_index) };
+                if target != prev && target != change.cue_index { return Err("Invalid merge target".into()); }
+                if let Some(other) = changes.iter().find(|c| c.cue_index == prev) {
+                    match other.action.as_str() {
+                        "replace" | "manual" if change.action == "merge" || target == prev => {},
+                        "delete" if target != prev => {},
+                        "merge" if change.action == "merge" => {},
+                        "keep" if target == prev => {},
+                        _ => return Err(conflict(prev)),
+                    }
+                }
+            }
+        }
+        let mut ordered: Vec<_> = changes.iter().collect();
+        ordered.sort_by_key(|c| (if matches!(c.action.as_str(), "merge" | "keep_first" | "keep_second") { 1 } else { 0 }, c.cue_index));
+        let mut representative: Vec<usize> = (0..cues.len()).collect();
+        for change in ordered {
+            let cue = original_cues.get(change.cue_index).ok_or("Cue not found")?;
             if cue.get("startMs").and_then(Value::as_u64) != Some(change.expected_start_ms)
                 || cue.get("original").and_then(Value::as_str)
                     != Some(change.expected_original.as_str())
@@ -457,14 +487,13 @@ pub fn commit_ocr_review_changes(
             let source = if change.action == "manual" { "manual" } else { kind.unwrap_or("manual") };
             let action = if change.action == "replace" && kind == Some("trim") { "trim" } else { change.action.as_str() };
             let target = match change.action.as_str() {
-                "merge" => change.keep_index.unwrap_or(change.cue_index),
-                "keep_first" => change.cue_index.checked_sub(1).ok_or("Missing previous cue")?,
+                "merge" => representative[change.keep_index.unwrap_or(change.cue_index)],
+                "keep_first" => representative[change.cue_index.checked_sub(1).ok_or("Missing previous cue")?],
                 _ => change.cue_index,
             };
             let merged_from = if matches!(change.action.as_str(), "merge" | "keep_first" | "keep_second") {
                 let previous = change.cue_index.checked_sub(1).ok_or("Missing previous cue")?;
-                if target != previous && target != change.cue_index { return Err("Invalid merge target".into()); }
-                [previous, change.cue_index].iter().map(|&i| {
+                [representative[previous], change.cue_index].iter().map(|&i| {
                     let c = &cues[i];
                     json!({"cueIndex": i, "startMs": c["startMs"], "endMs": c["endMs"], "original": c["original"], "translated": c["translated"]})
                 }).collect::<Vec<_>>()
@@ -510,12 +539,22 @@ pub fn commit_ocr_review_changes(
                         .cue_index
                         .checked_sub(1)
                         .ok_or("Missing previous cue for merge")?;
-                    let keep_idx = change.keep_index.unwrap_or(change.cue_index);
-                    let drop_idx = if keep_idx == change.cue_index {
-                        prev_idx
-                    } else {
-                        change.cue_index
-                    };
+                    let previous_rep = representative[prev_idx];
+                    if changes.iter().any(|c| c.cue_index == prev_idx && c.action == "merge") {
+                        for field in ["original", "translated"] {
+                            if representative.iter().enumerate().any(|(i, rep)| *rep == previous_rep && original_cues[i].get(field) != original_cues[change.cue_index].get(field)) {
+                                return Err(conflict(prev_idx));
+                            }
+                        }
+                    }
+                    let keep_idx = target;
+                    let drop_idx = if keep_idx == change.cue_index { previous_rep } else { change.cue_index };
+                    let prior_edit = changes.iter().find(|c| c.cue_index <= prev_idx && representative[c.cue_index] == previous_rep && matches!(c.action.as_str(), "replace" | "manual"));
+                    if changes.iter().filter(|c| c.cue_index <= prev_idx && representative[c.cue_index] == previous_rep && matches!(c.action.as_str(), "replace" | "manual")).count() > 1 { return Err(conflict(prev_idx)); }
+                    let edited = prior_edit.map(|_| cues[previous_rep].clone());
+                    let previous_start = cues[previous_rep].get("startMs").and_then(Value::as_u64);
+                    let previous_end = cues[previous_rep].get("endMs").and_then(Value::as_u64);
+                    for rep in &mut representative { if *rep == drop_idx { *rep = keep_idx; } }
                     let obj = cues
                         .get_mut(keep_idx)
                         .and_then(Value::as_object_mut)
@@ -537,6 +576,16 @@ pub fn commit_ocr_review_changes(
                                 "translated".into(),
                                 Value::String(trans.trim().to_string()),
                             );
+                        }
+                    }
+                    if changes.iter().any(|c| c.cue_index == prev_idx && c.action == "merge") {
+                        if let Some(start) = previous_start { let current = obj.get("startMs").and_then(Value::as_u64).unwrap_or(start); obj.insert("startMs".into(), json!(start.min(current))); }
+                        if let Some(end) = previous_end { let current = obj.get("endMs").and_then(Value::as_u64).unwrap_or(end); obj.insert("endMs".into(), json!(end.max(current))); }
+                    }
+                    if let Some(edited) = edited {
+                        if let Some(edit) = prior_edit {
+                            if edit.original.as_deref().is_some_and(|v| !v.trim().is_empty()) { obj.insert("original".into(), edited["original"].clone()); }
+                            if edit.translated.as_deref().is_some_and(|v| !v.trim().is_empty()) { obj.insert("translated".into(), edited["translated"].clone()); }
                         }
                     }
                     if let Some(review) = obj.get_mut("ocrReview").and_then(Value::as_object_mut) {
@@ -8242,6 +8291,145 @@ mod subtitle_backup_integration_tests {
             end_ms: None,
             keep_index: None,
         }
+    }
+
+    #[test]
+    fn staged_merge_preserves_edits_and_chains() {
+        for keep in [0, 1] {
+            let root = sandbox();
+            let (name, token) = write_sub(&root, "first!");
+            let mut edit = delete_change("first!");
+            edit.action = "replace".into(); edit.original = Some("first".into());
+            let mut merge = delete_change("keep");
+            merge.action = "merge".into(); merge.cue_index = 1; merge.expected_start_ms = 600;
+            merge.keep_index = Some(keep); merge.original = Some(if keep == 0 { "first!" } else { "keep" }.into());
+            commit_ocr_review_changes(&root, &name, &token, vec![merge, edit], 3).unwrap();
+            let saved: Value = serde_json::from_slice(&fs::read(root.join("subtitles").join(&name)).unwrap()).unwrap();
+            assert_eq!(saved["cues"][0]["original"], "first");
+            fs::remove_dir_all(root).unwrap();
+        }
+        let root = sandbox();
+        let (name, _) = write_sub(&root, "A");
+        let path = root.join("subtitles").join(&name);
+        let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        doc["cues"][1]["original"] = json!("A");
+        doc["cues"][1]["translated"] = json!("t");
+        doc["cues"].as_array_mut().unwrap().push(json!({"startMs":1000,"endMs":1500,"original":"A","translated":"t"}));
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let token = cache_token(&fs::read(&path).unwrap());
+        let mut first = delete_change("A"); first.action = "merge".into(); first.cue_index = 1; first.expected_start_ms = 600; first.keep_index = Some(0); first.start_ms = Some(0); first.end_ms = Some(900);
+        let mut second = first.clone(); second.cue_index = 2; second.expected_start_ms = 1000; second.keep_index = Some(2); second.start_ms = Some(600); second.end_ms = Some(1500);
+        commit_ocr_review_changes(&root, &name, &token, vec![second, first], 3).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["cues"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["cues"][0]["startMs"], 0);
+        assert_eq!(saved["cues"][0]["endMs"], 1500);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staged_chain_targets_edits_and_conflicting_text() {
+        for first_keep in [0, 1] {
+            for second_keep in [1, 2] {
+                for edit_first in [false, true] {
+                    let root = sandbox();
+                    let (name, _) = write_sub(&root, "A");
+                    let path = root.join("subtitles").join(&name);
+                    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                    doc["cues"][1]["original"] = json!("A"); doc["cues"][1]["translated"] = json!("t");
+                    doc["cues"].as_array_mut().unwrap().push(json!({"startMs":1000,"endMs":1500,"original":"A","translated":"t"}));
+                    fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+                    let token = cache_token(&fs::read(&path).unwrap());
+                    let mut first = delete_change("A"); first.action = "merge".into(); first.cue_index = 1; first.expected_start_ms = 600; first.keep_index = Some(first_keep); first.start_ms = Some(0); first.end_ms = Some(900); first.original = Some("A".into());
+                    let mut second = first.clone(); second.cue_index = 2; second.expected_start_ms = 1000; second.keep_index = Some(second_keep); second.start_ms = Some(600); second.end_ms = Some(1500);
+                    let mut changes = vec![second, first];
+                    if edit_first { let mut edit = delete_change("A"); edit.action = "replace".into(); edit.original = Some("edited".into()); changes.push(edit); }
+                    commit_ocr_review_changes(&root, &name, &token, changes, 3).unwrap();
+                    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                    assert_eq!(saved["cues"].as_array().unwrap().len(), 1);
+                    assert_eq!(saved["cues"][0]["original"], if edit_first { "edited" } else { "A" });
+                    assert_eq!(saved["cues"][0]["startMs"], 0); assert_eq!(saved["cues"][0]["endMs"], 1500);
+                    fs::remove_dir_all(root).unwrap();
+                }
+            }
+        }
+        let root = sandbox();
+        let (name, _) = write_sub(&root, "A"); let path = root.join("subtitles").join(&name);
+        let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        doc["cues"].as_array_mut().unwrap().push(json!({"startMs":1000,"endMs":1500,"original":"C","translated":"t"}));
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap(); let before = fs::read(&path).unwrap();
+        let mut first = delete_change("keep"); first.action = "merge".into(); first.cue_index = 1; first.expected_start_ms = 600; first.keep_index = Some(0);
+        let mut second = first.clone(); second.cue_index = 2; second.expected_start_ms = 1000; second.expected_original = "C".into(); second.keep_index = Some(2);
+        let error = commit_ocr_review_changes(&root, &name, &cache_token(&before), vec![first, second], 3).unwrap_err();
+        assert!(error.contains("#2") && error.contains("#3") && error.contains("Hoàn tác"));
+        assert_eq!(fs::read(&path).unwrap(), before); assert_eq!(fs::read_dir(root.join("subtitles")).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staged_delete_merge_conflicts_are_atomic() {
+        for keep in [0, 1] {
+            let root = sandbox();
+            let (name, token) = write_sub(&root, "first");
+            let path = root.join("subtitles").join(&name);
+            let before = fs::read(&path).unwrap();
+            let delete = delete_change("first");
+            let mut merge = delete_change("keep"); merge.action = "merge".into(); merge.cue_index = 1; merge.expected_start_ms = 600; merge.keep_index = Some(keep);
+            let result = commit_ocr_review_changes(&root, &name, &token, vec![merge, delete], 3);
+            if keep == 0 {
+                let error = result.unwrap_err();
+                assert!(error.contains("#1") && error.contains("Hoàn tác"));
+                assert_eq!(fs::read(&path).unwrap(), before);
+                assert_eq!(fs::read_dir(root.join("subtitles")).unwrap().count(), 1);
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result.cue_count, 1);
+                assert_eq!(fs::read(&result.backup_path).unwrap(), before);
+                assert_eq!(cache_token(&fs::read(&path).unwrap()), result.token);
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn staged_merge_with_delete_outside_either_side() {
+        for delete_index in [0, 3] {
+            let root = sandbox(); let (name, _) = write_sub(&root, "outer");
+            let path = root.join("subtitles").join(&name);
+            let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            doc["cues"] = json!([
+                {"startMs":0,"endMs":100,"original":"outer","translated":"t"},
+                {"startMs":200,"endMs":300,"original":"A","translated":"t"},
+                {"startMs":400,"endMs":500,"original":"A","translated":"t"},
+                {"startMs":600,"endMs":700,"original":"outer","translated":"t"}
+            ]);
+            fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            let token = cache_token(&fs::read(&path).unwrap());
+            let mut delete = delete_change("outer"); delete.cue_index = delete_index; delete.expected_start_ms = if delete_index == 0 { 0 } else { 600 };
+            let mut merge = delete_change("A"); merge.action = "merge".into(); merge.cue_index = 2; merge.expected_start_ms = 400; merge.keep_index = Some(1);
+            let result = commit_ocr_review_changes(&root, &name, &token, vec![delete, merge], 3).unwrap();
+            let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(result.cue_count, 2); assert_eq!(saved["cues"].as_array().unwrap().iter().filter(|c| c["original"] == "A").count(), 1);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn staged_merge_respects_stale_token_and_partial() {
+        let root = sandbox();
+        let (name, token) = write_sub(&root, "first");
+        let path = root.join("subtitles").join(&name);
+        let before = fs::read(&path).unwrap();
+        assert!(commit_ocr_review_changes(&root, &name, "stale", vec![delete_change("first")], 3).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let mut doc: Value = serde_json::from_slice(&before).unwrap(); doc["partial"] = json!(true);
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let partial = fs::read(&path).unwrap();
+        assert!(commit_ocr_review_changes(&root, &name, &cache_token(&partial), vec![delete_change("first")], 3).is_err());
+        assert_eq!(fs::read(&path).unwrap(), partial);
+        assert!(!token.is_empty());
+        assert_eq!(fs::read_dir(root.join("subtitles")).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

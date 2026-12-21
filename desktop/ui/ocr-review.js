@@ -860,7 +860,16 @@ if (typeof document !== 'undefined') {
 
   const renderState5 = (_items, stats) => {
     const stagedList = Object.values(staged).filter((c) => c.action !== 'deferred');
-    const removedCount = stagedList.filter((c) => c.action === 'delete' || c.action === 'merge' || c.action === 'keep_first' || c.action === 'keep_second').length;
+    const representatives = (bundle.cues || []).map((_, i) => i);
+    const removed = new Set(stagedList.filter((c) => c.action === 'delete').map((c) => c.cueIndex));
+    for (const change of [...stagedList].filter((c) => ['merge', 'keep_first', 'keep_second'].includes(c.action)).sort((a, b) => a.cueIndex - b.cueIndex)) {
+      const prev = representatives[change.cueIndex - 1];
+      const keep = change.action === 'keep_first' || (change.action === 'merge' && change.keepIndex === change.cueIndex - 1) ? prev : change.cueIndex;
+      const drop = keep === change.cueIndex ? prev : change.cueIndex;
+      removed.add(drop);
+      for (let i = 0; i < representatives.length; i++) if (representatives[i] === drop) representatives[i] = keep;
+    }
+    const removedCount = removed.size;
     const origCount = (bundle.cues || []).length;
     const afterCount = Math.max(0, origCount - removedCount);
     const cueDelta = afterCount - origCount;
@@ -1480,7 +1489,7 @@ if (typeof document !== 'undefined') {
     const prev = staged[k] ? { ...staged[k] } : null;
     const isMerge = (action) => ['merge', 'keep_first', 'keep_second'].includes(action);
     if (prev && (isMerge(prev.action) || isMerge(actionObj.action)) && prev.action !== actionObj.action && (['manual', 'replace'].includes(prev.action) || ['manual', 'replace'].includes(actionObj.action))) {
-      message = 'Cue này đã có thay đổi chưa lưu. Hãy hoàn tác hoặc lưu trước khi sửa và gộp.';
+      message = `Cue #${item.index + 1} đụng thao tác gộp cue #${item.index}–#${item.index + 1}. Nhấn Danh sách rồi Hoàn tác để bỏ thay đổi trước khi tiếp tục.`;
       render();
       return;
     }
@@ -1562,8 +1571,13 @@ if (typeof document !== 'undefined') {
   const commitSave = async () => {
     const changes = Object.values(staged).filter((c) => c.action !== 'deferred');
     if (!changes.length || busy) return;
-    if (changes.some((change) => ['merge', 'keep_first', 'keep_second'].includes(change.action) && changes.some((other) => other !== change && other.cueIndex === change.cueIndex - 1))) {
-      saveError = 'Cue trước có thay đổi chưa lưu. Hãy hoàn tác thay đổi đó hoặc thao tác gộp trước khi lưu để tránh mất nội dung.';
+    const conflict = changes.find((change) => ['merge', 'keep_first', 'keep_second'].includes(change.action) && changes.some((other) => {
+      if (other === change || other.cueIndex !== change.cueIndex - 1) return false;
+      const keepsPrevious = change.action === 'keep_first' || (change.action === 'merge' && change.keepIndex === other.cueIndex);
+      return !((['replace', 'manual'].includes(other.action) && (change.action === 'merge' || keepsPrevious)) || (other.action === 'keep' && keepsPrevious) || (other.action === 'delete' && !keepsPrevious) || (other.action === 'merge' && change.action === 'merge'));
+    }));
+    if (conflict) {
+      saveError = `Thay đổi cue #${conflict.cueIndex} đụng thao tác gộp cue #${conflict.cueIndex}–#${conflict.cueIndex + 1}. Nhấn Hoàn tác để bỏ thay đổi, hoặc lưu riêng từng thao tác.`;
       render();
       return;
     }
@@ -1762,7 +1776,7 @@ if (typeof document !== 'undefined') {
     const item = findItem(items, currentKey);
     if (!item) return;
     if (['merge', 'keep_first', 'keep_second'].includes(staged[OcrReview.key(item)]?.action)) {
-      reviewDialog('Không thể sửa cue', 'Cue này đang được gộp. Hãy hoàn tác hoặc lưu thao tác gộp trước khi sửa tay.', '<button type="button" class="sub-btn" data-choice="cancel">Đã hiểu</button>');
+      reviewDialog('Không thể sửa cue', `Cue #${item.index + 1} đang được gộp với cue #${item.index}. Nhấn Danh sách rồi Hoàn tác để bỏ thao tác gộp, hoặc lưu riêng trước khi sửa tay.`, '<button type="button" class="sub-btn" data-choice="cancel">Đã hiểu</button>');
       return;
     }
     const text = event.target.elements.text.value.trim();
