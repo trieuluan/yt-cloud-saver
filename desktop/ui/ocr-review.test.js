@@ -322,6 +322,32 @@ async function interactionCheck() {
     },
   });
 
+  const originalCues = fixture.cues;
+  const previous = { original: 'trước', startMs: 0, endMs: 2000 };
+  const duplicate = { original: 'sau', startMs: 1000, endMs: 3000, ocrReview: { suggestion: { kind: 'duplicate' } } };
+  const withImage = (item, file) => ({ ...item, ocrReview: { suggestion: { ...item.ocrReview?.suggestion, evidence: { images: [{ file, atMs: 1000 }] } } } });
+  for (const [first, second, expected] of [
+    [previous, duplicate, []],
+    [withImage(previous, 'first.jpg'), duplicate, ['first.jpg']],
+    [previous, withImage(duplicate, 'second.jpg'), ['second.jpg']],
+    [withImage(previous, 'first.jpg'), withImage(duplicate, 'second.jpg'), ['first.jpg', 'second.jpg']],
+  ]) {
+    fixture.cues = [first, second];
+    await window.openOcrReview('fixture.json');
+    if (expected.length) assert.match(panel.innerHTML, new RegExp(`data-evidence="${expected.at(-1)}"`));
+    else assert.match(panel.innerHTML, /2 cue<br>trùng/);
+    await click({ openItem: 'ocr:1' });
+    for (const file of expected) {
+      assert.ok(panel.innerHTML.includes(`data-evidence="${file}"`));
+      assert.ok(panel.innerHTML.includes(`data-zoom="${file}"`));
+    }
+    if (expected.length === 2) {
+      assert.match(panel.innerHTML, /Frame cue #001/);
+      assert.match(panel.innerHTML, /Frame cue #002/);
+    }
+    if (!expected.length) assert.match(panel.innerHTML, /Không có ảnh frame trích xuất; đối chiếu text gốc/);
+  }
+  fixture.cues = originalCues;
   fixture.complete = false;
   await window.openOcrReview('fixture.json', { initialState: 'history' });
   for (const button of panel.innerHTML.match(/<button[^>]*data-history-export[^>]*>/g)) assert.match(button, /disabled aria-disabled="true" title="Chờ dịch xong"/);

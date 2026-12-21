@@ -467,13 +467,12 @@ if (typeof document !== 'undefined') {
           const isSelected = k === currentKey;
           const meta = cue.ocrReview?.suggestion?.evidence;
           const ev = OcrReview.evidenceStats(meta);
-          const img = ev.images[0];
           const prevCue = cat === 'duplicate' ? bundle.cues[item.index - 1] : null;
-          const thumbHtml = cat === 'duplicate'
-            ? '<div class="queue-thumb-empty">2 cue<br>trùng</div>'
-            : img
-              ? `<div class="queue-thumb"><img data-evidence="${escape(img.file)}" alt=""><span class="hardsub-mini">${escape(cue.ocrReview?.suggestion?.keep || cue.original)}</span></div>`
-              : '<div class="queue-thumb-empty">Không<br>ảnh</div>';
+          const imageCue = ev.images[0] ? cue : prevCue;
+          const img = OcrReview.evidenceStats(imageCue?.ocrReview?.suggestion?.evidence).images[0];
+          const thumbHtml = img
+            ? `<div class="queue-thumb"><img data-evidence="${escape(img.file)}" alt=""><span class="hardsub-mini">${escape(imageCue.ocrReview?.suggestion?.keep || imageCue.original)}</span></div>`
+            : cat === 'duplicate' ? '<div class="queue-thumb-empty">2 cue<br>trùng</div>' : '<div class="queue-thumb-empty">Không<br>ảnh</div>';
           const idLabel = cat === 'duplicate' && prevCue
             ? `#${pad3(item.index)} · #${pad3(item.index + 1)}`
             : `#${pad3(item.index + 1)}`;
@@ -714,6 +713,8 @@ if (typeof document !== 'undefined') {
     const recIsSecond = cue.original.length >= prevCue.original.length;
     const recIdx = recIsSecond ? idx2 : idx1;
     const diff = OcrReview.charDiffHtml(prevCue.original, cue.original, escape);
+    const frameCues = [[prevCue, idx1], [cue, idx2]].filter(([frameCue], index) =>
+      (index || prevCue !== cue) && OcrReview.evidenceStats(frameCue.ocrReview?.suggestion?.evidence).images[0]);
 
     return `
       <div class="app-topbar">
@@ -749,6 +750,10 @@ if (typeof document !== 'undefined') {
             <div class="tl-seg-b" style="left:${leftB.toFixed(1)}%;width:${Math.min(100 - leftB, widthB).toFixed(1)}%;">#${pad3(idx2)} (${(durB / 1000).toFixed(2)}s)</div>
           </div>
         </div>
+
+        ${frameCues.length ? frameCues.map(([frameCue, index]) => `
+          <div><div class="box-label">Frame cue #${pad3(index)}</div>${renderFrameCard(frameCue)}</div>
+        `).join('') : renderFrameCard(cue)}
 
         <div class="compare-grid">
           <div class="text-box cue-choice${!recIsSecond ? ' recommended' : ''}">
