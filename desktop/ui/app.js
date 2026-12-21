@@ -3427,9 +3427,15 @@ toolbarSortWrap?.addEventListener('click', (e) => {
   }
 });
 
+quickUrlInput.addEventListener('input', () => {
+  quickUrlInput.setAttribute('aria-invalid', 'false');
+  quickSaveError.classList.add('hidden');
+});
+
 quickSaveForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   quickSaveError.classList.add('hidden');
+  quickUrlInput.setAttribute('aria-invalid', 'false');
   const url = quickUrlInput.value.trim();
   if (!url) return;
 
@@ -3442,6 +3448,7 @@ quickSaveForm.addEventListener('submit', async (e) => {
     if (quickSubtitleModeSelect) quickSubtitleModeSelect.value = defaultSubtitleMode;
     await loadState();
   } catch (err) {
+    quickUrlInput.setAttribute('aria-invalid', 'true');
     quickSaveError.textContent = String(err);
     quickSaveError.classList.remove('hidden');
   } finally {

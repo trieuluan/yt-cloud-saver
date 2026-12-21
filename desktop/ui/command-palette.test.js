@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { search } = require('./command-palette');
+const { search, create } = require('./command-palette');
 const ThemePreset = require('./theme-preset');
 
 test('theme presets validate and persist', () => {
@@ -25,4 +25,40 @@ test('search ranks title matches above metadata and supports accents and fuzzy m
   assert.ok(search(entries, 'hgd').some((entry) => entry.title === 'Huge design'));
   assert.deepEqual(search(entries, 'xyz'), []);
   assert.deepEqual(search(entries, ''), entries);
+});
+
+test('Escape restores focus after trigger click and keyboard shortcut', () => {
+  const listeners = {};
+  const element = () => ({
+    listeners: {}, children: [],
+    addEventListener(name, callback) { this.listeners[name] = callback; },
+    appendChild(child) { this.children.push(child); },
+    replaceChildren() { this.children = []; },
+    setAttribute() {}, removeAttribute() {},
+    focus() { document.activeElement = this; },
+  });
+  const body = element();
+  const input = element();
+  const list = element();
+  const overlay = element();
+  overlay.querySelector = (selector) => selector === 'input' ? input : list;
+  global.document = {
+    body, activeElement: body,
+    createElement: () => overlay,
+    addEventListener: (name, callback) => { listeners[name] = callback; },
+  };
+  const trigger = element();
+  const previous = element();
+  try {
+    create({ trigger, getEntries: () => [], onSelect() {}, loadCues() {} });
+    trigger.listeners.click();
+    listeners.keydown({ key: 'Escape', preventDefault() {}, stopImmediatePropagation() {} });
+    assert.equal(document.activeElement, trigger);
+    previous.focus();
+    listeners.keydown({ key: 'k', metaKey: true, preventDefault() {} });
+    listeners.keydown({ key: 'Escape', preventDefault() {}, stopImmediatePropagation() {} });
+    assert.equal(document.activeElement, previous);
+  } finally {
+    delete global.document;
+  }
 });

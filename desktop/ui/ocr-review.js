@@ -829,7 +829,9 @@ if (typeof document !== 'undefined') {
             <span>✎ Đang sửa trực tiếp cue #${pad3(item.index + 1)}</span>
             <span class="mono-time" id="ocrEditStats">${charLen} ký tự · ${lineCount} dòng</span>
           </div>
+          <label class="sr-only" for="ocr-edit-text">Nội dung gốc</label>
           <textarea id="ocr-edit-text" name="text" class="editor-textarea" rows="2">${escape(currentOrig)}</textarea>
+          <label class="sr-only" for="ocr-edit-vi">Bản dịch tiếng Việt</label>
           <input id="ocr-edit-vi" name="translated" class="editor-sub-input" type="text" value="${escape(currentVi)}" placeholder="Bản dịch tiếng Việt..." />
           <div class="editor-actions-row">
             <span class="file-meta">Nhấn Cmd+Enter để lưu và sang mục tiếp</span>

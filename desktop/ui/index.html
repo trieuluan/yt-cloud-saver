@@ -150,6 +150,8 @@
             type="url"
             placeholder="Dán link YouTube để lưu Cloud..."
             autocomplete="off"
+            aria-invalid="false"
+            aria-describedby="quickSaveError"
           />
           <select
             id="quickSubtitleModeSelect"
@@ -162,7 +164,7 @@
           </select>
           <button id="quickSaveBtn" class="btn-primary" type="submit">Lưu Cloud</button>
         </form>
-        <p id="quickSaveError" class="error-text hidden"></p>
+        <p id="quickSaveError" class="error-text hidden" role="alert"></p>
 
         <div id="syncBannerSlot" class="hidden"></div>
 
@@ -423,7 +425,7 @@
           </div>
           <select id="aiModelSelect" class="hidden"></select>
           <div id="geminiThinkingWrap" class="quality-row" style="margin-top:8px; margin-bottom:0">
-            <span class="muted">Gemini Thinking</span>
+            <label class="muted" for="geminiThinkingSelect">Gemini Thinking</label>
             <select id="geminiThinkingSelect">
               <option value="0">Tắt (0 · Tiết kiệm nhất)</option>
               <option value="1024">Nhẹ (1024 tokens · Cân bằng)</option>
@@ -434,7 +436,7 @@
         </div>
 
         <div class="quality-row">
-          <span class="muted">Target Language</span>
+          <label class="muted" for="targetLangSelect">Target Language</label>
           <select id="targetLangSelect">
             <option value="Vietnamese">Vietnamese (Tiếng Việt)</option>
             <option value="English">English</option>
@@ -490,7 +492,7 @@
 
           <div id="ocrSubOpts" class="sub-box-col">
             <div class="quality-row">
-              <span class="sub-title">Vùng quét Hardsub đáy (ROI)</span>
+              <label class="sub-title" for="ocrRegionSelect">Vùng quét Hardsub đáy (ROI)</label>
               <select id="ocrRegionSelect">
                 <option value="auto">Tự động (16:9 &amp; Shorts 9:16)</option>
                 <option value="bottom">Đáy tiêu chuẩn (16:9 · 24%)</option>
@@ -546,7 +548,7 @@
 
             <div class="sub-box-col">
               <div class="quality-row">
-                <span class="sub-title">Whisper Model</span>
+                <label class="sub-title" for="whisperModelSelect">Whisper Model</label>
                 <select id="whisperModelSelect">
                   <option value="tiny">tiny (~75 MB · Fastest)</option>
                   <option value="base">base (~142 MB · Balanced)</option>
@@ -645,7 +647,7 @@
 
           <div class="sub-box-col">
             <div class="quality-row">
-              <span class="sub-title">Spoken Language</span>
+              <label class="sub-title" for="whisperLangSelect">Spoken Language</label>
               <select id="whisperLangSelect">
                 <option value="auto">Auto-detect (Recommended)</option>
                 <option value="zh">Chinese (中文 · zh)</option>

@@ -65,7 +65,7 @@ const CommandPalette = (() => {
     const choose = (index) => { const result = results[index]; if (result) { close(); onSelect(result); } };
     const open = () => {
       if (!overlay.hidden) return;
-      previousFocus = document.activeElement;
+      previousFocus = document.activeElement === document.body ? trigger : document.activeElement;
       overlay.hidden = false;
       input.value = '';
       selected = 0;
@@ -80,7 +80,7 @@ const CommandPalette = (() => {
         return true;
       }, () => current === sequence);
     };
-    trigger.addEventListener('click', open);
+    trigger.addEventListener('click', () => { open(); previousFocus = trigger; });
     overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
     input.addEventListener('input', () => { selected = 0; render(); });
     document.addEventListener('keydown', (event) => {
