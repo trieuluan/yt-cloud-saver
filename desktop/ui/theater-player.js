@@ -716,6 +716,12 @@ const TheaterPlayer = (() => {
       const miniTime = container.querySelector('#tpMiniTime');
       if (miniTime) miniTime.textContent = `${formatTime(pos)} / ${formatTime(dur)}`;
       const miniProgressFill = container.querySelector('#tpMiniProgressFill');
+      const miniProgress = container.querySelector('#tpMiniProgress');
+      if (miniProgress) {
+        miniProgress.setAttribute('aria-valuemax', String(Math.floor(dur)));
+        miniProgress.setAttribute('aria-valuenow', String(Math.floor(pos)));
+        miniProgress.setAttribute('aria-valuetext', `${formatTime(pos)} / ${formatTime(dur)}`);
+      }
       if (miniProgressFill && dur > 0) {
         miniProgressFill.style.width = `${Math.min(100, Math.max(0, (pos / dur) * 100))}%`;
       }
@@ -941,7 +947,7 @@ const TheaterPlayer = (() => {
                 <button type="button" class="tp-mini-stage-btn" data-tp-mini-expand aria-label="Mở rộng về Theater" title="Mở rộng về Theater">${ICONS.fullscreenEnter}</button>
                 <button type="button" class="tp-mini-stage-btn" data-tp-mini-close aria-label="Đóng trình phát" title="Đóng trình phát">${ICONS.close}</button>
               </div>
-              <div class="tp-mini-progress" aria-hidden="true">
+              <div id="tpMiniProgress" class="tp-mini-progress" role="slider" tabindex="0" aria-label="Tua video" aria-valuemin="0" aria-valuemax="${Math.floor(resumeDur)}" aria-valuenow="${Math.floor(resumePos)}" aria-valuetext="${formatTime(resumePos)} / ${formatTime(resumeDur)}">
                 <div id="tpMiniProgressFill" class="tp-mini-progress-fill" style="width:${resumePct}%"></div>
               </div>
               <div id="tpSeekRipple" class="tp-seek-ripple" aria-live="polite"></div>
@@ -1196,7 +1202,7 @@ const TheaterPlayer = (() => {
       const v = container.querySelector('#tpVideo');
       if (!v) return;
       const dur = Number(v.duration) || Number(currentItem?.durationSec) || 0;
-      if (dur <= 0) return;
+      if (!Number.isFinite(dur) || dur <= 0) return;
       const clamped = Math.max(0, Math.min(1, frac));
       clearTimeout(seekTimer);
       pendingSeekTarget = null;
@@ -1338,6 +1344,17 @@ const TheaterPlayer = (() => {
     }, { passive: false });
 
     const onDocKeydown = (event) => {
+      if (container.classList?.contains('tp-mini') && event.target.closest('#tpMiniProgress')) {
+        const video = container.querySelector('#tpVideo');
+        const duration = Number(video?.duration) || Number(currentItem?.durationSec) || 0;
+        if (!Number.isFinite(duration) || duration <= 0) return;
+        const position = Number(video.currentTime) || 0;
+        const target = { ArrowLeft: position - 5, ArrowDown: position - 5, ArrowRight: position + 5, ArrowUp: position + 5, Home: 0, End: duration }[event.key];
+        if (target === undefined) return;
+        event.preventDefault();
+        seekToFraction(target / duration);
+        return;
+      }
       if (!currentItem || container.classList?.contains('tp-mini') || !container.isConnected || !container.getClientRects().length || event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])') || event.altKey || event.ctrlKey || event.metaKey) return;
       if (event.key === 'Escape' && settingsView) {
         event.preventDefault();
@@ -1419,8 +1436,9 @@ const TheaterPlayer = (() => {
         return;
       }
 
-      const timeline = e.target.closest('#tpTimeline');
+      const timeline = e.target.closest('#tpTimeline, #tpMiniProgress');
       if (!timeline) return;
+      if (timeline.id === 'tpMiniProgress') timeline.focus();
       isScrubbing = true;
       timeline.classList.add('is-scrubbing');
       const rect = timeline.getBoundingClientRect();
@@ -1435,10 +1453,12 @@ const TheaterPlayer = (() => {
         timeline.classList.remove('is-scrubbing');
         win.removeEventListener?.('pointermove', onMove);
         win.removeEventListener?.('pointerup', onUp);
+        win.removeEventListener?.('pointercancel', onUp);
         showControls();
       };
       win.addEventListener?.('pointermove', onMove);
       win.addEventListener?.('pointerup', onUp);
+      win.addEventListener?.('pointercancel', onUp);
     });
 
     container.addEventListener('input', (e) => {

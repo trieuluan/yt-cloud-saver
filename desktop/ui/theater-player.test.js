@@ -326,6 +326,26 @@ test('mini playback keeps its icon between frames and toggles state', async () =
   } finally { env.cleanup(); }
 });
 
+test('mini timeline supports pointer dragging and keyboard seeking', async () => {
+  const env = createMockDomEnv();
+  try {
+    await env.controller.openVideo({ videoId: 'mini-seek' });
+    env.container.classList.add('tp-mini');
+    const slider = env.getNode('#tpMiniProgress');
+    slider.closest = (selector) => selector.includes('#tpMiniProgress') ? slider : null;
+    env.handlers.pointerdown({ target: slider, clientX: 125 });
+    assert.equal(env.video.currentTime, 60);
+    env.winHandlers.pointermove({ clientX: 150 });
+    env.winHandlers.pointerup();
+    assert.equal(env.video.currentTime, 120);
+    let prevented = false;
+    env.handlers.keydown({ target: slider, key: 'ArrowLeft', preventDefault() { prevented = true; } });
+    assert.equal(env.video.currentTime, 115);
+    assert.equal(slider.getAttribute('aria-valuenow'), '115');
+    assert.equal(prevented, true);
+  } finally { env.cleanup(); }
+});
+
 test('relative seek bursts update the UI immediately and commit once', async () => {
   const env = createMockDomEnv();
   try {
