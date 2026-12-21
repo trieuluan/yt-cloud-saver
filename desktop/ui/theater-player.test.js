@@ -131,7 +131,7 @@ test('shortcutAction maps player shortcuts without intercepting other keys', () 
 test('pause survives metadata reload and play toggle resumes', async () => {
   const saved = { document: global.document, fetch: global.fetch, requestAnimationFrame: global.requestAnimationFrame, cancelAnimationFrame: global.cancelAnimationFrame };
   const handlers = {};
-  const element = () => ({ dataset: {}, classList: { add() {}, remove() {}, toggle() {} }, style: {}, setAttribute() {}, getAttribute() {}, closest() { return null; } });
+  const element = () => ({ dataset: {}, classList: { add() {}, remove() {}, toggle() {} }, style: {}, setAttribute() {}, getAttribute() {}, closest() { return null; }, querySelector() { return null; }, insertBefore(child) { child.parentNode = this; }, appendChild(child) { child.parentNode = this; } });
   const nodes = new Map();
   const video = Object.assign(element(), {
     paused: true, duration: 100, currentTime: 0, buffered: { length: 0 }, plays: 0,
@@ -218,6 +218,9 @@ function createMockDomEnv({ subResponse = null, prefs = {}, layoutMemory, onExpa
       closest() { return null; },
       getBoundingClientRect() { return { left: 100, width: 50, top: 0, height: 38 }; },
       focus() {},
+      appendChild(child) { child.parentNode = this; return child; },
+      insertBefore(child) { child.parentNode = this; return child; },
+      querySelector() { return null; },
     };
     return el;
   };
@@ -635,6 +638,181 @@ test('theater mode toggles via shortcut t, collapses rail, and persists prefs', 
     env.handlers.click({ target: expandBtn });
     assert.equal(env.getNode('.tp-rail').classList.contains('is-collapsed'), false);
     assert.deepEqual(env.savedPrefs.at(-1), { theaterRailCollapsed: false });
+  } finally { env.cleanup(); }
+});
+
+test('rail menus retain scroll, restore playlist and expand a collapsed non-theater rail', async () => {
+  const env = createMockDomEnv({ subResponse: { cues: [{ startMs: 0, endMs: 2000, translated: 'Xin chào' }] } });
+  try {
+    await env.controller.openVideo({ videoId: 'rail-menu' }, null, { openPlaylistTab: true });
+    const click = (selector, attribute, value) => {
+      const target = { closest: (query) => query === selector ? target : (query === '#tpSettingsMenu' ? env.getNode(query) : null), getAttribute: () => value };
+      env.handlers.click({ target, stopPropagation() {} });
+    };
+    click('#tpRailCollapseBtn');
+    assert.equal(env.getNode('.tp-rail').classList.contains('is-collapsed'), true);
+    click('#tpSettingsBtn');
+    assert.equal(env.getNode('.tp-rail').classList.contains('is-collapsed'), true);
+    assert.equal(env.getNode('#tpSettingsMenu').parentNode, env.getNode('#tpStage'));
+    click('[data-tp-snav]', 'data-tp-snav', 'dubbing');
+    const menu = env.getNode('#tpSettingsMenu');
+    assert.equal(env.getNode('.tp-rail').classList.contains('is-collapsed'), false);
+    assert.equal(menu.parentNode, env.getNode('#tpRailMenu'));
+    let body = { scrollTop: 73 };
+    env.getNode('#tpSettingsMenu').querySelector = () => body;
+    const originalDescriptor = Object.getOwnPropertyDescriptor(menu, 'innerHTML');
+    Object.defineProperty(menu, 'innerHTML', { get: originalDescriptor.get, set(value) { originalDescriptor.set.call(this, value); body = { scrollTop: 0 }; } });
+    click('[data-tp-smultivoice]', 'data-tp-smultivoice', '1');
+    assert.equal(body.scrollTop, 73);
+    click('#tpRailMenuClose');
+    assert.equal(env.getNode('.tp-rail-open').classList.contains('has-menu'), false);
+    assert.match(env.getNode('#tpDrawerBody').innerHTML, /danh sách phát/i);
+    click('#tpFontBtn');
+    assert.equal(env.getNode('#tpSubPop').classList.contains('hidden'), false);
+    env.handlers.keydown({ key: 'Escape', target: { closest: () => null }, preventDefault() {} });
+    assert.equal(env.getNode('.tp-rail-open').classList.contains('has-menu'), false);
+    assert.equal(env.getNode('#tpSubPop').classList.contains('hidden'), true);
+    assert.match(env.getNode('#tpDrawerBody').innerHTML, /danh sách phát/i);
+  } finally { env.cleanup(); }
+});
+
+test('root, speed and subtitles remain stage popups; dubbing and subtitle tune use the rail', async () => {
+  const env = createMockDomEnv({ subResponse: { cues: [{ startMs: 0, endMs: 20000, translated: 'Xin chào' }] } });
+  try {
+    await env.controller.openVideo({ videoId: 'settings-placement' });
+    const click = (selector, value) => {
+      const target = { closest: (query) => query === selector ? target : (selector === '[data-tp-snav]' && query === '#tpSettingsMenu' ? env.getNode(query) : null), getAttribute: () => value };
+      env.handlers.click({ target });
+    };
+    const stage = env.getNode('#tpStage');
+    const rail = env.getNode('.tp-rail-open');
+    const settings = env.getNode('#tpSettingsMenu');
+    const railMenu = env.getNode('#tpRailMenu');
+    click('#tpSettingsBtn');
+    for (const view of ['speed', 'subtitles', 'root']) {
+      click('[data-tp-snav]', view);
+      assert.equal(settings.parentNode, stage);
+      assert.equal(rail.classList.contains('has-menu'), false);
+    }
+    click('[data-tp-snav]', 'dubbing');
+    assert.equal(settings.parentNode, railMenu);
+    assert.equal(rail.classList.contains('has-menu'), true);
+    click('[data-tp-snav]', 'root');
+    assert.equal(settings.parentNode, stage);
+    assert.equal(rail.classList.contains('has-menu'), false);
+    click('[data-tp-snav]', 'fontsize');
+    assert.equal(env.getNode('#tpSubPop').classList.contains('hidden'), false);
+    assert.equal(rail.classList.contains('has-menu'), true);
+    click('#tpRailMenuClose');
+    assert.equal(rail.classList.contains('has-menu'), false);
+    assert.equal(env.getNode('#tpSubPop').classList.contains('hidden'), true);
+    click('#tpTheaterBtn');
+    click('#tpSettingsBtn');
+    click('[data-tp-snav]', 'speed');
+    assert.equal(settings.parentNode, stage);
+    assert.equal(rail.classList.contains('has-menu'), false);
+    click('[data-tp-snav]', 'dubbing');
+    assert.equal(settings.parentNode, railMenu);
+    assert.equal(railMenu.parentNode, stage);
+    click('#tpRailMenuClose');
+    click('#tpTheaterBtn');
+    global.document.fullscreenElement = stage;
+    env.handlers.fullscreenchange();
+    click('#tpSettingsBtn');
+    click('[data-tp-snav]', 'subtitles');
+    assert.equal(settings.parentNode, stage);
+    assert.equal(rail.classList.contains('has-menu'), false);
+  } finally { env.cleanup(); }
+});
+
+test('manual wheel pauses cue autoscroll until explicitly resumed', async () => {
+  const env = createMockDomEnv({ subResponse: { cues: [{ startMs: 0, endMs: 20000, translated: 'Xin chào' }] } });
+  try {
+    await env.controller.openVideo({ videoId: 'scroll' });
+    let scrolled = 0;
+    const row = env.getNode('.tp-cue-row[data-cue-idx="0"]');
+    row.scrollIntoView = () => { scrolled++; };
+    env.handlers.wheel({ target: { closest: (selector) => selector === '#tpDrawerBody' }, deltaY: 100 });
+    env.tick();
+    assert.equal(scrolled, 0);
+    const button = env.getNode('#tpAutoScrollBtn');
+    button.closest = (selector) => selector === '#tpAutoScrollBtn' ? button : null;
+    env.handlers.click({ target: button });
+    env.tick();
+    assert.equal(scrolled, 1);
+  } finally { env.cleanup(); }
+});
+
+test('fullscreen and theater float settings while PiP keeps them in the rail', async () => {
+  const env = createMockDomEnv({ subResponse: { cues: [{ startMs: 0, endMs: 20000, translated: 'Xin chào' }] } });
+  try {
+    await env.controller.openVideo({ videoId: 'fullscreen-menu' }, null, { openPlaylistTab: true });
+    const click = (selector, value) => {
+      const target = { closest: (query) => query === selector ? target : (query === '#tpSettingsMenu' ? env.getNode(query) : null), getAttribute: () => value };
+      env.handlers.click({ target, stopPropagation() {} });
+    };
+    click('#tpSettingsBtn');
+    click('[data-tp-snav]', 'dubbing');
+    const menu = env.getNode('#tpRailMenu');
+    const body = { scrollTop: 85 };
+    env.getNode('#tpSettingsMenu').querySelector = () => body;
+    const stage = env.getNode('#tpStage');
+    const rail = env.getNode('.tp-rail-open');
+    stage.requestFullscreen = () => { global.document.fullscreenElement = stage; return Promise.resolve(); };
+    click('#tpFullscreenBtn');
+    assert.equal(menu.classList.contains('is-visible'), true);
+    env.handlers.fullscreenchange();
+    assert.equal(menu.parentNode, stage);
+    assert.equal(menu.classList.contains('is-floating'), true);
+    assert.equal(menu.classList.contains('is-visible'), true);
+    assert.match(env.getNode('#tpSettingsMenu').innerHTML, /Thuyết minh AI/);
+    assert.equal(body.scrollTop, 85);
+    click('#tpTheaterBtn');
+    assert.equal(menu.parentNode, stage);
+    assert.equal(menu.classList.contains('is-visible'), true);
+    global.document.fullscreenElement = null;
+    env.handlers.fullscreenchange();
+    assert.equal(menu.parentNode, stage);
+    env.handlers.keydown({ key: 't', target: { closest: () => null }, preventDefault() {} });
+    assert.equal(menu.parentNode, rail);
+    assert.equal(menu.classList.contains('is-floating'), false);
+    assert.equal(rail.classList.contains('has-menu'), true);
+    assert.match(env.getNode('#tpSettingsMenu').innerHTML, /Thuyết minh AI/);
+    assert.equal(body.scrollTop, 85);
+    click('#tpTheaterBtn');
+    assert.equal(menu.parentNode, stage);
+    assert.equal(menu.classList.contains('is-floating'), true);
+    assert.equal(menu.classList.contains('is-visible'), true);
+    assert.equal(body.scrollTop, 85);
+    click('#tpTheaterBtn');
+    assert.equal(menu.parentNode, rail);
+    assert.match(env.getNode('#tpSettingsMenu').innerHTML, /Thuyết minh AI/);
+    global.document.pictureInPictureElement = env.video;
+    env.video.onenterpictureinpicture();
+    assert.equal(menu.parentNode, rail);
+    assert.equal(menu.classList.contains('is-visible'), true);
+    click('#tpRailMenuClose');
+    click('#tpSettingsBtn');
+    click('[data-tp-snav]', 'dubbing');
+    assert.equal(menu.parentNode, rail);
+    assert.equal(menu.classList.contains('is-floating'), false);
+    global.document.pictureInPictureElement = null;
+    env.video.onleavepictureinpicture();
+    assert.equal(menu.parentNode, rail);
+    assert.equal(body.scrollTop, 85);
+    global.document.fullscreenElement = stage;
+    env.handlers.fullscreenchange();
+    click('#tpRailMenuClose');
+    assert.equal(menu.classList.contains('is-visible'), false);
+    click('#tpFontBtn');
+    assert.equal(menu.parentNode, stage);
+    assert.equal(env.getNode('#tpSubPop').classList.contains('hidden'), false);
+    global.document.fullscreenElement = null;
+    env.handlers.fullscreenchange();
+    assert.equal(menu.parentNode, rail);
+    assert.equal(env.getNode('#tpSubPop').classList.contains('hidden'), false);
+    env.handlers.keydown({ key: 'Escape', target: { closest: () => null }, preventDefault() {} });
+    assert.equal(menu.classList.contains('is-visible'), false);
   } finally { env.cleanup(); }
 });
 

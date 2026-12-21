@@ -10030,6 +10030,21 @@ body.tp-cinema-active .sidebar .drive-status.connected {
   }
 }
 
+.tp-rail-menu { display: none; flex: 1; min-height: 0; flex-direction: column; }
+.tp-rail-open.has-menu > :not(.tp-rail-menu) { display: none; }
+.tp-rail-open.has-menu > .tp-rail-menu { display: flex; }
+.tp-rail-menu-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-bottom: 1px solid #212836; }
+.tp-rail-menu .tp-settings-menu, .tp-rail-menu .tp-settings-menu.is-wide, .tp-rail-menu .tp-sub-pop {
+  position: static; width: auto; max-height: none; min-height: 0; flex: 1; border: 0; border-radius: 0; box-shadow: none; background: transparent; transform: none;
+}
+.tp-rail-menu .tp-settings-menu:not(.is-open), .tp-rail-menu .tp-sub-pop.hidden { display: none; }
+.tp-stage > .tp-rail-menu.is-floating.is-visible {
+  display: flex; position: absolute; z-index: 28; right: 12px; bottom: 56px;
+  width: min(386px, calc(100% - 24px)); max-height: calc(100% - 68px);
+  border: 1px solid #2a3346; border-radius: 12px; background: #161b25;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.72); overflow: hidden;
+}
+
 .tp-feedback {
   position: absolute;
   z-index: 9;

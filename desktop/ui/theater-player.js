@@ -412,7 +412,7 @@ const TheaterPlayer = (() => {
 
       const layoutEl = container.querySelector('.theater-layout');
       const railEl = container.querySelector('.tp-rail');
-      const collapsed = theaterMode && theaterRailCollapsed;
+      const collapsed = theaterRailCollapsed;
       if (layoutEl) layoutEl.classList.toggle('is-rail-collapsed', collapsed);
       if (railEl) railEl.classList.toggle('is-collapsed', collapsed);
 
@@ -527,6 +527,7 @@ const TheaterPlayer = (() => {
 
     const renderSubPopover = () => {
       const pop = container.querySelector('#tpSubPop');
+      syncRailMenu();
       const deck = container.querySelector('.tp-deck');
       if (deck) deck.classList.toggle('menu-open', isAnyOverlayOpen());
       if (!pop) return;
@@ -539,6 +540,7 @@ const TheaterPlayer = (() => {
       const presets = FONT_SIZES;
       const hasOcrBox = Boolean(subBundle?.hardsubBox);
       const xLabel = Math.abs(subPosX - 50) < 2 ? 'Giữa' : `${Math.round(subPosX)}%`;
+      const scrollTop = pop.querySelector?.('.pop-body')?.scrollTop || 0;
       pop.innerHTML = `
         <div class="pop-hd">
           <div class="pop-hdl">
@@ -591,7 +593,46 @@ const TheaterPlayer = (() => {
             <button id="tpResetSubPosBtn" class="btn-xs" type="button">↺ Đặt lại</button>
           </div>
         </div>`;
+      const body = pop.querySelector?.('.pop-body');
+      if (body) body.scrollTop = scrollTop;
       syncSubOverlayGeometry();
+    };
+
+    const syncRailMenu = () => {
+      const railSettings = settingsView === 'dubbing' || settingsView === 'fontsize';
+      const open = Boolean(railSettings || subTuneOpen);
+      const rail = container.querySelector('.tp-rail-open');
+      const stage = container.querySelector('#tpStage');
+      const menu = container.querySelector('#tpRailMenu');
+      const settings = container.querySelector('#tpSettingsMenu');
+      const settingsDestination = railSettings ? menu : stage;
+      const floating = Boolean(stage && (theaterMode || document.fullscreenElement === stage));
+      const destination = floating ? stage : rail;
+      menu?.classList.toggle('is-floating', floating);
+      menu?.classList.toggle('is-visible', open);
+      rail?.classList.toggle('has-menu', open && !floating);
+      if (open && !floating && theaterRailCollapsed) {
+        theaterRailCollapsed = false;
+        syncControlBarState();
+        onSavePrefs?.({ theaterRailCollapsed });
+      }
+      if (menu && destination && menu.parentNode !== destination) {
+        const body = container.querySelector(settingsView ? '#tpSettingsMenu' : '#tpSubPop')?.querySelector('.pop-body');
+        const menuScroll = settings?.scrollTop || 0;
+        const bodyScroll = body?.scrollTop || 0;
+        if (floating) destination.appendChild(menu);
+        else destination.insertBefore(menu, destination.firstChild);
+        if (settings) settings.scrollTop = menuScroll;
+        if (body) body.scrollTop = bodyScroll;
+      }
+      if (settings && settingsDestination && settings.parentNode !== settingsDestination) {
+        const scrollTop = settings.scrollTop;
+        const body = settings.querySelector?.('.pop-body');
+        const bodyScrollTop = body?.scrollTop || 0;
+        settingsDestination.appendChild(settings);
+        settings.scrollTop = scrollTop;
+        if (body) body.scrollTop = bodyScrollTop;
+      }
     };
 
     const renderSettingsMenu = () => {
@@ -599,6 +640,7 @@ const TheaterPlayer = (() => {
       const btn = container.querySelector('#tpSettingsBtn');
       const deck = container.querySelector('.tp-deck');
       const isOpen = Boolean(settingsView);
+      syncRailMenu();
       if (btn) {
         btn.classList.toggle('is-open', isOpen);
         btn.setAttribute('aria-expanded', String(isOpen));
@@ -609,6 +651,10 @@ const TheaterPlayer = (() => {
       menu.classList.toggle('is-wide', settingsView === 'dubbing');
       if (!isOpen) return;
 
+      const scrollTop = menu.scrollTop;
+      const bodyScrollTop = menu.querySelector?.('.pop-body')?.scrollTop || 0;
+
+      try {
       const cuesReady = hasSubCues();
       const prefs = getPlayerPrefs() || {};
       const duckVal = prefs.dubDuckMode === 'mute_original' ? 0 : Number(prefs.dubVolume ?? 0.15);
@@ -799,6 +845,11 @@ const TheaterPlayer = (() => {
             </div>
           </div>`;
       }
+      } finally {
+        menu.scrollTop = scrollTop;
+        const body = menu.querySelector?.('.pop-body');
+        if (body) body.scrollTop = bodyScrollTop;
+      }
     };
 
     const stopPreviewVoice = () => {
@@ -930,6 +981,7 @@ const TheaterPlayer = (() => {
           v.ontimeupdate = null;
           v.onseeking = null;
           v.onended = null;
+          v.onenterpictureinpicture = v.onleavepictureinpicture = null;
           v.pause();
           v.muted = true;
           v.removeAttribute('src');
@@ -1325,6 +1377,7 @@ const TheaterPlayer = (() => {
 
       const bodyEl = container.querySelector('#tpDrawerBody');
       if (bodyEl) {
+        const scrollTop = bodyEl.scrollTop;
         if (activeDrawerTab === 'playlist') {
           const base = getServerBase();
           const curIdx = Math.max(0, playlist.findIndex((p) => p.videoId === currentItem.videoId));
@@ -1371,6 +1424,7 @@ const TheaterPlayer = (() => {
                 </div>`).join('')
             : `<p class="empty" style="padding:16px 8px;">${cues.length ? 'Không tìm thấy câu thoại phù hợp.' : 'Video này chưa có phụ đề dịch. Bấm "Dịch AI" từ thư viện để tạo phụ đề.'}</p>`;
         }
+        bodyEl.scrollTop = scrollTop;
       }
 
       const resumeMeta = container.querySelector('#tpResumeSubCount');
@@ -1509,7 +1563,6 @@ const TheaterPlayer = (() => {
                 </div>
               </div>
               <div id="tpSettingsMenu" class="tp-settings-menu" role="menu" aria-label="Cài đặt trình phát"></div>
-              <div id="tpSubPop" class="tp-sub-pop hidden" role="dialog" aria-label="Cỡ chữ và đè hardsub"></div>
               <div class="tp-deck">
                 <div class="tp-scrubber-row">
                   <div id="tpTimeline" class="tp-timeline" role="slider" aria-label="Thanh tua video" aria-valuemin="0" aria-valuemax="${Math.floor(resumeDur)}" aria-valuenow="${Math.floor(resumePos)}" tabindex="0">
@@ -1593,8 +1646,12 @@ const TheaterPlayer = (() => {
             </div>
           </div>
 
-          <aside class="tp-rail${theaterMode && theaterRailCollapsed ? ' is-collapsed' : ''}" aria-label="Phụ đề và danh sách phát">
+          <aside class="tp-rail${theaterRailCollapsed ? ' is-collapsed' : ''}" aria-label="Phụ đề và danh sách phát">
             <div class="tp-rail-open">
+              <div id="tpRailMenu" class="tp-rail-menu">
+                <div class="tp-rail-menu-head"><strong>Tuỳ chỉnh</strong><button id="tpRailMenuClose" class="btn-ghost btn-xs" type="button" aria-label="Đóng cài đặt">×</button></div>
+                <div id="tpSubPop" class="tp-sub-pop hidden" role="dialog" aria-label="Cỡ chữ và đè hardsub"></div>
+              </div>
               <div class="tp-rail-head">
                 <div class="tp-rail-title-row">
                   <div class="tp-rail-title" title="${escapeHtml(currentItem.title)}">${escapeHtml(currentItem.title)}</div>
@@ -1841,6 +1898,7 @@ const TheaterPlayer = (() => {
       theaterMode = force === null ? !theaterMode : Boolean(force);
       theaterRailCollapsed = theaterMode;
       syncControlBarState();
+      syncRailMenu();
       syncSubOverlayGeometry();
       if (onSavePrefs) onSavePrefs({ theaterMode, theaterRailCollapsed });
       showControls();
@@ -1913,11 +1971,21 @@ const TheaterPlayer = (() => {
     });
 
     container.addEventListener('wheel', (event) => {
+      if (event.target.closest('#tpDrawerBody')) {
+        autoScrollCues = false;
+        container.querySelector('#tpAutoScrollBtn')?.classList.remove('is-on');
+      }
       if (!event.target.closest('#tpVolArea')) return;
       event.preventDefault();
       adjustVolumeBy(event.deltaY < 0 ? 0.05 : -0.05);
       showControls();
     }, { passive: false });
+
+    container.addEventListener('touchstart', (event) => {
+      if (!event.target.closest('#tpDrawerBody')) return;
+      autoScrollCues = false;
+      container.querySelector('#tpAutoScrollBtn')?.classList.remove('is-on');
+    }, { passive: true });
 
     const onDocKeydown = (event) => {
       if (container.classList?.contains('tp-mini') && event.target.closest('#tpMiniProgress')) {
@@ -1931,7 +1999,7 @@ const TheaterPlayer = (() => {
         seekToFraction(target / duration);
         return;
       }
-      if (!currentItem || container.classList?.contains('tp-mini') || !container.isConnected || !container.getClientRects().length || event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])') || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (!currentItem || container.classList?.contains('tp-mini') || !container.isConnected || !container.getClientRects().length || (event.key !== 'Escape' && event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) || event.altKey || event.ctrlKey || event.metaKey) return;
       if (event.key === 'Escape' && isAnyOverlayOpen()) {
         event.preventDefault();
         settingsView = null;
@@ -1973,6 +2041,7 @@ const TheaterPlayer = (() => {
     document.addEventListener('keydown', onDocKeydown);
 
     const onFullscreenChange = () => {
+      syncRailMenu();
       syncControlBarState();
       syncSubOverlayGeometry();
     };
@@ -2101,13 +2170,22 @@ const TheaterPlayer = (() => {
     });
 
     container.addEventListener('click', (e) => {
-      if (settingsView && !e.target.closest('#tpSettingsMenu') && !e.target.closest('#tpSettingsBtn')) {
+      if (e.target.closest('#tpRailMenuClose')) {
+        settingsView = null;
+        subTuneOpen = false;
+        renderSettingsMenu();
+        renderSubPopover();
+        syncControlBarState();
+        return;
+      }
+      const railSettings = settingsView === 'dubbing' || settingsView === 'fontsize';
+      if (settingsView && !e.target.closest('#tpSettingsMenu') && !e.target.closest('#tpSettingsBtn') && !(railSettings && (e.target.closest('#tpRailMenu') || e.target.closest('#tpFullscreenBtn') || e.target.closest('#tpTheaterBtn') || e.target.closest('#tpPipBtn')))) {
         settingsView = null;
         renderSettingsMenu();
         showControls();
         if (e.target.id === 'tpVideo') return;
       }
-      if (subTuneOpen && !e.target.closest('#tpSubPop') && !e.target.closest('#tpSubTuneBtn') && !e.target.closest('#tpFontBtn') && !e.target.closest('#tpSubOverlay')) {
+      if (subTuneOpen && !e.target.closest('#tpSubPop') && !e.target.closest('#tpSubTuneBtn') && !e.target.closest('#tpFontBtn') && !e.target.closest('#tpSubOverlay') && !e.target.closest('#tpRailMenu') && !e.target.closest('#tpFullscreenBtn') && !e.target.closest('#tpTheaterBtn') && !e.target.closest('#tpPipBtn')) {
         subTuneOpen = false;
         renderSubPopover();
         syncControlBarState();
