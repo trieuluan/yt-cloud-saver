@@ -1113,7 +1113,7 @@ async fn rewhisper_subtitle_cache(
     let max = load_config(&state.data_dir).max_subtitle_backups;
     let (video_id, title) = translate::prepare_rewhisper_from_cache(&state.data_dir, &file_name, max)?;
     let is_youtube = media_probe::is_youtube_id(&video_id);
-    let title = if is_youtube { translate::resolve_youtube_title_if_missing(&video_id, title).await } else { title };
+    let title = if is_youtube && !qa_isolated() { translate::resolve_youtube_title_if_missing(&video_id, title).await } else { title };
     let url = if is_youtube { format!("https://www.youtube.com/watch?v={video_id}") } else { String::new() };
     Ok(state.jobs.enqueue_translate(url, video_id, title).await)
 }
@@ -1126,7 +1126,7 @@ async fn reocr_subtitle_cache(
     let max = load_config(&state.data_dir).max_subtitle_backups;
     let (video_id, title) = translate::prepare_reocr_from_cache(&state.data_dir, &file_name, max)?;
     let is_youtube = media_probe::is_youtube_id(&video_id);
-    let title = if is_youtube { translate::resolve_youtube_title_if_missing(&video_id, title).await } else { title };
+    let title = if is_youtube && !qa_isolated() { translate::resolve_youtube_title_if_missing(&video_id, title).await } else { title };
     let url = if is_youtube { format!("https://www.youtube.com/watch?v={video_id}") } else { String::new() };
     Ok(state.jobs.enqueue_translate(url, video_id, title).await)
 }
@@ -1141,6 +1141,127 @@ async fn backup_subtitles_cloud(state: State<'_, AppState>) -> Result<usize, Str
 async fn restore_subtitles_cloud(state: State<'_, AppState>) -> Result<usize, String> {
     let cfg = load_config(&state.data_dir);
     translate::restore_subtitles_from_cloud(&state.data_dir, &state.bin_dir, &cfg.rclone_remote).await
+}
+
+#[tauri::command]
+async fn restore_single_subtitle_cloud(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> Result<SubtitleSummary, String> {
+    if qa_isolated() {
+        return Err("Bị tắt ở chế độ QA cô lập".to_string());
+    }
+    let cfg = load_config(&state.data_dir);
+    translate::restore_single_subtitle_from_cloud(
+        &state.data_dir,
+        &state.bin_dir,
+        &cfg.rclone_remote,
+        &video_id,
+        &cfg.target_lang,
+    )
+    .await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeVideoInput {
+    video_id: String,
+    local_path: Option<String>,
+    duration_sec: Option<f64>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeVideoResult {
+    video_id: String,
+    probe: library_meta::LanguageProbeRecord,
+}
+
+#[tauri::command]
+async fn probe_video_languages(
+    state: State<'_, AppState>,
+    items: Vec<ProbeVideoInput>,
+) -> Result<Vec<ProbeVideoResult>, String> {
+    if qa_isolated() {
+        return Err("Bị tắt ở chế độ QA cô lập".to_string());
+    }
+    let cfg = load_config(&state.data_dir);
+    let meta_snapshot = state.library_meta.snapshot().await;
+    let mut results = Vec::new();
+    for item in items {
+        if let Some(existing) = meta_snapshot
+            .videos
+            .get(&item.video_id)
+            .and_then(|v| v.lang_probe.as_ref())
+            .filter(|p| translate::languages_match(&p.target_lang, &cfg.target_lang))
+        {
+            results.push(ProbeVideoResult {
+                video_id: item.video_id,
+                probe: existing.clone(),
+            });
+            continue;
+        }
+        let is_youtube = media_probe::is_youtube_id(&item.video_id);
+        let url = if is_youtube {
+            format!("https://www.youtube.com/watch?v={}", item.video_id)
+        } else {
+            String::new()
+        };
+        let local_path_buf = item.local_path.as_deref().map(PathBuf::from);
+        let probe = translate::probe_target_language(
+            &state.data_dir,
+            &state.bin_dir,
+            &cfg,
+            &url,
+            &item.video_id,
+            local_path_buf.as_deref(),
+            item.duration_sec,
+        )
+        .await?;
+        let _ = state
+            .library_meta
+            .upsert_lang_probe(&item.video_id, probe.clone())
+            .await;
+        results.push(ProbeVideoResult {
+            video_id: item.video_id,
+            probe,
+        });
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+async fn enqueue_gallery_translate(
+    state: State<'_, AppState>,
+    video_id: String,
+    title: String,
+    force_source: Option<String>,
+    local_path: Option<String>,
+    allow_auto_skip: Option<bool>,
+) -> Result<Job, String> {
+    let is_youtube = media_probe::is_youtube_id(&video_id);
+    let resolved_title = if is_youtube && !qa_isolated() {
+        translate::resolve_youtube_title_if_missing(&video_id, title).await
+    } else {
+        title
+    };
+    let url = if is_youtube {
+        format!("https://www.youtube.com/watch?v={video_id}")
+    } else {
+        String::new()
+    };
+    let auto_skip = allow_auto_skip.unwrap_or_else(|| force_source.is_none());
+    Ok(state
+        .jobs
+        .enqueue_translate_full(
+            url,
+            video_id,
+            resolved_title,
+            auto_skip,
+            local_path,
+            force_source,
+        )
+        .await)
 }
 
 #[derive(Serialize)]
@@ -1188,11 +1309,12 @@ async fn save_url(
     if !is_valid_youtube_url(&trimmed) {
         return Err("Vui lòng nhập URL YouTube hợp lệ (https://youtube.com/... hoặc https://youtu.be/...)".to_string());
     }
+    let video_id = jobs::extract_youtube_video_id(&trimmed);
     Ok(state
         .jobs
         .enqueue(EnqueueRequest {
             url: trimmed,
-            video_id: None,
+            video_id,
             title: None,
             channel_name: None,
             channel_id: None,
@@ -1449,6 +1571,9 @@ pub fn run() {
             open_subtitles_folder,
             backup_subtitles_cloud,
             restore_subtitles_cloud,
+            restore_single_subtitle_cloud,
+            probe_video_languages,
+            enqueue_gallery_translate,
             check_app_update,
             install_app_update,
             save_url,

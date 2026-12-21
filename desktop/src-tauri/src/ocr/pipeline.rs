@@ -1042,6 +1042,137 @@ where
 
 /// Scans a single `(seg_start_sec, seg_len_sec)` slice using a SINGLE-PASS `ffmpeg` decode
 /// (extracting both `4 fps` ROI and `1 fps` Scene Signs simultaneously when enabled) + Pixel-Diff Gate.
+#[derive(Debug, Clone, Default)]
+pub struct HardsubLanguageProbe {
+    pub has_target_hardsub: bool,
+    pub has_foreign_hardsub: bool,
+    pub distinct_target_frames: usize,
+    pub total_frames_checked: usize,
+}
+
+/// Fast 6-frame hardsub language probe (12%..86% of video duration) for on-demand pre-check.
+pub async fn probe_hardsub_language_samples(
+    data_dir: &Path,
+    bin_dir: &Path,
+    config: &AppConfig,
+    media_input: &str,
+    duration_ms: u64,
+    vid_w: u32,
+    vid_h: u32,
+    tmp_dir: &Path,
+) -> Result<HardsubLanguageProbe, String> {
+    let ffmpeg = find_binary("ffmpeg", bin_dir)
+        .ok_or_else(|| "ffmpeg is required for Hardsub Video OCR".to_string())?;
+    let _ = fs::remove_dir_all(tmp_dir);
+    fs::create_dir_all(tmp_dir).map_err(|e| e.to_string())?;
+
+    let (band_y, band_h) = default_probe_band(&config.ocr_region, vid_w, vid_h);
+    let dur_sec = ((duration_ms as f64) / 1000.0).max(8.0);
+    let vf = format!("crop=iw:ih*{band_h:.4}:0:ih*{band_y:.4},scale='min(640,iw)':-2");
+    for i in 0..6usize {
+        let point = dur_sec * (0.12 + 0.74 * (i as f64 + 0.5) / 6.0);
+        let out_path = tmp_dir.join(format!("lang_probe_{i:02}.jpg"));
+        let output = Command::new(&ffmpeg)
+            .kill_on_drop(true)
+            .args([
+                "-y",
+                "-ss",
+                &format!("{point:.3}"),
+                "-i",
+                media_input,
+                "-an",
+                "-vf",
+                &vf,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+                "-update",
+                "1",
+            ])
+            .arg(&out_path)
+            .env("PATH", crate::tools::build_env_path(bin_dir))
+            .output()
+            .await
+            .map_err(|e| format!("ffmpeg lang probe failed: {e}"))?;
+        if !output.status.success() {
+            let _ = fs::remove_file(&out_path);
+        }
+    }
+
+    let probe_files = list_sorted_jpegs(tmp_dir, "lang_probe_");
+    if probe_files.is_empty() {
+        let _ = fs::remove_dir_all(tmp_dir);
+        return Ok(HardsubLanguageProbe::default());
+    }
+
+    let lang_hint = config.whisper_language.clone();
+    let target_lang = config.target_lang.clone();
+    let d_dir = data_dir.to_path_buf();
+    let total_frames_checked = probe_files.len();
+
+    let res = tokio::task::spawn_blocking(move || -> Result<HardsubLanguageProbe, String> {
+        let mut backend = create_ocr_backend(&d_dir, 0.06)?;
+        let mut target_text_counts: HashMap<String, usize> = HashMap::new();
+        let mut foreign_text_counts: HashMap<String, usize> = HashMap::new();
+        let mut target_valid_frames = 0usize;
+        let mut foreign_valid_frames = 0usize;
+
+        for p in &probe_files {
+            let img = match image::open(p) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let rgb = img.to_rgb8();
+            let (w, h) = rgb.dimensions();
+            let boxes = backend.recognize_image(rgb.as_raw(), w, h, &lang_hint)?;
+            let mut frame_target = Vec::new();
+            let mut frame_foreign = Vec::new();
+            for b in boxes {
+                let norm = normalize_ocr_text(&b.text);
+                if b.confidence >= 0.60
+                    && (0.18..=0.82).contains(&b.center_x())
+                    && !norm.is_empty()
+                    && !is_noise_or_watermark_token(&norm)
+                {
+                    if is_distinctive_target_text(&b.text, &target_lang) {
+                        frame_target.push(norm.clone());
+                    }
+                    if is_foreign_text_for_target(&b.text, &target_lang) {
+                        frame_foreign.push(norm);
+                    }
+                }
+            }
+            if !frame_target.is_empty() {
+                target_valid_frames += 1;
+                *target_text_counts.entry(frame_target.join("")).or_insert(0) += 1;
+            }
+            if !frame_foreign.is_empty() {
+                foreign_valid_frames += 1;
+                *foreign_text_counts.entry(frame_foreign.join("")).or_insert(0) += 1;
+            }
+        }
+
+        let min_hits = if dur_sec < 20.0 { 1 } else { 2 };
+        let has_target_hardsub = target_valid_frames >= min_hits
+            && (target_valid_frames < 3 || target_text_counts.len() >= 2);
+        let has_foreign_hardsub = foreign_valid_frames >= min_hits
+            && (foreign_valid_frames < 3 || foreign_text_counts.len() >= 2);
+
+        Ok(HardsubLanguageProbe {
+            has_target_hardsub,
+            has_foreign_hardsub,
+            distinct_target_frames: target_text_counts.len(),
+            total_frames_checked,
+        })
+    })
+    .await
+    .map_err(|e| format!("OCR lang probe task error: {e}"))??;
+
+    let _ = fs::remove_dir_all(tmp_dir);
+    Ok(res)
+}
+
 pub async fn scan_video_ocr_segment<F>(
     data_dir: &Path,
     ffmpeg: &Path,

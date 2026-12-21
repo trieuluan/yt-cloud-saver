@@ -47,6 +47,21 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct LanguageProbeRecord {
+    pub target_lang: String,
+    /// "target_hardsub" | "target_audio" | "foreign" | "uncertain"
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub probed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct VideoMetaEntry {
     #[serde(default = "default_origin")]
     pub origin: String, // "youtube" | "local"
@@ -62,6 +77,8 @@ pub struct VideoMetaEntry {
     pub custom_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang_probe: Option<LanguageProbeRecord>,
     pub updated_at: String,
 }
 
@@ -202,10 +219,46 @@ impl LibraryMetaManager {
             height: height.or_else(|| prev.as_ref().and_then(|p| p.height)),
             custom_title: custom_title.or_else(|| prev.as_ref().and_then(|p| p.custom_title.clone())),
             channel_override: channel_override.or_else(|| prev.as_ref().and_then(|p| p.channel_override.clone())),
+            lang_probe: prev.as_ref().and_then(|p| p.lang_probe.clone()),
             updated_at: Utc::now().to_rfc3339(),
         };
         guard.videos.insert(video_id.to_string(), entry.clone());
         guard.updated_at = Utc::now().to_rfc3339();
+        save_meta_atomic(&self.data_dir, &guard)?;
+        Ok(entry)
+    }
+
+    pub async fn upsert_lang_probe(
+        &self,
+        video_id: &str,
+        probe: LanguageProbeRecord,
+    ) -> Result<VideoMetaEntry, String> {
+        let mut guard = self.inner.lock().await;
+        let now = Utc::now().to_rfc3339();
+        let entry = match guard.videos.get(video_id).cloned() {
+            Some(mut existing) => {
+                existing.lang_probe = Some(probe);
+                existing.updated_at = now.clone();
+                existing
+            }
+            None => VideoMetaEntry {
+                origin: if video_id.starts_with("loc_") {
+                    "local".to_string()
+                } else {
+                    "youtube".to_string()
+                },
+                local_source_path: None,
+                duration_sec: None,
+                width: None,
+                height: None,
+                custom_title: None,
+                channel_override: None,
+                lang_probe: Some(probe),
+                updated_at: now.clone(),
+            },
+        };
+        guard.videos.insert(video_id.to_string(), entry.clone());
+        guard.updated_at = now;
         save_meta_atomic(&self.data_dir, &guard)?;
         Ok(entry)
     }
@@ -423,12 +476,27 @@ pub fn merge_meta(local: &LibraryMeta, remote: &LibraryMeta) -> LibraryMeta {
 
     for (vid, r_vid) in &remote.videos {
         match out.videos.get(vid) {
-            Some(l_vid) if l_vid.updated_at >= r_vid.updated_at => {}
+            Some(l_vid) if l_vid.updated_at >= r_vid.updated_at => {
+                if l_vid.lang_probe.is_none() && r_vid.lang_probe.is_some() {
+                    let mut chosen = l_vid.clone();
+                    chosen.lang_probe = r_vid.lang_probe.clone();
+                    out.videos.insert(vid.clone(), chosen);
+                }
+            }
             Some(l_vid) => {
                 let mut chosen = r_vid.clone();
                 if let Some(ref lp) = l_vid.local_source_path {
                     if Path::new(lp).is_file() {
                         chosen.local_source_path = Some(lp.clone());
+                    }
+                }
+                if let Some(ref l_probe) = l_vid.lang_probe {
+                    let keep_local = chosen
+                        .lang_probe
+                        .as_ref()
+                        .is_none_or(|rp| l_probe.probed_at >= rp.probed_at);
+                    if keep_local {
+                        chosen.lang_probe = Some(l_probe.clone());
                     }
                 }
                 out.videos.insert(vid.clone(), chosen);
@@ -700,6 +768,52 @@ mod tests {
 
         let reloaded = load_meta(&dir);
         assert!(reloaded.playback["vid1"].completed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lang_probe_persists_and_merges_lww() {
+        let dir = temp_dir("lang_probe");
+        let mgr = LibraryMetaManager::new(dir.clone());
+        let probe = LanguageProbeRecord {
+            target_lang: "Vietnamese".into(),
+            verdict: "target_hardsub".into(),
+            detected_lang: Some("vie".into()),
+            confidence: Some(0.95),
+            detail: Some("5/6 khung có tiếng Việt".into()),
+            probed_at: "2026-12-21T10:00:00Z".into(),
+        };
+        let entry = mgr.upsert_lang_probe("k9X2mL4pQ1w", probe.clone()).await.unwrap();
+        assert_eq!(entry.lang_probe, Some(probe.clone()));
+        let reloaded = load_meta(&dir);
+        assert_eq!(reloaded.videos["k9X2mL4pQ1w"].lang_probe, Some(probe));
+
+        // Merge with older remote video entry keeps newer local lang_probe
+        let mut remote = LibraryMeta::default();
+        remote.videos.insert(
+            "k9X2mL4pQ1w".into(),
+            VideoMetaEntry {
+                origin: "youtube".into(),
+                local_source_path: None,
+                duration_sec: Some(1200.0),
+                width: None,
+                height: None,
+                custom_title: Some("New Title".into()),
+                channel_override: None,
+                lang_probe: Some(LanguageProbeRecord {
+                    target_lang: "Vietnamese".into(),
+                    verdict: "uncertain".into(),
+                    detected_lang: None,
+                    confidence: None,
+                    detail: None,
+                    probed_at: "2026-12-20T09:00:00Z".into(),
+                }),
+                updated_at: "2099-01-01T00:00:00Z".into(),
+            },
+        );
+        let merged = mgr.merge_remote(remote).await.unwrap();
+        assert_eq!(merged.videos["k9X2mL4pQ1w"].lang_probe.as_ref().unwrap().verdict, "target_hardsub");
+        assert_eq!(merged.videos["k9X2mL4pQ1w"].custom_title.as_deref(), Some("New Title"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

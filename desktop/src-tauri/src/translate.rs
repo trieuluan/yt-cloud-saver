@@ -1119,7 +1119,7 @@ fn source_override_path(data_dir: &Path, video_id: &str) -> PathBuf {
         .join(format!("{video_id}_override.txt"))
 }
 
-fn write_source_override(data_dir: &Path, video_id: &str, mode: &str) {
+pub(crate) fn write_source_override(data_dir: &Path, video_id: &str, mode: &str) {
     let p = source_override_path(data_dir, video_id);
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
@@ -1182,6 +1182,8 @@ fn raw_cache_matches_media(cache: &RawCuesCache, fingerprint: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+static RAW_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn save_raw_cache_ext(
     data_dir: &Path,
     video_id: &str,
@@ -1195,6 +1197,7 @@ fn save_raw_cache_ext(
     total_chunks: usize,
     media_fingerprint: Option<&str>,
 ) -> Result<(), String> {
+    let _guard = RAW_CACHE_LOCK.lock().map_err(|e| e.to_string())?;
     let path = raw_cache_path(data_dir, video_id);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -4171,6 +4174,15 @@ fn should_fallback_after_ocr_error(err: &str, translation_failed: bool, force_oc
         && config.use_whisper_fallback
 }
 
+pub(crate) fn resolve_sub_tmp_dir(temp_dir: &str, video_id: &str, has_partial_raw: bool) -> PathBuf {
+    if has_partial_raw {
+        PathBuf::from(temp_dir).join(format!("sub_{video_id}"))
+    } else {
+        let run_tag = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        PathBuf::from(temp_dir).join(format!("sub_{video_id}_{run_tag}"))
+    }
+}
+
 async fn extract_raw_cues<F>(
     data_dir: &Path,
     bin_dir: &Path,
@@ -4187,13 +4199,13 @@ where
 {
     let ytdlp = find_binary("yt-dlp", bin_dir);
     let force_source = take_source_override(data_dir, video_id);
-    let tmp_dir = PathBuf::from(&config.temp_dir).join(format!("sub_{video_id}"));
     let existing_raw = if force_source.is_some() {
         None
     } else {
         load_raw_cache(data_dir, video_id)
             .filter(|r| r.partial && (r.source == "whisper" || r.source.starts_with("hardsub-ocr")))
     };
+    let tmp_dir = resolve_sub_tmp_dir(&config.temp_dir, video_id, existing_raw.is_some());
     if existing_raw.is_none() && tmp_dir.exists() {
         fs::remove_dir_all(&tmp_dir).map_err(|e| format!("Failed to clear subtitle temp directory: {e}"))?;
     }
@@ -6413,6 +6425,260 @@ pub async fn backup_subtitles_to_cloud(
     Ok(count)
 }
 
+pub async fn restore_single_subtitle_from_cloud(
+    data_dir: &Path,
+    bin_dir: &Path,
+    rclone_remote: &str,
+    video_id: &str,
+    target_lang: &str,
+) -> Result<SubtitleSummary, String> {
+    crate::tools::verify_remote_ready(bin_dir, rclone_remote).await?;
+    let rclone = crate::tools::find_binary("rclone", bin_dir)
+        .ok_or_else(|| "rclone is not installed".to_string())?;
+    let subs_dir = data_dir.join("subtitles");
+    let _ = fs::create_dir_all(&subs_dir);
+    let src = subtitle_backup_dest(rclone_remote);
+    let pattern = format!("{video_id}__*.json");
+    let out = tokio::process::Command::new(rclone)
+        .env("PATH", crate::tools::build_env_path(bin_dir))
+        .args([
+            "copy",
+            &src,
+            &subs_dir.to_string_lossy(),
+            "--include",
+            &pattern,
+            "--exclude",
+            "*_raw.json",
+            "--update",
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to restore subtitle from cloud: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let all = list_cached_subtitles(data_dir);
+    all.into_iter()
+        .find(|s| s.video_id == video_id && languages_match(&s.target_lang, target_lang))
+        .or_else(|| list_cached_subtitles(data_dir).into_iter().find(|s| s.video_id == video_id))
+        .ok_or_else(|| "Không tìm thấy file phụ đề của video này trong _ytcs_subtitles".to_string())
+}
+
+pub async fn probe_target_language(
+    data_dir: &Path,
+    bin_dir: &Path,
+    config: &AppConfig,
+    url: &str,
+    video_id: &str,
+    local_media_path: Option<&Path>,
+    duration_hint_sec: Option<f64>,
+) -> Result<crate::library_meta::LanguageProbeRecord, String> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let ffmpeg = find_binary("ffmpeg", bin_dir)
+        .ok_or_else(|| "ffmpeg chưa được cài đặt".to_string())?;
+    let run_tag = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let tmp_dir = PathBuf::from(&config.temp_dir).join(format!("probe_{video_id}_{run_tag}"));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    struct ProbeTempDir(PathBuf);
+    impl Drop for ProbeTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = ProbeTempDir(tmp_dir.clone());
+
+    let local_valid = local_media_path.filter(|p| p.is_file());
+    let media_input = if let Some(lp) = local_valid {
+        lp.to_string_lossy().into_owned()
+    } else {
+        let cache = fs::read(data_dir.join("saved_ids.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<crate::jobs::SavedIdsCache>(&raw).ok());
+        let cloud_file = cache.as_ref().and_then(|c| c.files.get(video_id));
+        if let Some(name) = cloud_file.and_then(|f| crate::download::local_file_name(&f.remote_path)) {
+            let dl_path = crate::download::resolve_dest_dir(None, &config.download_dir).join(name);
+            if dl_path.is_file() {
+                dl_path.to_string_lossy().into_owned()
+            } else {
+                format!("http://127.0.0.1:{}/stream/{video_id}?source=cloud", config.port)
+            }
+        } else if cloud_file.is_some() {
+            format!("http://127.0.0.1:{}/stream/{video_id}?source=cloud", config.port)
+        } else if crate::media_source::valid_youtube_media_url(url) {
+            let resolved = crate::media_source::resolve_media(
+                data_dir,
+                bin_dir,
+                config,
+                None,
+                url,
+                video_id,
+                &tmp_dir.join("probe_video.mp4"),
+                crate::media_source::MediaKind::Video,
+            )
+            .await?;
+            resolved.to_string_lossy().into_owned()
+        } else {
+            return Ok(crate::library_meta::LanguageProbeRecord {
+                target_lang: config.target_lang.clone(),
+                verdict: "uncertain".to_string(),
+                detected_lang: None,
+                confidence: None,
+                detail: Some("Không tìm thấy nguồn media để quét thử".to_string()),
+                probed_at: now,
+            });
+        }
+    };
+
+    let (mut duration_ms, mut vid_w, mut vid_h) = (
+        duration_hint_sec
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| (d * 1000.0) as u64)
+            .unwrap_or(0),
+        1280u32,
+        720u32,
+    );
+    if duration_ms == 0 {
+        if let Ok(probe_out) = Command::new(&ffmpeg)
+            .kill_on_drop(true)
+            .args(["-hide_banner", "-i", &media_input])
+            .env("PATH", build_env_path(bin_dir))
+            .output()
+            .await
+        {
+            let (d, w, h) = crate::ocr::pipeline::parse_ffmpeg_probe_stderr(
+                &String::from_utf8_lossy(&probe_out.stderr),
+            );
+            if d > 0 {
+                duration_ms = d;
+            }
+            if w > 0 && h > 0 {
+                vid_w = w;
+                vid_h = h;
+            }
+        }
+    }
+    let dur_secs = if duration_ms > 0 {
+        (duration_ms as f64) / 1000.0
+    } else {
+        120.0
+    };
+
+    // Step 1: Cheap 6-frame hardsub OCR probe
+    let mut hardsub_probe = crate::ocr::pipeline::HardsubLanguageProbe::default();
+    if config.ocr_mode != "off" && crate::ocr::is_ocr_ready(data_dir) {
+        if let Ok(res) = crate::ocr::pipeline::probe_hardsub_language_samples(
+            data_dir,
+            bin_dir,
+            config,
+            &media_input,
+            duration_ms.max(30_000),
+            vid_w,
+            vid_h,
+            &tmp_dir.join("ocr_lang"),
+        )
+        .await
+        {
+            hardsub_probe = res;
+        }
+    }
+
+    if hardsub_probe.has_target_hardsub && !hardsub_probe.has_foreign_hardsub {
+        return Ok(crate::library_meta::LanguageProbeRecord {
+            target_lang: config.target_lang.clone(),
+            verdict: "target_hardsub".to_string(),
+            detected_lang: Some(iso639_2_lang_code(&config.target_lang).to_string()),
+            confidence: Some(0.95),
+            detail: Some(format!(
+                "Đã có chữ tiếng Việt trên hình ({}/{} khung mẫu) · Không cần dịch AI",
+                hardsub_probe.distinct_target_frames.max(2),
+                hardsub_probe.total_frames_checked.max(6),
+            )),
+            probed_at: now,
+        });
+    }
+
+    // Step 2 (4B): Run 30s Whisper probe when Step 1 is inconclusive OR when foreign hardsub is detected
+    let whisper_ready = if config.whisper_mode == "cloud" {
+        !config.whisper_cloud_api_key.trim().is_empty()
+    } else {
+        let model_name = if config.whisper_model.is_empty() {
+            "small"
+        } else {
+            &config.whisper_model
+        };
+        (find_binary("whisper-cli", bin_dir).is_some() || find_binary("whisper", bin_dir).is_some())
+            && whisper_model_path(data_dir, model_name).is_file()
+    };
+
+    if whisper_ready {
+        if let Ok(Some(audio)) = detect_audio_language_30s(
+            Path::new(&media_input),
+            dur_secs,
+            false,
+            data_dir,
+            bin_dir,
+            config,
+        )
+        .await
+        {
+            let conf = audio.confidence.unwrap_or(0.0);
+            if audio.has_speech && languages_match(&audio.language, &config.target_lang) && conf >= 0.70 {
+                let msg = if hardsub_probe.has_foreign_hardsub {
+                    format!(
+                        "Giọng nói đã là tiếng Việt ({:.0}% · có hardsub gốc trên hình)",
+                        conf * 100.0
+                    )
+                } else {
+                    format!("Giọng nói tiếng Việt ({:.0}% · Whisper 30s)", conf * 100.0)
+                };
+                return Ok(crate::library_meta::LanguageProbeRecord {
+                    target_lang: config.target_lang.clone(),
+                    verdict: "target_audio".to_string(),
+                    detected_lang: Some(audio.language),
+                    confidence: audio.confidence,
+                    detail: Some(msg),
+                    probed_at: now,
+                });
+            }
+            if audio.has_speech && !languages_match(&audio.language, &config.target_lang) && conf >= 0.70 {
+                return Ok(crate::library_meta::LanguageProbeRecord {
+                    target_lang: config.target_lang.clone(),
+                    verdict: "foreign".to_string(),
+                    detected_lang: Some(audio.language.clone()),
+                    confidence: audio.confidence,
+                    detail: Some(format!("Phát hiện ngoại ngữ ({}) · Cần dịch", audio.language)),
+                    probed_at: now,
+                });
+            }
+        }
+    }
+
+    if hardsub_probe.has_foreign_hardsub {
+        return Ok(crate::library_meta::LanguageProbeRecord {
+            target_lang: config.target_lang.clone(),
+            verdict: "foreign".to_string(),
+            detected_lang: None,
+            confidence: Some(0.85),
+            detail: Some("Phát hiện hardsub ngoại ngữ trên hình · Cần dịch".to_string()),
+            probed_at: now,
+        });
+    }
+
+    Ok(crate::library_meta::LanguageProbeRecord {
+        target_lang: config.target_lang.clone(),
+        verdict: "uncertain".to_string(),
+        detected_lang: None,
+        confidence: None,
+        detail: Some(if whisper_ready {
+            "6 khung không chữ, mẫu 30s ít lời thoại · Chưa rõ ngôn ngữ".to_string()
+        } else {
+            "Không có hardsub · Chưa cài Whisper để nhận diện giọng nói".to_string()
+        }),
+        probed_at: now,
+    })
+}
+
 pub async fn restore_subtitles_from_cloud(
     data_dir: &Path,
     bin_dir: &Path,
@@ -8276,5 +8542,21 @@ mod version_label_tests {
         assert_eq!(done[1].translated, "Dòng hai");
         assert_eq!(done[2].translated, "TR: Third line");
         assert_eq!(done[3].translated, "TR: Fourth line");
+    }
+
+    #[test]
+    fn session_tmp_dirs_are_isolated_across_concurrent_runs() {
+        let base = std::env::temp_dir().join(format!("ytcs-tmp-iso-{}", uuid::Uuid::new_v4()));
+        let base_str = base.to_string_lossy().to_string();
+        let d1 = resolve_sub_tmp_dir(&base_str, "vidIso123", false);
+        let d2 = resolve_sub_tmp_dir(&base_str, "vidIso123", false);
+        assert_ne!(d1, d2);
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        let marker = d1.join("ocr_video.mp4");
+        fs::write(&marker, b"active-session-1").unwrap();
+        fs::remove_dir_all(&d2).unwrap();
+        assert!(marker.is_file(), "removing run 2 tmp dir must not delete run 1 files");
+        let _ = fs::remove_dir_all(&base);
     }
 }

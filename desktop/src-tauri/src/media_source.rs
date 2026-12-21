@@ -36,6 +36,18 @@ pub(crate) async fn resolve_media(
     let library_local = crate::library_meta::load_meta(data_dir).videos.get(video_id)
         .and_then(|entry| entry.local_source_path.as_ref()).map(PathBuf::from);
     let local = local.or(library_local.as_deref());
+    let cache = std::fs::read(data_dir.join("saved_ids.json"))
+        .ok().and_then(|raw| serde_json::from_slice::<SavedIdsCache>(&raw).ok());
+    let cloud_file = cache.as_ref().and_then(|cache| cache.files.get(video_id));
+    let downloaded_local = if local.is_none() {
+        cloud_file
+            .and_then(|file| crate::download::local_file_name(&file.remote_path))
+            .map(|name| crate::download::resolve_dest_dir(None, &config.download_dir).join(name))
+            .filter(|p| p.is_file())
+    } else {
+        None
+    };
+    let local = local.or(downloaded_local.as_deref());
     if let Some(path) = local {
         match crate::media_probe::probe_media_file(bin_dir, path).await {
             Ok(info) if path.is_file() && info.video_codec.is_some() && info.duration_sec > 0.0 => {
@@ -46,10 +58,7 @@ pub(crate) async fn resolve_media(
     } else {
         eprintln!("[media] local: no file; fallback");
     }
-    let cache = std::fs::read(data_dir.join("saved_ids.json"))
-        .ok().and_then(|raw| serde_json::from_slice::<SavedIdsCache>(&raw).ok());
     let configured_remote = config.rclone_remote.trim().split_once(':').map(|(name, _)| name);
-    let cloud_file = cache.as_ref().and_then(|cache| cache.files.get(video_id));
     let cloud_remote = cloud_file.and_then(|file| file.remote_path.split_once(':').map(|(name, _)| name));
     let cloud_available = configured_remote.is_some_and(|name| !name.is_empty())
         && configured_remote == cloud_remote

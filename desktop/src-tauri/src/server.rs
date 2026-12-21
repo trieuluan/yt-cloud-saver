@@ -173,18 +173,27 @@ async fn list_jobs(State(st): State<ServerState>) -> impl IntoResponse {
     Json(json!({ "jobs": st.jobs.list().await }))
 }
 
+pub(crate) async fn enqueue_save_request(
+    jobs: &Arc<JobManager>,
+    mut body: EnqueueRequest,
+) -> Result<crate::jobs::Job, String> {
+    if !is_valid_youtube_url(&body.url) {
+        return Err("Valid YouTube URL is required".to_string());
+    }
+    if body.video_id.is_none() {
+        body.video_id = crate::jobs::extract_youtube_video_id(&body.url);
+    }
+    Ok(jobs.enqueue(body).await)
+}
+
 async fn post_save(
     State(st): State<ServerState>,
     Json(body): Json<EnqueueRequest>,
 ) -> impl IntoResponse {
-    if !is_valid_youtube_url(&body.url) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Valid YouTube URL is required" })),
-        );
+    match enqueue_save_request(&st.jobs, body).await {
+        Ok(job) => (StatusCode::ACCEPTED, Json(json!({ "job": job }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }
-    let job = st.jobs.enqueue(body).await;
-    (StatusCode::ACCEPTED, Json(json!({ "job": job })))
 }
 
 async fn get_job(State(st): State<ServerState>, Path(id): Path<String>) -> impl IntoResponse {
@@ -1136,6 +1145,29 @@ mod http_api_tests {
         );
         let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         assert_eq!(bytes.as_ref(), b"2345");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn post_save_extracts_video_id_and_dedups_active_job() {
+        let dir = std::env::temp_dir().join(format!("ytcs_post_save_dedup_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"maxConcurrent":0}"#).unwrap();
+        let jobs = JobManager::new(dir.clone(), dir.join("bin"));
+
+        let body1: EnqueueRequest = serde_json::from_value(json!({
+            "url": "https://youtu.be/k9X2mL4pQ1w"
+        })).unwrap();
+        let j1 = enqueue_save_request(&jobs, body1).await.unwrap();
+        assert_eq!(j1.video_id.as_deref(), Some("k9X2mL4pQ1w"));
+
+        let body2: EnqueueRequest = serde_json::from_value(json!({
+            "url": "https://www.youtube.com/watch?v=k9X2mL4pQ1w"
+        })).unwrap();
+        let j2 = enqueue_save_request(&jobs, body2).await.unwrap();
+        assert_eq!(j1.id, j2.id);
+        assert_eq!(jobs.list().await.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

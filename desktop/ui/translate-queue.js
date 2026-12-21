@@ -127,7 +127,10 @@ const TranslateQueue = (() => {
   });
 
   const retryReason = (job, jobs = []) => {
-    if (!job.url?.trim() || !job.videoId?.trim() || !job.quality?.trim()) return 'Thiếu URL, mã video hoặc ngôn ngữ đích';
+    const isLocalOrigin = String(job.videoId || '').startsWith('loc_') || job.origin === 'local';
+    if ((!isLocalOrigin && !job.url?.trim()) || !job.videoId?.trim() || !job.quality?.trim()) {
+      return 'Thiếu URL, mã video hoặc ngôn ngữ đích';
+    }
     if (jobs.some((other) => other.id !== job.id && other.kind === 'translate' && other.videoId === job.videoId && ['queued', 'downloading', 'uploading'].includes(other.status))) return 'Video này đang được dịch';
     return '';
   };

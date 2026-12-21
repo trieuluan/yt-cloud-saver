@@ -3,7 +3,7 @@ use crate::tools::{
     build_env_path, find_binary, scan_remote_videos, scan_subtitle_video_ids, verify_remote_ready,
     CloudFileInfo, ytdlp_command,
 };
-use crate::translate::{classify_track_error, iso639_2_lang_code, languages_match, load_cached_subtitles, translate_video_subtitles_with_options, write_srt_file, SubtitleBundle, TrackError, TranslateEvent, ALREADY_TARGET_LANG_PREFIX};
+use crate::translate::{classify_track_error, iso639_2_lang_code, languages_match, load_cached_subtitles, translate_video_subtitles_inner, write_srt_file, SubtitleBundle, TrackError, TranslateEvent, ALREADY_TARGET_LANG_PREFIX};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1074,7 +1074,7 @@ if [ -f "$(dirname "$0")/fail" ]; then exit 1; fi
     fn cancel_completes_while_keychain_stalled_during_retry() {
         use crate::secrets::test_support::{install_fake_backend, FakeKeyring};
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc as StdArc, Condvar, Mutex as StdMutex};
+        use std::sync::{Arc as Arc, Condvar, Mutex as StdMutex};
         use std::time::{Duration, Instant};
 
         let m = manager();
@@ -1103,13 +1103,13 @@ if [ -f "$(dirname "$0")/fail" ]; then exit 1; fi
         }
 
         // Fake keychain whose first read blocks until we open the gate.
-        let gate = StdArc::new((StdMutex::new(false), Condvar::new()));
-        let entered = StdArc::new(AtomicBool::new(false));
-        let first_read = StdArc::new(AtomicBool::new(true));
-        let fake = StdArc::new(FakeKeyring::new());
+        let gate = Arc::new((StdMutex::new(false), Condvar::new()));
+        let entered = Arc::new(AtomicBool::new(false));
+        let first_read = Arc::new(AtomicBool::new(true));
+        let fake = Arc::new(FakeKeyring::new());
         {
             let (gate, entered, first_read) = (gate.clone(), entered.clone(), first_read.clone());
-            fake.set_on_read(StdArc::new(move || {
+            fake.set_on_read(Arc::new(move || {
                 if first_read.swap(false, Ordering::SeqCst) {
                     entered.store(true, Ordering::SeqCst);
                     let (lock, cv) = &*gate;
@@ -1141,7 +1141,7 @@ if [ -f "$(dirname "$0")/fail" ]; then exit 1; fi
         //    does if `retry` is not holding `inner` across `load_config`.
         let cancel_mgr = Arc::clone(&m);
         let canceller = std::thread::spawn(move || {
-            let _guard = install_fake_backend(StdArc::new(FakeKeyring::new()));
+            let _guard = install_fake_backend(Arc::new(FakeKeyring::new()));
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
                 tokio::time::timeout(Duration::from_secs(5), cancel_mgr.cancel("cancel-job")).await
@@ -3325,6 +3325,70 @@ fn legacy_extract_rclone_progress(line: &str) -> Option<(u8, Option<String>, Opt
     Some((pct, size_part, speed_part))
 }
 
+#[derive(Clone)]
+pub(crate) enum TranslateOutcome {
+    Completed(SubtitleBundle),
+    SkippedSameLang(String),
+}
+
+struct InFlightTranslation {
+    events_tx: tokio::sync::broadcast::Sender<TranslateEvent>,
+    outcome_rx: tokio::sync::watch::Receiver<Option<Result<TranslateOutcome, String>>>,
+    subscribers: usize,
+    cancel_tx: Option<oneshot::Sender<()>>,
+}
+
+struct SubscriberGuard {
+    map: Arc<std::sync::Mutex<HashMap<String, InFlightTranslation>>>,
+    key: String,
+    active: bool,
+}
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&self.key) {
+            entry.subscribers = entry.subscribers.saturating_sub(1);
+            if entry.subscribers == 0 {
+                if let Some(tx) = entry.cancel_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+    }
+}
+
+pub fn extract_youtube_video_id(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let valid_id = |s: &str| {
+        s.len() == 11
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    if host == "youtu.be" || host.ends_with(".youtu.be") {
+        let seg = parsed.path_segments()?.next()?;
+        return valid_id(seg).then(|| seg.to_string());
+    }
+    if host == "youtube.com" || host.ends_with(".youtube.com") {
+        if let Some((_, v)) = parsed.query_pairs().find(|(k, _)| k == "v") {
+            if valid_id(&v) {
+                return Some(v.into_owned());
+            }
+        }
+        let mut segs = parsed.path_segments()?;
+        if let (Some(kind), Some(id)) = (segs.next(), segs.next()) {
+            if matches!(kind, "shorts" | "embed" | "live" | "v") && valid_id(id) {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
 struct InnerState {
     jobs: Vec<Job>,
     cancels: HashMap<String, oneshot::Sender<()>>,
@@ -3346,10 +3410,26 @@ pub struct SavedIdsCache {
     pub last_synced_at: Option<String>,
 }
 
+#[cfg(test)]
+pub(crate) type TestTranslateHook = Arc<
+    dyn Fn(
+            PathBuf,
+            PathBuf,
+            AppConfig,
+            String,
+            tokio::sync::broadcast::Sender<TranslateEvent>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<SubtitleBundle, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub struct JobManager {
     data_dir: PathBuf,
     bin_dir: PathBuf,
     inner: Mutex<InnerState>,
+    in_flight_translations: Arc<std::sync::Mutex<HashMap<String, InFlightTranslation>>>,
+    #[cfg(test)]
+    test_translate_hook: std::sync::Mutex<Option<TestTranslateHook>>,
     /// Idle limit for rclone upload; overridable in tests.
     stall_limit: std::time::Duration,
     /// Idle limit while finalizing (bytes == size, awaiting Drive); overridable in tests.
@@ -3398,6 +3478,11 @@ impl JobManager {
         state.jobs.iter().any(|job| job.kind == "translate" && job.video_id.as_deref() == Some(video_id) && state.running_jobs.contains(&job.id))
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_translate_hook(&self, hook: Option<TestTranslateHook>) {
+        *self.test_translate_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
     pub fn new(data_dir: PathBuf, bin_dir: PathBuf) -> Arc<Self> {
         let jobs = Self::load_history(&data_dir);
         let cache = Self::load_saved_cache(&data_dir);
@@ -3408,6 +3493,9 @@ impl JobManager {
             finalize_limit: UPLOAD_FINALIZE_LIMIT,
             rc_poll: RC_POLL,
             exit_grace: std::time::Duration::from_secs(120),
+            in_flight_translations: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            test_translate_hook: std::sync::Mutex::new(None),
             inner: Mutex::new(InnerState {
                 jobs,
                 cancels: HashMap::new(),
@@ -3637,7 +3725,11 @@ impl JobManager {
             if let Some(existing) = state
                 .jobs
                 .iter()
-                .find(|j| j.video_id.as_deref() == Some(vid.as_str()) && is_active(&j.status))
+                .find(|j| {
+                    j.kind == "cloud"
+                        && j.video_id.as_deref() == Some(vid.as_str())
+                        && is_active(&j.status)
+                })
             {
                 return existing.clone();
             }
@@ -3794,6 +3886,24 @@ impl JobManager {
         title: String,
         allow_auto_skip: bool,
     ) -> Job {
+        self.enqueue_translate_full(url, video_id, title, allow_auto_skip, None, None)
+            .await
+    }
+
+    pub async fn enqueue_translate_full(
+        self: &Arc<Self>,
+        url: String,
+        video_id: String,
+        title: String,
+        allow_auto_skip: bool,
+        local_source_path: Option<String>,
+        force_source: Option<String>,
+    ) -> Job {
+        if let Some(ref mode) = force_source {
+            if matches!(mode.as_str(), "ocr" | "whisper") {
+                crate::translate::write_source_override(&self.data_dir, &video_id, mode);
+            }
+        }
         let config = load_config(&self.data_dir);
         let mut state = self.inner.lock().await;
 
@@ -3839,8 +3949,8 @@ impl JobManager {
             error: None,
             created_at: now.clone(),
             updated_at: now,
-            origin: "youtube".to_string(),
-            local_source_path: None,
+            origin: if video_id.starts_with("loc_") { "local".to_string() } else { "youtube".to_string() },
+            local_source_path,
             upload_to_cloud: true,
             remux_to_mp4: false,
         };
@@ -3862,24 +3972,230 @@ impl JobManager {
         self.get(&job.id).await.unwrap_or(job)
     }
 
-    fn start_translation(self: &Arc<Self>, job: Job, config: AppConfig, title: String, allow_auto_skip: bool, mut rx: oneshot::Receiver<()>) {
+    pub(crate) async fn run_coordinated_translation<F>(
+        &self,
+        config: AppConfig,
+        url: String,
+        video_id: String,
+        title: String,
+        allow_auto_skip: bool,
+        local_media_path: Option<PathBuf>,
+        caller_cancel_rx: Option<oneshot::Receiver<()>>,
+        on_event: F,
+    ) -> Result<TranslateOutcome, String>
+    where
+        F: Fn(TranslateEvent) + Send,
+    {
+        #[cfg(test)]
+        let test_hook = self
+            .test_translate_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        self.run_coordinated_translation_with(
+            config,
+            video_id,
+            caller_cancel_rx,
+            on_event,
+            move |data_dir, bin_dir, cfg, vid, ev_sender| {
+                let url = url.clone();
+                let title = title.clone();
+                let local_media_path = local_media_path.clone();
+                #[cfg(test)]
+                let test_hook = test_hook.clone();
+                async move {
+                    #[cfg(test)]
+                    if let Some(hook) = test_hook {
+                        return hook(data_dir, bin_dir, cfg, vid, ev_sender).await;
+                    }
+                    translate_video_subtitles_inner(
+                        &data_dir,
+                        &bin_dir,
+                        &cfg,
+                        &url,
+                        &vid,
+                        &title,
+                        allow_auto_skip,
+                        local_media_path.as_deref(),
+                        move |event| {
+                            let _ = ev_sender.send(event);
+                        },
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn run_coordinated_translation_with<F, P, PFut>(
+        &self,
+        config: AppConfig,
+        video_id: String,
+        mut caller_cancel_rx: Option<oneshot::Receiver<()>>,
+        on_event: F,
+        run_pipeline: P,
+    ) -> Result<TranslateOutcome, String>
+    where
+        F: Fn(TranslateEvent) + Send,
+        P: FnOnce(
+                PathBuf,
+                PathBuf,
+                AppConfig,
+                String,
+                tokio::sync::broadcast::Sender<TranslateEvent>,
+            ) -> PFut
+            + Send
+            + 'static,
+        PFut: std::future::Future<Output = Result<SubtitleBundle, String>> + Send + 'static,
+    {
+        let key = format!("{video_id}::{}", config.target_lang.to_lowercase());
+        let (mut ev_rx, mut out_rx) = {
+            let mut map = self.in_flight_translations.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&key) {
+                entry.subscribers += 1;
+                (entry.events_tx.subscribe(), entry.outcome_rx.clone())
+            } else {
+                let (events_tx, ev_rx) = tokio::sync::broadcast::channel(128);
+                let (outcome_tx, outcome_rx) = tokio::sync::watch::channel(None);
+                let (prod_cancel_tx, mut prod_cancel_rx) = oneshot::channel();
+                map.insert(
+                    key.clone(),
+                    InFlightTranslation {
+                        events_tx: events_tx.clone(),
+                        outcome_rx: outcome_rx.clone(),
+                        subscribers: 1,
+                        cancel_tx: Some(prod_cancel_tx),
+                    },
+                );
+
+                let data_dir = self.data_dir.clone();
+                let bin_dir = self.bin_dir.clone();
+                let in_flight = Arc::clone(&self.in_flight_translations);
+                let prod_key = key.clone();
+                let prod_vid = video_id.clone();
+                tokio::spawn(async move {
+                    let ev_sender = events_tx.clone();
+                    let pipeline = run_pipeline(
+                        data_dir.clone(),
+                        bin_dir.clone(),
+                        config.clone(),
+                        prod_vid,
+                        ev_sender,
+                    );
+                    tokio::pin!(pipeline);
+                    let raw_res = tokio::select! {
+                        biased;
+                        _ = &mut prod_cancel_rx => Err("Cancelled".to_string()),
+                        r = &mut pipeline => r,
+                    };
+
+                    let mapped = match raw_res {
+                        Ok(bundle) if !bundle.is_complete() => {
+                            Err("Translation incomplete: subtitles still partial".to_string())
+                        }
+                        Ok(bundle) => {
+                            if !crate::qa_isolated() && !config.rclone_remote.trim().is_empty() {
+                                let d = data_dir.clone();
+                                let b = bin_dir.clone();
+                                let rem = config.rclone_remote.clone();
+                                tokio::spawn(async move {
+                                    let _ = crate::translate::backup_subtitles_to_cloud(&d, &b, &rem).await;
+                                });
+                            }
+                            Ok(TranslateOutcome::Completed(bundle))
+                        }
+                        Err(err) if err.starts_with(ALREADY_TARGET_LANG_PREFIX) => {
+                            let clean = err
+                                .trim_start_matches(ALREADY_TARGET_LANG_PREFIX)
+                                .trim()
+                                .to_string();
+                            Ok(TranslateOutcome::SkippedSameLang(clean))
+                        }
+                        Err(err) => Err(err),
+                    };
+
+                    let _ = outcome_tx.send(Some(mapped));
+                    let mut guard = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.remove(&prod_key);
+                });
+
+                (ev_rx, outcome_rx)
+            }
+        };
+
+        let sub_guard = SubscriberGuard {
+            map: Arc::clone(&self.in_flight_translations),
+            key,
+            active: true,
+        };
+
+        let mut result: Option<Result<TranslateOutcome, String>> = None;
+        loop {
+            if let Some(existing) = out_rx.borrow().clone() {
+                result = Some(existing);
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = async {
+                    match caller_cancel_rx.as_mut() {
+                        Some(rx) => { let _ = rx.await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    result = Some(Err("Cancelled".to_string()));
+                    break;
+                }
+                ev = ev_rx.recv() => {
+                    if let Ok(event) = ev {
+                        on_event(event);
+                    }
+                }
+                changed = out_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        drop(sub_guard);
+        result.unwrap_or_else(|| {
+            out_rx
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| Err("Translation coordinator closed".to_string()))
+        })
+    }
+
+    fn start_translation(self: &Arc<Self>, job: Job, config: AppConfig, title: String, allow_auto_skip: bool, rx: oneshot::Receiver<()>) {
         let url = job.url.clone();
         let video_id = job.video_id.clone().unwrap_or_default();
+        let local_path = job.local_source_path.clone().map(PathBuf::from);
         let mgr = Arc::clone(self);
         let job_id = job.id.clone();
         tokio::spawn(async move {
             let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
-            let pipeline = translate_video_subtitles_with_options(
-                &mgr.data_dir, &mgr.bin_dir, &config, &url, &video_id, &title, allow_auto_skip,
-                |event| { let _ = events_tx.send(event); },
+            let coord = mgr.run_coordinated_translation(
+                config.clone(),
+                url,
+                video_id.clone(),
+                title,
+                allow_auto_skip,
+                local_path,
+                Some(rx),
+                |event| {
+                    let _ = events_tx.send(event);
+                },
             );
-            tokio::pin!(pipeline);
+            tokio::pin!(coord);
             let res = loop {
                 tokio::select! {
                     biased;
-                    _ = &mut rx => break Err("Cancelled".to_string()),
                     Some(event) = events_rx.recv() => mgr.update_translation(&job_id, event).await,
-                    result = &mut pipeline => break result,
+                    result = &mut coord => break result,
                 }
             };
             while let Ok(event) = events_rx.try_recv() {
@@ -3887,12 +4203,7 @@ impl JobManager {
             }
 
             match res {
-                Ok(bundle) if !bundle.is_complete() => {
-                    let error = "Translation incomplete: subtitles still partial".to_string();
-                    mgr.mark_translation_track_error_if_unset(&job_id, &error).await;
-                    mgr.update_job(&job_id, Some("error"), None, Some(JobStage::Code("failed")), None, Some(error)).await;
-                }
-                Ok(bundle) => {
+                Ok(TranslateOutcome::Completed(bundle)) => {
                     {
                         let mut state = mgr.inner.lock().await;
                         if let Some(entry) = state.jobs.iter_mut().find(|j| j.id == job_id && is_active(&j.status)) {
@@ -3900,9 +4211,6 @@ impl JobManager {
                         }
                         mgr.persist_locked(&state.jobs);
                     }
-                    // ponytail: line/sign counts dropped from the status code; the subtitle
-                    // cache (SubtitleSummary) already exposes them to the UI. Add stage params
-                    // only if U1 needs counts outside that cache.
                     mgr.update_job(
                         &job_id,
                         Some("done"),
@@ -3912,15 +4220,8 @@ impl JobManager {
                         None,
                     )
                     .await;
-                    let dir = mgr.data_dir.clone();
-                    let bin = mgr.bin_dir.clone();
-                    let remote = config.rclone_remote.clone();
-                    tokio::spawn(async move {
-                        let _ = crate::translate::backup_subtitles_to_cloud(&dir, &bin, &remote).await;
-                    });
                 }
-                Err(err) if err.starts_with(ALREADY_TARGET_LANG_PREFIX) => {
-                    let clean_reason = err.trim_start_matches(ALREADY_TARGET_LANG_PREFIX).trim().to_string();
+                Ok(TranslateOutcome::SkippedSameLang(clean_reason)) => {
                     {
                         let mut state = mgr.inner.lock().await;
                         if let Some(entry) = state.jobs.iter_mut().find(|j| j.id == job_id && is_active(&j.status)) {
@@ -4115,8 +4416,8 @@ impl JobManager {
             if !matches!(old.status.as_str(), "error" | "cancelled") {
                 return Err("Job is not available for retry".into());
             }
-            if old.url.trim().is_empty() || old.video_id.as_deref().unwrap_or("").trim().is_empty() || old.quality.trim().is_empty() {
-                return Err("Missing video URL, video ID or target language".into());
+            if old.video_id.as_deref().unwrap_or("").trim().is_empty() || old.quality.trim().is_empty() {
+                return Err("Missing video ID or target language".into());
             }
             if state.jobs.iter().any(|job| job.id != id && job.kind == "translate" && job.video_id == old.video_id && is_active(&job.status)) {
                 return Err("Translation for this video is already active".into());
@@ -4610,64 +4911,59 @@ impl JobManager {
             } else {
                 {
                     self.update_job(&job.id, None, Some(0), Some(JobStage::Code("sub_preparing")), None, None).await;
-                    let mux_res = match &video_id {
+                    match &video_id {
                         Some(vid) => {
                             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TranslateEvent>();
-                            let pipeline = async {
-                                if is_local {
-                                    crate::translate::translate_video_subtitles_with_local(
-                                        &self.data_dir,
-                                        &self.bin_dir,
-                                        config,
-                                        &file_path,
-                                        vid,
-                                        &job.title,
-                                        false,
-                                        |event| {
-                                            let _ = tx.send(event);
-                                        },
-                                    )
-                                    .await
-                                } else {
-                                    crate::translate::translate_video_subtitles_inner(
-                                        &self.data_dir,
-                                        &self.bin_dir,
-                                        config,
-                                        &job.url,
-                                        vid,
-                                        &job.title,
-                                        false,
-                                        Some(&file_path),
-                                        |event| {
-                                            let _ = tx.send(event);
-                                        },
-                                    )
-                                    .await
-                                }
-                            };
-                            tokio::pin!(pipeline);
+                            let coord = self.run_coordinated_translation(
+                                config.clone(),
+                                if is_local { String::new() } else { job.url.clone() },
+                                vid.clone(),
+                                job.title.clone(),
+                                true,
+                                Some(file_path.clone()),
+                                None,
+                                |event| {
+                                    let _ = tx.send(event);
+                                },
+                            );
+                            tokio::pin!(coord);
                             let result = loop {
                                 tokio::select! {
                                     Some(event) = rx.recv() => {
                                         self.update_cloud_subtitle_progress(&job.id, &event).await;
                                     }
-                                    result = &mut pipeline => break result,
+                                    result = &mut coord => break result,
                                 }
                             };
                             match result {
-                                Ok(bundle) => {
+                                Ok(TranslateOutcome::Completed(bundle)) => {
                                     self.update_job(&job.id, None, Some(99), Some(JobStage::Code("embedding_subs")), None, None).await;
-                                    write_and_mux_bundle(ffmpeg.as_deref(), job_dir, &file_path, &bundle).await
+                                    let mux_res = write_and_mux_bundle(ffmpeg.as_deref(), job_dir, &file_path, &bundle).await;
+                                    let (dec, src, rsn) = classify_mux_outcome(mux_res);
+                                    decision = dec;
+                                    source = src;
+                                    reason = rsn;
                                 }
-                                Err(err) => Err(err),
+                                Ok(TranslateOutcome::SkippedSameLang(clean_reason)) => {
+                                    decision = "skipped_same_lang";
+                                    source = None;
+                                    reason = Some(clean_reason);
+                                }
+                                Err(err) => {
+                                    let (dec, src, rsn) = classify_mux_outcome(Err(err));
+                                    decision = dec;
+                                    source = src;
+                                    reason = rsn;
+                                }
                             }
                         }
-                        None => Err("Không xác định được videoId để dịch phụ đề".to_string()),
-                    };
-                    let (dec, src, rsn) = classify_mux_outcome(mux_res);
-                    decision = dec;
-                    source = src;
-                    reason = rsn;
+                        None => {
+                            let (dec, src, rsn) = classify_mux_outcome(Err("Không xác định được videoId để dịch phụ đề".to_string()));
+                            decision = dec;
+                            source = src;
+                            reason = rsn;
+                        }
+                    }
                 }
             }
         }
@@ -5536,6 +5832,949 @@ mod done_limit_tests {
         assert!(manager.clear_done_cloud_jobs().await.is_err());
         assert_eq!(manager.list().await[0].id, "done");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        fs::remove_dir_all(dir).unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod coordinator_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+    fn fake_bundle(video_id: &str, target_lang: &str) -> SubtitleBundle {
+        SubtitleBundle {
+            schema_version: 2,
+            rev: 1,
+            media_fingerprint: String::new(),
+            source_fp: String::new(),
+            config_fp: String::new(),
+            model_version: String::new(),
+            prompt_version: String::new(),
+            coverage: Vec::new(),
+            raw_coverage: Vec::new(),
+            ocr_review_history: Vec::new(),
+            video_id: video_id.to_string(),
+            title: "Test Video".to_string(),
+            target_lang: target_lang.to_string(),
+            source: "hardsub-ocr".to_string(),
+            ocr_engine: Some("apple-vision".to_string()),
+            hardsub_box: None,
+            partial: false,
+            glossary: Default::default(),
+            cast: Default::default(),
+            speaker_overrides: Default::default(),
+            scene_note: String::new(),
+            signs: Vec::new(),
+            cues: vec![crate::translate::SubtitleCue {
+                state: crate::translate::CueState::Final,
+                user_edited: false,
+                id: "c1".into(),
+                version: 1,
+                start_ms: 0,
+                end_ms: 1000,
+                original: "你好".into(),
+                translated: "Xin chào".into(),
+                speaker: None,
+                ocr_review: None,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn singleflight_runs_one_pipeline_for_same_video_and_target_lang() {
+        let dir = std::env::temp_dir().join(format!("ytcs-sf-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = JobManager::new(dir.clone(), dir.join("bin"));
+        let mut cfg = AppConfig::default();
+        cfg.rclone_remote.clear();
+        cfg.target_lang = "Vietnamese".to_string();
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+
+        let mgr1 = Arc::clone(&mgr);
+        let cfg1 = cfg.clone();
+        let runs1 = Arc::clone(&runs);
+        let gate1 = Arc::clone(&gate);
+        let started1 = Arc::clone(&started);
+        let ev1 = Arc::new(AtomicUsize::new(0));
+        let ev1_c = Arc::clone(&ev1);
+
+        let h1 = tokio::spawn(async move {
+            mgr1.run_coordinated_translation_with(
+                cfg1,
+                "vidSame001".to_string(),
+                None,
+                move |_| {
+                    ev1_c.fetch_add(1, AtomicOrdering::SeqCst);
+                },
+                move |_, _, cfg, vid, ev_tx| async move {
+                    runs1.fetch_add(1, AtomicOrdering::SeqCst);
+                    started1.notify_one();
+                    gate1.notified().await;
+                    let _ = ev_tx.send(TranslateEvent::stage(
+                        50,
+                        "process",
+                        "translating",
+                        "translate",
+                        "Batch 1/1",
+                    ));
+                    Ok(fake_bundle(&vid, &cfg.target_lang))
+                },
+            )
+            .await
+        });
+
+        started.notified().await;
+
+        let mgr2 = Arc::clone(&mgr);
+        let cfg2 = cfg.clone();
+        let runs2 = Arc::clone(&runs);
+        let ev2 = Arc::new(AtomicUsize::new(0));
+        let ev2_c = Arc::clone(&ev2);
+        let h2 = tokio::spawn(async move {
+            mgr2.run_coordinated_translation_with(
+                cfg2,
+                "vidSame001".to_string(),
+                None,
+                move |_| {
+                    ev2_c.fetch_add(1, AtomicOrdering::SeqCst);
+                },
+                move |_, _, cfg, vid, _| async move {
+                    runs2.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(fake_bundle(&vid, &cfg.target_lang))
+                },
+            )
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        gate.notify_waiters();
+
+        let r1 = h1.await.unwrap().unwrap();
+        let r2 = h2.await.unwrap().unwrap();
+        assert_eq!(runs.load(AtomicOrdering::SeqCst), 1);
+        match (r1, r2) {
+            (TranslateOutcome::Completed(b1), TranslateOutcome::Completed(b2)) => {
+                assert_eq!(b1.video_id, "vidSame001");
+                assert_eq!(b2.video_id, "vidSame001");
+                assert_eq!(b1.cues.len(), 1);
+                assert_eq!(b2.cues.len(), 1);
+            }
+            _ => panic!("expected Completed outcomes for both subscribers"),
+        }
+        assert!(ev1.load(AtomicOrdering::SeqCst) >= 1);
+        assert!(ev2.load(AtomicOrdering::SeqCst) >= 1);
+
+        // Different target_lang runs as a separate pipeline
+        let mut cfg_en = cfg.clone();
+        cfg_en.target_lang = "English".to_string();
+        let runs3 = Arc::clone(&runs);
+        let r3 = mgr
+            .run_coordinated_translation_with(
+                cfg_en,
+                "vidSame001".to_string(),
+                None,
+                |_| {},
+                move |_, _, cfg, vid, _| async move {
+                    runs3.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(fake_bundle(&vid, &cfg.target_lang))
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(runs.load(AtomicOrdering::SeqCst), 2);
+        assert!(matches!(r3, TranslateOutcome::Completed(b) if b.target_lang == "English"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ref_counted_cancel_only_stops_pipeline_when_last_subscriber_cancels() {
+        let dir = std::env::temp_dir().join(format!("ytcs-rc-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = JobManager::new(dir.clone(), dir.join("bin"));
+        let mut cfg = AppConfig::default();
+        cfg.rclone_remote.clear();
+
+        // Case 1: 2 subscribers, cancel first -> pipeline completes for second subscriber
+        let (tx1, rx1) = oneshot::channel();
+        let (_tx2, rx2) = oneshot::channel();
+        let cancelled_flag = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finish_gate = Arc::new(tokio::sync::Notify::new());
+
+        struct DropCancelFlag(Arc<AtomicBool>);
+        impl Drop for DropCancelFlag {
+            fn drop(&mut self) {
+                self.0.store(true, AtomicOrdering::SeqCst);
+            }
+        }
+
+        let mgr1 = Arc::clone(&mgr);
+        let cfg1 = cfg.clone();
+        let started1 = Arc::clone(&started);
+        let gate1 = Arc::clone(&finish_gate);
+        let cf1 = Arc::clone(&cancelled_flag);
+        let h1 = tokio::spawn(async move {
+            mgr1.run_coordinated_translation_with(
+                cfg1,
+                "vidCancel1".to_string(),
+                Some(rx1),
+                |_| {},
+                move |_, _, cfg, vid, _| async move {
+                    let _guard = DropCancelFlag(cf1);
+                    started1.notify_one();
+                    gate1.notified().await;
+                    // Disarm drop flag on normal completion
+                    std::mem::forget(_guard);
+                    Ok(fake_bundle(&vid, &cfg.target_lang))
+                },
+            )
+            .await
+        });
+
+        started.notified().await;
+        let mgr2 = Arc::clone(&mgr);
+        let cfg2 = cfg.clone();
+        let h2 = tokio::spawn(async move {
+            mgr2.run_coordinated_translation_with(
+                cfg2,
+                "vidCancel1".to_string(),
+                Some(rx2),
+                |_| {},
+                |_, _, cfg, vid, _| async move { Ok(fake_bundle(&vid, &cfg.target_lang)) },
+            )
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let _ = tx1.send(());
+        let r1 = h1.await.unwrap();
+        assert_eq!(r1.err().as_deref(), Some("Cancelled"));
+        assert!(!cancelled_flag.load(AtomicOrdering::SeqCst));
+
+        finish_gate.notify_waiters();
+        let r2 = h2.await.unwrap();
+        assert!(matches!(r2, Ok(TranslateOutcome::Completed(_))));
+
+        // Case 2: 2 subscribers, cancel BOTH -> pipeline future is dropped/cancelled
+        let (tx_a, rx_a) = oneshot::channel();
+        let (tx_b, rx_b) = oneshot::channel();
+        let cancelled2 = Arc::new(AtomicBool::new(false));
+        let started2 = Arc::new(tokio::sync::Notify::new());
+
+        let mgr_a = Arc::clone(&mgr);
+        let cfg_a = cfg.clone();
+        let st_a = Arc::clone(&started2);
+        let cf2 = Arc::clone(&cancelled2);
+        let ha = tokio::spawn(async move {
+            mgr_a
+                .run_coordinated_translation_with(
+                    cfg_a,
+                    "vidCancel2".to_string(),
+                    Some(rx_a),
+                    |_| {},
+                    move |_, _, _, _, _| async move {
+                        let _guard = DropCancelFlag(cf2);
+                        st_a.notify_one();
+                        std::future::pending::<Result<SubtitleBundle, String>>().await
+                    },
+                )
+                .await
+        });
+
+        started2.notified().await;
+        let mgr_b = Arc::clone(&mgr);
+        let cfg_b = cfg.clone();
+        let hb = tokio::spawn(async move {
+            mgr_b
+                .run_coordinated_translation_with(
+                    cfg_b,
+                    "vidCancel2".to_string(),
+                    Some(rx_b),
+                    |_| {},
+                    |_, _, cfg, vid, _| async move { Ok(fake_bundle(&vid, &cfg.target_lang)) },
+                )
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let _ = tx_a.send(());
+        let _ = tx_b.send(());
+        assert_eq!(ha.await.unwrap().err().as_deref(), Some("Cancelled"));
+        assert_eq!(hb.await.unwrap().err().as_deref(), Some("Cancelled"));
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(cancelled2.load(AtomicOrdering::SeqCst));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn early_video_id_extraction_and_enqueue_dedup() {
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/watch?v=k9X2mL4pQ1w&t=12s").as_deref(),
+            Some("k9X2mL4pQ1w")
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://youtu.be/k9X2mL4pQ1w").as_deref(),
+            Some("k9X2mL4pQ1w")
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://youtube.com/shorts/k9X2mL4pQ1w").as_deref(),
+            Some("k9X2mL4pQ1w")
+        );
+
+        let dir = std::env::temp_dir().join(format!("ytcs-dedup-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = JobManager::new(dir.clone(), dir.join("bin"));
+        // Pause pump by filling max_concurrent=0 in config.json so jobs stay queued deterministically
+        fs::write(dir.join("config.json"), r#"{"maxConcurrent":0}"#).unwrap();
+
+        let vid = extract_youtube_video_id("https://youtu.be/k9X2mL4pQ1w");
+        let j1 = mgr
+            .enqueue(EnqueueRequest {
+                url: "https://youtu.be/k9X2mL4pQ1w".into(),
+                video_id: vid.clone(),
+                title: Some("Full P2".into()),
+                channel_name: None,
+                channel_id: None,
+                timestamp: None,
+                quality: None,
+                subtitle_mode: None,
+            })
+            .await;
+        let j2 = mgr
+            .enqueue(EnqueueRequest {
+                url: "https://www.youtube.com/watch?v=k9X2mL4pQ1w".into(),
+                video_id: vid,
+                title: Some("Full P2".into()),
+                channel_name: None,
+                channel_id: None,
+                timestamp: None,
+                quality: None,
+                subtitle_mode: None,
+            })
+            .await;
+        assert_eq!(j1.id, j2.id);
+        assert_eq!(j1.video_id.as_deref(), Some("k9X2mL4pQ1w"));
+        assert_eq!(mgr.list().await.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    struct IntegrationFixture {
+        root: PathBuf,
+        data_dir: PathBuf,
+        bin_dir: PathBuf,
+        mgr: Arc<JobManager>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for IntegrationFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    fn setup_integration_fixture() -> IntegrationFixture {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("ytcs-coord-int-{}", Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let bin_dir = root.join("bin");
+        let temp_dir = root.join("tmp");
+        let remote_dir = root.join("remote");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::create_dir_all(&remote_dir).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.temp_dir = temp_dir.to_string_lossy().into_owned();
+        cfg.rclone_remote = "fake:YouTube Saved".to_string();
+        cfg.target_lang = "Vietnamese".to_string();
+        cfg.subtitle_mode = SubtitleEmbedMode::Always;
+        cfg.max_concurrent = 4;
+        cfg.group_by_channel = false;
+        cfg.keep_local = false;
+        fs::write(data_dir.join("config.json"), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+        let rclone_script = format!(
+            r#"#!/bin/sh
+LOG="{bin}/rclone.log"
+REMOTE_ROOT="{remote}"
+cmd="$1"
+case "$cmd" in
+  config)
+    if [ "$2" = "show" ]; then
+      printf 'type = local\ntoken = {{"access_token":"fake"}}\n'
+      exit 0
+    fi
+    exit 0
+    ;;
+  copy)
+    src="$2"; dest="$3"
+    echo "copy $src $dest" >> "$LOG"
+    case "$dest" in
+      *_ytcs_subtitles*)
+        echo "backup_subtitles" >> "$LOG"
+        mkdir -p "$REMOTE_ROOT/_ytcs_subtitles"
+        cp -R "$src"/. "$REMOTE_ROOT/_ytcs_subtitles/" 2>/dev/null || true
+        ;;
+      *)
+        mkdir -p "$REMOTE_ROOT/upload"
+        cp "$src" "$REMOTE_ROOT/upload/" 2>/dev/null || true
+        printf '{{"level":"info","msg":"stats","stats":{{"bytes":100,"totalBytes":100,"bytesPerSecond":10}}}}\n' >&2
+        ;;
+    esac
+    exit 0
+    ;;
+  lsf|deletefile|mkdir|copyto)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+            bin = bin_dir.to_string_lossy(),
+            remote = remote_dir.to_string_lossy(),
+        );
+        let rclone_path = bin_dir.join("rclone");
+        fs::write(&rclone_path, rclone_script).unwrap();
+        fs::set_permissions(&rclone_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ytdlp_script = r#"#!/bin/sh
+out_tpl=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out_tpl="$2"; shift 2 ;;
+    *) url="$1"; shift ;;
+  esac
+done
+vid=$(printf '%s' "$url" | sed -n 's/.*[?&]v=\([A-Za-z0-9_-]*\).*/\1/p')
+if [ -z "$vid" ]; then
+  vid=$(printf '%s' "$url" | sed -n 's/.*youtu\.be\/\([A-Za-z0-9_-]*\).*/\1/p')
+fi
+[ -z "$vid" ] && vid="vid00000001"
+out_dir=$(dirname "$out_tpl")
+mkdir -p "$out_dir"
+mp4="$out_dir/Test Video [$vid].mp4"
+info="$out_dir/Test Video [$vid].info.json"
+printf 'FAKE_MP4_%s\n' "$vid" > "$mp4"
+printf '{"id":"%s","title":"Test Video %s"}\n' "$vid" "$vid" > "$info"
+echo "[download] 100% of 100B at 1.00MiB/s ETA 00:00"
+exit 0
+"#;
+        let ytdlp_path = bin_dir.join("yt-dlp");
+        fs::write(&ytdlp_path, ytdlp_script).unwrap();
+        fs::set_permissions(&ytdlp_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ffmpeg_script = r#"#!/bin/sh
+has_y=0
+prev=""
+input=""
+last=""
+for a in "$@"; do
+  [ "$a" = "-y" ] && has_y=1
+  if [ "$prev" = "-i" ] && [ -z "$input" ]; then
+    input="$a"
+  fi
+  prev="$a"
+  last="$a"
+done
+if [ "$has_y" = 1 ] && [ -n "$input" ] && [ -n "$last" ]; then
+  cp "$input" "$last"
+  exit 0
+fi
+printf "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'video.mp4':\n" >&2
+exit 1
+"#;
+        let ffmpeg_path = bin_dir.join("ffmpeg");
+        fs::write(&ffmpeg_path, ffmpeg_script).unwrap();
+        fs::set_permissions(&ffmpeg_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mgr = JobManager::new(data_dir.clone(), bin_dir.clone());
+        IntegrationFixture {
+            root,
+            data_dir,
+            bin_dir,
+            mgr,
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_cached_bundle(data_dir: &Path, bundle: &SubtitleBundle) {
+        let subs_dir = data_dir.join("subtitles");
+        fs::create_dir_all(&subs_dir).unwrap();
+        let path = subs_dir.join(format!(
+            "{}__{}.json",
+            bundle.video_id,
+            bundle.target_lang.to_lowercase()
+        ));
+        fs::write(path, serde_json::to_vec(bundle).unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_terminal(mgr: &Arc<JobManager>, job_id: &str) -> Job {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(job) = mgr.get(job_id).await {
+                if matches!(job.status.as_str(), "done" | "error" | "cancelled") {
+                    return job;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for job {job_id}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn integration_ai_cc_then_cloud_download_shares_single_pipeline_and_backup() {
+        let fix = setup_integration_fixture();
+        let pipeline_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let calls_hook = Arc::clone(&pipeline_calls);
+        let entered_hook = Arc::clone(&entered);
+        let release_hook = Arc::clone(&release);
+        fix.mgr.set_test_translate_hook(Some(Arc::new(move |data_dir, _bin_dir, cfg, vid, _ev| {
+            let calls = Arc::clone(&calls_hook);
+            let entered = Arc::clone(&entered_hook);
+            let release = Arc::clone(&release_hook);
+            Box::pin(async move {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                entered.notify_waiters();
+                release.notified().await;
+                let bundle = fake_bundle(&vid, &cfg.target_lang);
+                write_cached_bundle(&data_dir, &bundle);
+                Ok(bundle)
+            })
+        })));
+
+        let vid = "vidSharedA1".to_string();
+        let url = format!("https://www.youtube.com/watch?v={vid}");
+
+        let ai_cc_job = fix
+            .mgr
+            .enqueue_translate_with_options(url.clone(), vid.clone(), "Shared A".into(), true)
+            .await;
+        entered.notified().await;
+
+        let cloud_job = fix
+            .mgr
+            .enqueue(EnqueueRequest {
+                url,
+                video_id: Some(vid),
+                title: Some("Shared A".into()),
+                channel_name: None,
+                channel_id: None,
+                timestamp: None,
+                quality: None,
+                subtitle_mode: Some(SubtitleEmbedMode::Always),
+            })
+            .await;
+
+        // Wait until cloud download finishes yt-dlp and joins the in-flight coordinator
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let subs = fix
+                .mgr
+                .in_flight_translations
+                .lock()
+                .unwrap()
+                .get("vidSharedA1::vietnamese")
+                .map(|e| e.subscribers)
+                .unwrap_or(0);
+            if subs == 2 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "cloud job did not join coordinator");
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        release.notify_waiters();
+        let ai_done = wait_for_terminal(&fix.mgr, &ai_cc_job.id).await;
+        let cloud_done = wait_for_terminal(&fix.mgr, &cloud_job.id).await;
+
+        assert_eq!(ai_done.status, "done");
+        assert_eq!(ai_done.subtitle_source.as_deref(), Some("ocr"));
+        assert_eq!(cloud_done.status, "done");
+        assert_eq!(cloud_done.subtitle_decision.as_deref(), Some("embedded"));
+        assert_eq!(cloud_done.subtitle_source.as_deref(), Some("ocr"));
+        assert_eq!(pipeline_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Backup _ytcs_subtitles is spawned by the single coordinator producer → 1 backup call
+        let rclone_log = fix.bin_dir.join("rclone.log");
+        let b_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let backup_count = loop {
+            let text = fs::read_to_string(&rclone_log).unwrap_or_default();
+            let count = text.lines().filter(|l| *l == "backup_subtitles").count();
+            if count >= 1 || tokio::time::Instant::now() >= b_deadline {
+                break count;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(backup_count, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn integration_cloud_download_then_ai_cc_shares_single_pipeline() {
+        let fix = setup_integration_fixture();
+        let pipeline_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let calls_hook = Arc::clone(&pipeline_calls);
+        let entered_hook = Arc::clone(&entered);
+        let release_hook = Arc::clone(&release);
+        fix.mgr.set_test_translate_hook(Some(Arc::new(move |data_dir, _bin_dir, cfg, vid, _ev| {
+            let calls = Arc::clone(&calls_hook);
+            let entered = Arc::clone(&entered_hook);
+            let release = Arc::clone(&release_hook);
+            Box::pin(async move {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                entered.notify_waiters();
+                release.notified().await;
+                let bundle = fake_bundle(&vid, &cfg.target_lang);
+                write_cached_bundle(&data_dir, &bundle);
+                Ok(bundle)
+            })
+        })));
+
+        let vid = "vidSharedB2".to_string();
+        let url = format!("https://www.youtube.com/watch?v={vid}");
+
+        let cloud_job = fix
+            .mgr
+            .enqueue(EnqueueRequest {
+                url: url.clone(),
+                video_id: Some(vid.clone()),
+                title: Some("Shared B".into()),
+                channel_name: None,
+                channel_id: None,
+                timestamp: None,
+                quality: None,
+                subtitle_mode: Some(SubtitleEmbedMode::Always),
+            })
+            .await;
+        entered.notified().await;
+
+        let ai_cc_job = fix
+            .mgr
+            .enqueue_translate_with_options(url, vid, "Shared B".into(), true)
+            .await;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let subs = fix
+                .mgr
+                .in_flight_translations
+                .lock()
+                .unwrap()
+                .get("vidSharedB2::vietnamese")
+                .map(|e| e.subscribers)
+                .unwrap_or(0);
+            if subs == 2 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "ai_cc job did not join coordinator");
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        release.notify_waiters();
+        let ai_done = wait_for_terminal(&fix.mgr, &ai_cc_job.id).await;
+        let cloud_done = wait_for_terminal(&fix.mgr, &cloud_job.id).await;
+
+        assert_eq!(ai_done.status, "done");
+        assert_eq!(cloud_done.status, "done");
+        assert_eq!(cloud_done.subtitle_decision.as_deref(), Some("embedded"));
+        assert_eq!(pipeline_calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn integration_cancel_cloud_keeps_ai_cc_running_then_cancel_both_stops_pipeline() {
+        let fix = setup_integration_fixture();
+        let pipeline_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        let calls_hook = Arc::clone(&pipeline_calls);
+        let entered_hook = Arc::clone(&entered);
+        let release_hook = Arc::clone(&release);
+        let cancelled_hook = Arc::clone(&cancelled);
+        fix.mgr.set_test_translate_hook(Some(Arc::new(move |data_dir, _bin_dir, cfg, vid, _ev| {
+            let calls = Arc::clone(&calls_hook);
+            let entered = Arc::clone(&entered_hook);
+            let release = Arc::clone(&release_hook);
+            let cancelled = Arc::clone(&cancelled_hook);
+            struct DropFlag(Arc<AtomicBool>, bool);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    if !self.1 {
+                        self.0.store(true, AtomicOrdering::SeqCst);
+                    }
+                }
+            }
+            Box::pin(async move {
+                let mut guard = DropFlag(cancelled, false);
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                entered.notify_waiters();
+                release.notified().await;
+                guard.1 = true;
+                let bundle = fake_bundle(&vid, &cfg.target_lang);
+                write_cached_bundle(&data_dir, &bundle);
+                Ok(bundle)
+            })
+        })));
+
+        // Part 1: cancel Cloud download while AI CC is waiting -> pipeline stays alive, AI CC completes
+        let vid1 = "vidCancelC1".to_string();
+        let url1 = format!("https://www.youtube.com/watch?v={vid1}");
+        let cloud_job = fix
+            .mgr
+            .enqueue(EnqueueRequest {
+                url: url1.clone(),
+                video_id: Some(vid1.clone()),
+                title: Some("Cancel C1".into()),
+                channel_name: None,
+                channel_id: None,
+                timestamp: None,
+                quality: None,
+                subtitle_mode: Some(SubtitleEmbedMode::Always),
+            })
+            .await;
+        entered.notified().await;
+        let ai_cc_job = fix
+            .mgr
+            .enqueue_translate_with_options(url1, vid1, "Cancel C1".into(), true)
+            .await;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fix
+            .mgr
+            .in_flight_translations
+            .lock()
+            .unwrap()
+            .get("vidCancelC1::vietnamese")
+            .map(|e| e.subscribers)
+            .unwrap_or(0)
+            != 2
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        let cancelled_cloud = fix.mgr.cancel(&cloud_job.id).await.unwrap();
+        assert_eq!(cancelled_cloud.status, "cancelled");
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(!cancelled.load(AtomicOrdering::SeqCst));
+
+        release.notify_waiters();
+        let ai_done = wait_for_terminal(&fix.mgr, &ai_cc_job.id).await;
+        assert_eq!(ai_done.status, "done");
+        assert_eq!(pipeline_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Part 2: cancel both Cloud download and AI CC -> pipeline is cancelled
+        let vid2 = "vidCancelC2".to_string();
+        let url2 = format!("https://www.youtube.com/watch?v={vid2}");
+        let cloud2 = fix
+            .mgr
+            .enqueue(EnqueueRequest {
+                url: url2.clone(),
+                video_id: Some(vid2.clone()),
+                title: Some("Cancel C2".into()),
+                channel_name: None,
+                channel_id: None,
+                timestamp: None,
+                quality: None,
+                subtitle_mode: Some(SubtitleEmbedMode::Always),
+            })
+            .await;
+        entered.notified().await;
+        let ai2 = fix
+            .mgr
+            .enqueue_translate_with_options(url2, vid2, "Cancel C2".into(), true)
+            .await;
+
+        let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fix
+            .mgr
+            .in_flight_translations
+            .lock()
+            .unwrap()
+            .get("vidCancelC2::vietnamese")
+            .map(|e| e.subscribers)
+            .unwrap_or(0)
+            != 2
+        {
+            assert!(tokio::time::Instant::now() < deadline2);
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        fix.mgr.cancel(&cloud2.id).await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!cancelled.load(AtomicOrdering::SeqCst));
+        fix.mgr.cancel(&ai2.id).await;
+
+        let c_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !cancelled.load(AtomicOrdering::SeqCst) {
+            assert!(tokio::time::Instant::now() < c_deadline, "pipeline was not cancelled when last subscriber cancelled");
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn integration_different_video_ids_run_independent_pipelines() {
+        let fix = setup_integration_fixture();
+        let pipeline_calls = Arc::new(AtomicUsize::new(0));
+        let both_entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let calls_hook = Arc::clone(&pipeline_calls);
+        let entered_hook = Arc::clone(&both_entered);
+        let release_hook = Arc::clone(&release);
+        fix.mgr.set_test_translate_hook(Some(Arc::new(move |data_dir, _bin_dir, cfg, vid, _ev| {
+            let calls = Arc::clone(&calls_hook);
+            let entered = Arc::clone(&entered_hook);
+            let release = Arc::clone(&release_hook);
+            Box::pin(async move {
+                if calls.fetch_add(1, AtomicOrdering::SeqCst) + 1 == 2 {
+                    entered.notify_waiters();
+                }
+                release.notified().await;
+                let bundle = fake_bundle(&vid, &cfg.target_lang);
+                write_cached_bundle(&data_dir, &bundle);
+                Ok(bundle)
+            })
+        })));
+
+        let ai_job = fix
+            .mgr
+            .enqueue_translate_with_options(
+                "https://www.youtube.com/watch?v=vidIndep001".into(),
+                "vidIndep001".into(),
+                "Indep 1".into(),
+                true,
+            )
+            .await;
+        let cloud_job = fix
+            .mgr
+            .enqueue(EnqueueRequest {
+                url: "https://www.youtube.com/watch?v=vidIndep002".into(),
+                video_id: Some("vidIndep002".into()),
+                title: Some("Indep 2".into()),
+                channel_name: None,
+                channel_id: None,
+                timestamp: None,
+                quality: None,
+                subtitle_mode: Some(SubtitleEmbedMode::Always),
+            })
+            .await;
+
+        both_entered.notified().await;
+        assert_eq!(pipeline_calls.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(fix.mgr.in_flight_translations.lock().unwrap().len(), 2);
+
+        release.notify_waiters();
+        let ai_done = wait_for_terminal(&fix.mgr, &ai_job.id).await;
+        let cloud_done = wait_for_terminal(&fix.mgr, &cloud_job.id).await;
+        assert_eq!(ai_done.status, "done");
+        assert_eq!(cloud_done.status, "done");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn integration_skipped_same_lang_handled_as_normal_for_both_entries() {
+        let fix = setup_integration_fixture();
+        let pipeline_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let calls_hook = Arc::clone(&pipeline_calls);
+        let entered_hook = Arc::clone(&entered);
+        let release_hook = Arc::clone(&release);
+        fix.mgr.set_test_translate_hook(Some(Arc::new(move |_data_dir, _bin_dir, _cfg, _vid, _ev| {
+            let calls = Arc::clone(&calls_hook);
+            let entered = Arc::clone(&entered_hook);
+            let release = Arc::clone(&release_hook);
+            Box::pin(async move {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                entered.notify_waiters();
+                release.notified().await;
+                Err(format!("{ALREADY_TARGET_LANG_PREFIX}Video đã là tiếng Việt"))
+            })
+        })));
+
+        let vid = "vidSameLng1".to_string();
+        let url = format!("https://www.youtube.com/watch?v={vid}");
+
+        let ai_job = fix
+            .mgr
+            .enqueue_translate_with_options(url.clone(), vid.clone(), "Same Lang".into(), true)
+            .await;
+        entered.notified().await;
+
+        let cloud_job = fix
+            .mgr
+            .enqueue(EnqueueRequest {
+                url,
+                video_id: Some(vid),
+                title: Some("Same Lang".into()),
+                channel_name: None,
+                channel_id: None,
+                timestamp: None,
+                quality: None,
+                subtitle_mode: Some(SubtitleEmbedMode::Always),
+            })
+            .await;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fix
+            .mgr
+            .in_flight_translations
+            .lock()
+            .unwrap()
+            .get("vidSameLng1::vietnamese")
+            .map(|e| e.subscribers)
+            .unwrap_or(0)
+            != 2
+        {
+            if tokio::time::Instant::now() >= deadline {
+                let cj = fix.mgr.get(&cloud_job.id).await;
+                panic!("cloud job did not join coordinator: {:?}", cj);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        release.notify_waiters();
+        let ai_done = wait_for_terminal(&fix.mgr, &ai_job.id).await;
+        let cloud_done = wait_for_terminal(&fix.mgr, &cloud_job.id).await;
+
+        assert_eq!(pipeline_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(ai_done.status, "done");
+        assert_eq!(ai_done.stage_code.as_deref(), Some("sub_skipped_same_lang"));
+        assert_eq!(ai_done.subtitle_decision.as_deref(), Some("skipped_same_lang"));
+        assert_eq!(ai_done.subtitle_reason.as_deref(), Some("Video đã là tiếng Việt"));
+        assert!(ai_done.error.is_none());
+
+        assert_eq!(cloud_done.status, "done");
+        assert_eq!(cloud_done.subtitle_decision.as_deref(), Some("skipped_same_lang"));
+        assert_eq!(cloud_done.subtitle_reason.as_deref(), Some("Video đã là tiếng Việt"));
+        assert!(cloud_done.error.is_none());
     }
 }

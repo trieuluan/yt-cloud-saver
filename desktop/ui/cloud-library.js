@@ -173,6 +173,7 @@ const CloudLibrary = (() => {
         channelFolder,
         durationSec: vMeta?.durationSec ?? playback?.durationSec ?? prev?.durationSec ?? null,
         playback,
+        langProbe: vMeta?.langProbe || prev?.langProbe || null,
         seriesRefs: seriesByVideo.get(raw.videoId) || [],
       };
       deduped.set(raw.videoId, merged);
@@ -216,7 +217,9 @@ const CloudLibrary = (() => {
       } else if (filter === 'imported') {
         if (item.origin !== 'local') return false;
       } else if (filter === 'nosub') {
-        if (item.hasSub === true || item.subCache) return false;
+        const verdict = item.langProbe?.verdict;
+        const isSameLang = verdict === 'target_hardsub' || verdict === 'target_audio';
+        if (item.hasSub === true || item.subCache || isSameLang) return false;
       }
 
       if (!q) return true;

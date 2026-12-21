@@ -2113,6 +2113,9 @@ function renderSubLibraryCard(sub, openDropdownKind = null, openDropdownFile = n
 function renderJobs(jobs = [], translations = []) {
   latestJobs = jobs;
   latestTranslations = translations;
+  if (typeof currentMainTab !== 'undefined' && currentMainTab === 'gallery' && galleryCtrl) {
+    galleryCtrl.render(getMergedGalleryItems());
+  }
   const activeCount = jobs.filter((j) => ACTIVE_STATUSES.has(j.status)).length;
   if (typeof navActivityCount !== 'undefined' && navActivityCount) {
     navActivityCount.textContent = String(activeCount);
@@ -4134,6 +4137,16 @@ const galleryCtrl = viewGallery && typeof GalleryView !== 'undefined'
       container: viewGallery,
       getServerBase: () => `http://${latestServerHost}:${latestServerPort}`,
       getLibraryMeta: () => latestLibraryMeta,
+      getTranslateJob: (videoId) => {
+        const list = (latestJobs || []).filter((j) => (j.kind || 'cloud') === 'translate' && j.videoId === videoId);
+        return list.find((j) => ACTIVE_STATUSES.has(j.status)) || list[0] || null;
+      },
+      getAllTranslateJobs: () => (latestJobs || []).filter((j) => (j.kind || 'cloud') === 'translate'),
+      getToolReadiness: () => ({
+        ocrReady: Boolean(latestOcrStatus?.ready),
+        ocrEngineName: latestOcrStatus?.engineName || 'OCR',
+        whisperReady: currentWhisperMode === 'cloud' || (Array.isArray(downloadedWhisperModels) && downloadedWhisperModels.length > 0),
+      }),
       onPlayVideo: (item) => {
         if (!theaterCtrl) return;
         switchTab('player');
@@ -4160,6 +4173,146 @@ const galleryCtrl = viewGallery && typeof GalleryView !== 'undefined'
       onDownloadVideo: (videoId) => startCloudDownload(videoId),
       onResolveConflict: (videoId, policy) => resolveCloudConflict(videoId, policy),
       onRetranslate: (fileName) => retranslateSubtitle(fileName),
+      onReocr: async (fileName) => {
+        try {
+          await invoke('reocr_subtitle_cache', { fileName });
+          await loadState();
+          showToast('Đã xếp hàng quét lại OCR…');
+        } catch (err) {
+          showToast(`Quét lại OCR thất bại: ${err}`);
+        }
+      },
+      onRewhisper: async (fileName) => {
+        try {
+          await invoke('rewhisper_subtitle_cache', { fileName });
+          await loadState();
+          showToast('Đã xếp hàng nghe lại Whisper…');
+        } catch (err) {
+          showToast(`Nghe lại Whisper thất bại: ${err}`);
+        }
+      },
+      onExportSrt: async (fileName, mode = 'translated') => {
+        try {
+          const savedPath = await invoke('export_subtitle_srt', { fileName, mode });
+          showToast(`✓ Đã xuất .srt: ${savedPath}`);
+        } catch (err) {
+          showToast(`Xuất .srt thất bại: ${err}`);
+        }
+      },
+      onDeleteSubtitle: async (fileName) => {
+        try {
+          await invoke('delete_subtitle_cache', { fileName });
+          await loadState();
+          showToast('Đã xoá phụ đề (vẫn giữ bản .bak).');
+        } catch (err) {
+          showToast(`Xoá phụ đề thất bại: ${err}`);
+        }
+      },
+      onRestoreCloudSub: async (videoId) => {
+        try {
+          await invoke('restore_single_subtitle_cloud', { videoId });
+          await loadState();
+          showToast('✓ Đã tải phụ đề từ Google Drive về máy.');
+        } catch (err) {
+          showToast(`Tải phụ đề thất bại: ${err}`);
+        }
+      },
+      onProbeLanguages: async (itemsToProbe, forceReprobe = false) => {
+        if (!Array.isArray(itemsToProbe) || !itemsToProbe.length) return [];
+        try {
+          const payload = itemsToProbe.map((it) => ({
+            videoId: it.videoId,
+            localPath: it.localPath || null,
+            durationSec: it.durationSec || null,
+          }));
+          const res = await invoke('probe_video_languages', { items: payload });
+          if (!latestLibraryMeta.videos) latestLibraryMeta.videos = {};
+          for (const row of res || []) {
+            if (!latestLibraryMeta.videos[row.videoId]) {
+              latestLibraryMeta.videos[row.videoId] = { origin: String(row.videoId).startsWith('loc_') ? 'local' : 'youtube', updatedAt: row.probe?.probedAt || new Date().toISOString() };
+            }
+            latestLibraryMeta.videos[row.videoId].langProbe = row.probe;
+          }
+          renderMediaWorkspaces();
+          if (forceReprobe) showToast('✓ Đã kiểm tra lại ngôn ngữ.');
+          return res;
+        } catch (err) {
+          showToast(`Kiểm tra ngôn ngữ thất bại: ${err}`);
+          return [];
+        }
+      },
+      onCreateSubtitle: async (item, { allowAutoSkip = true, forceSource = null } = {}) => {
+        if (!item) return;
+        try {
+          if (allowAutoSkip && !forceSource && !item.langProbe) {
+            const probed = await invoke('probe_video_languages', {
+              items: [{ videoId: item.videoId, localPath: item.localPath || null, durationSec: item.durationSec || null }],
+            });
+            const rec = probed?.[0]?.probe;
+            if (rec) {
+              if (!latestLibraryMeta.videos) latestLibraryMeta.videos = {};
+              if (!latestLibraryMeta.videos[item.videoId]) {
+                latestLibraryMeta.videos[item.videoId] = { origin: String(item.videoId).startsWith('loc_') ? 'local' : 'youtube', updatedAt: rec.probedAt };
+              }
+              latestLibraryMeta.videos[item.videoId].langProbe = rec;
+              renderMediaWorkspaces();
+              if (rec.verdict === 'target_hardsub' || rec.verdict === 'target_audio') {
+                showToast(rec.detail || 'Video đã có tiếng Việt — bấm "Vẫn tạo sub" nếu vẫn muốn tạo file sub rời.');
+                return;
+              }
+            }
+          }
+          await invoke('enqueue_gallery_translate', {
+            videoId: item.videoId,
+            title: item.title || item.videoId,
+            forceSource,
+            localPath: item.localPath || null,
+            allowAutoSkip,
+          });
+          await loadState();
+          showToast(`✦ Đã đưa «${(item.title || item.videoId).slice(0, 36)}» vào Đường dịch chung.`);
+        } catch (err) {
+          showToast(`Tạo phụ đề thất bại: ${err}`);
+        }
+      },
+      onCreateSubtitleBatch: async (targets, { forceSource = null, allowAutoSkip = true } = {}) => {
+        let queuedCount = 0;
+        for (const item of targets || []) {
+          try {
+            await invoke('enqueue_gallery_translate', {
+              videoId: item.videoId,
+              title: item.title || item.videoId,
+              forceSource,
+              localPath: item.localPath || null,
+              allowAutoSkip,
+            });
+            queuedCount += 1;
+          } catch {}
+        }
+        await loadState();
+        if (queuedCount > 0) {
+          showToast(`✦ Đã đưa ${queuedCount} video vào Đường dịch chung.`);
+        }
+      },
+      onCancelTranslateJob: async (jobId) => {
+        try {
+          await invoke('cancel_job', { id: jobId });
+          await loadState();
+          showToast('Đã huỷ tác vụ tạo phụ đề.');
+        } catch (err) {
+          showToast(`Huỷ thất bại: ${err}`);
+        }
+      },
+      onRetryTranslateJob: async (jobId) => {
+        try {
+          await invoke('retry_job', { id: jobId, track: null });
+          await loadState();
+        } catch (err) {
+          showToast(`Thử lại thất bại: ${err}`);
+        }
+      },
+      onOpenQueue: () => switchTab('activity'),
+      onOpenAiSettings: () => switchTab('ai'),
       onRevealLocal: (path) => invoke('reveal_in_finder', { path }).catch(() => {}),
       onOpenOcrReview: (fileName) => {
         switchTab('activity');
