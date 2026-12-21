@@ -3808,7 +3808,7 @@ impl JobManager {
         let now = Utc::now().to_rfc3339();
         let snapshot = JobConfigSnapshot::from(&config);
         let translation = TranslationState::for_job(&self.data_dir, &video_id, &snapshot);
-        let job = Job {
+        let mut job = Job {
             id: Uuid::new_v4().to_string(),
             kind: "translate".to_string(),
             url: url.clone(),
@@ -3845,6 +3845,14 @@ impl JobManager {
             remux_to_mp4: false,
         };
 
+        if crate::qa_isolated() {
+            job.status = "error".into();
+            job.stage_code = Some("failed".into());
+            job.error = Some("Bị tắt ở chế độ QA cô lập".into());
+            state.jobs.insert(0, job.clone());
+            self.persist_locked(&state.jobs);
+            return job;
+        }
         state.jobs.insert(0, job.clone());
         state.translation_queue.insert(job.id.clone(), (config, title, allow_auto_skip));
         self.persist_locked(&state.jobs);

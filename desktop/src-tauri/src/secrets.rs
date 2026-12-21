@@ -59,6 +59,7 @@ static VAULT_KEY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
 static KEYRING_OK: OnceLock<bool> = OnceLock::new();
 
 static CACHE: LazyLock<SecretCache> = LazyLock::new(SecretCache::new);
+static QA_CACHE: LazyLock<SecretCache> = LazyLock::new(SecretCache::new);
 static OS_KEYRING: OsKeyringBackend = OsKeyringBackend;
 
 /// YTCL-136: macOS Security.framework deadlocks under concurrent `SecKeychain*`
@@ -182,6 +183,25 @@ impl SecretCache {
             in_flight: Mutex::new(HashMap::new()),
             session: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn isolated_get(&self, id: &str) -> Option<String> {
+        self.session.lock().ok()?.get(id).cloned()
+    }
+
+    fn isolated_set(&self, id: &str, value: &str) -> Result<(), String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err("refusing to store empty secret".to_string());
+        }
+        self.session.lock().map_err(|_| "no secret backend available".to_string())?
+            .insert(id.to_string(), value.to_string());
+        Ok(())
+    }
+
+    fn isolated_delete(&self, id: &str) -> Result<(), String> {
+        self.session.lock().map_err(|_| "no secret backend available".to_string())?.remove(id);
+        Ok(())
     }
 
     fn acquire_lease<'a>(&'a self, key: &CacheKey) -> KeyLease<'a> {
@@ -403,6 +423,13 @@ pub fn env_var_for(id: &str) -> String {
 }
 
 pub fn get(data_dir: &Path, id: &str) -> Option<String> {
+    get_for_mode(data_dir, id, crate::qa_isolated())
+}
+
+fn get_for_mode(data_dir: &Path, id: &str, isolated: bool) -> Option<String> {
+    if isolated {
+        return QA_CACHE.isolated_get(id);
+    }
     with_active(|cache, backend| cache.get_with(backend, data_dir, id))
 }
 
@@ -411,15 +438,32 @@ pub fn has(data_dir: &Path, id: &str) -> bool {
 }
 
 pub fn set(data_dir: &Path, id: &str, value: &str) -> Result<(), String> {
+    set_for_mode(data_dir, id, value, crate::qa_isolated())
+}
+
+fn set_for_mode(data_dir: &Path, id: &str, value: &str, isolated: bool) -> Result<(), String> {
+    if isolated {
+        return QA_CACHE.isolated_set(id, value);
+    }
     with_active(|cache, backend| cache.set_with(backend, data_dir, id, value))
 }
 
 pub fn delete(data_dir: &Path, id: &str) -> Result<(), String> {
+    delete_for_mode(data_dir, id, crate::qa_isolated())
+}
+
+fn delete_for_mode(data_dir: &Path, id: &str, isolated: bool) -> Result<(), String> {
+    if isolated {
+        return QA_CACHE.isolated_delete(id);
+    }
     with_active(|cache, backend| cache.delete_with(backend, data_dir, id))
 }
 
 /// Where a newly-set secret would land. UI uses this for the weak-backend warning.
 pub fn backend(_data_dir: &Path) -> Backend {
+    if crate::qa_isolated() {
+        return Backend::SessionOnly;
+    }
     with_active(|_cache, backend| {
         if backend.is_available() {
             Backend::Keyring
@@ -883,6 +927,22 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[test]
+    fn isolated_session_does_not_touch_backends() {
+        let fake = Arc::new(test_support::FakeKeyring::new());
+        fake.seed("ai/isolated", "existing");
+        let _guard = test_support::install_fake_backend(fake.clone());
+        let dir = Path::new("/nonexistent-qa-secrets-test");
+        assert!(get_for_mode(dir, "ai/isolated", true).is_none());
+        assert!(set_for_mode(dir, "ai/isolated", " ", true).is_err());
+        set_for_mode(dir, "ai/isolated", " test ", true).unwrap();
+        assert_eq!(get_for_mode(dir, "ai/isolated", true).as_deref(), Some("test"));
+        delete_for_mode(dir, "ai/isolated", true).unwrap();
+        assert!(get_for_mode(dir, "ai/isolated", true).is_none());
+        assert_eq!((fake.read_count(), fake.write_count(), fake.delete_count()), (0, 0, 0));
+        assert_eq!(fake.raw_value("ai/isolated").as_deref(), Some("existing"));
+    }
     use std::sync::Barrier;
     use std::time::Duration;
     use test_support::{install_fake_backend, install_fake_backend_with_cache, FakeKeyring};

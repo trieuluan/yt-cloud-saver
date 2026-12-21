@@ -237,6 +237,18 @@ pub fn find_binary(name: &str, bin_dir: &Path) -> Option<PathBuf> {
     };
 
     let local = bin_dir.join(&exe_name);
+    if crate::qa_isolated() {
+        let expected: &[u8] = match name {
+            "rclone" => include_bytes!("test_fixtures/fake_rclone.sh"),
+            "yt-dlp" => include_bytes!("test_fixtures/fake_ytdlp.sh"),
+            _ => return None,
+        };
+        let metadata = std::fs::symlink_metadata(&local).ok()?;
+        if !metadata.file_type().is_file() || metadata.len() != expected.len() as u64 || std::fs::read(&local).ok()?.as_slice() != expected {
+            return None;
+        }
+        return Some(local);
+    }
     if local.is_file() {
         return Some(local);
     }
@@ -276,7 +288,9 @@ pub async fn check_tools(bin_dir: &Path) -> ToolsStatus {
 /// rclone commands inherit it. We never read the token value ourselves.
 pub fn ensure_rclone_config(data_dir: &Path) {
     let target = data_dir.join("rclone.conf");
-    if !target.exists() {
+    if !target.exists() && crate::qa_isolated() {
+        let _ = std::fs::OpenOptions::new().write(true).create_new(true).open(&target);
+    } else if !target.exists() {
         let src = std::env::var("RCLONE_CONFIG")
             .map(PathBuf::from)
             .ok()
@@ -540,6 +554,9 @@ async fn extract_binary_from_zip(zip_path: &Path, binary_name: &str, bin_dir: &P
 }
 
 pub async fn install_missing_tools(bin_dir: &Path) -> Result<ToolsStatus, String> {
+    if crate::qa_isolated() {
+        return Err("Tool installation is disabled in QA isolated mode".to_string());
+    }
     std::fs::create_dir_all(bin_dir).map_err(|e| e.to_string())?;
 
     if find_binary("yt-dlp", bin_dir).is_none() {
@@ -647,6 +664,9 @@ pub fn check_whisper_status(data_dir: &Path, bin_dir: &Path) -> WhisperStatus {
 }
 
 pub async fn install_whisper_cli(bin_dir: &Path) -> Result<(), String> {
+    if crate::qa_isolated() {
+        return Err("Whisper installation is disabled in QA isolated mode".to_string());
+    }
     std::fs::create_dir_all(bin_dir).map_err(|e| e.to_string())?;
     if find_binary("whisper-cli", bin_dir).is_some() || find_binary("whisper", bin_dir).is_some() {
         return Ok(());
@@ -702,6 +722,9 @@ pub async fn remove_whisper_cli(bin_dir: &Path) -> Result<(), String> {
 }
 
 pub async fn download_whisper_model(data_dir: &Path, model_name: &str) -> Result<(), String> {
+    if crate::qa_isolated() {
+        return Err("Whisper model downloads are disabled in QA isolated mode".to_string());
+    }
     if !matches!(
         model_name,
         "tiny" | "base" | "small" | "medium" | "large-v3-turbo-q5_0" | "large-v3-turbo"
@@ -726,6 +749,82 @@ pub fn remove_whisper_model(data_dir: &Path, model_name: &str) -> Result<(), Str
 #[cfg(test)]
 mod cloud_scan_tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn qa_binary_lookup_never_falls_back() {
+        if let Some(root) = std::env::var_os("YTCS_QA_BINARY_TEST") {
+            let root = PathBuf::from(root);
+            let bin = root.join("bin");
+            let fallback = root.join("fallback");
+            let enabled = crate::qa_isolated();
+            let result = find_binary("rclone", &bin);
+            if enabled { assert_eq!(result, None); } else { assert!(result.is_some()); }
+            assert!(fallback.join("rclone").is_file());
+            std::fs::write(bin.join("rclone"), b"not the fixture").unwrap();
+            assert_eq!(find_binary("rclone", &bin), if enabled { None } else { Some(bin.join("rclone")) });
+            std::fs::write(bin.join("rclone"), include_bytes!("test_fixtures/fake_rclone.sh")).unwrap();
+            assert_eq!(find_binary("rclone", &bin), Some(bin.join("rclone")));
+            #[cfg(unix)] if enabled {
+                std::fs::remove_file(bin.join("rclone")).unwrap();
+                std::os::unix::fs::symlink(fallback.join("rclone"), bin.join("rclone")).unwrap();
+                assert_eq!(find_binary("rclone", &bin), None);
+            }
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("qa-binary-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("fallback")).unwrap();
+        std::fs::write(root.join("fallback/rclone"), b"fake fallback").unwrap();
+        for enabled in [true, false] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "tools::cloud_scan_tests::qa_binary_lookup_never_falls_back"])
+                .env("YTCS_QA_BINARY_TEST", &root).env("PATH", root.join("fallback"));
+            if enabled { child.env("YTCS_QA_ISOLATED", "1"); } else { child.env_remove("YTCS_QA_ISOLATED"); }
+            assert!(child.status().unwrap().success());
+            std::fs::remove_file(root.join("bin/rclone")).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn qa_isolation_blocks_installs_and_preserves_rclone_config() {
+        if std::env::var_os("YTCS_QA_TEST_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tools::cloud_scan_tests::qa_isolation_blocks_installs_and_preserves_rclone_config"])
+                .env("YTCS_QA_TEST_CHILD", "1")
+                .env("YTCS_QA_ISOLATED", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let temp = std::env::temp_dir().join(format!("ytcs-qa-tools-{}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        let real_config = temp.join("real.conf");
+        std::fs::write(&real_config, "private test config").unwrap();
+        std::env::set_var("RCLONE_CONFIG", &real_config);
+        let data = temp.join("data");
+        std::fs::create_dir(&data).unwrap();
+        ensure_rclone_config(&data);
+        let isolated_config = data.join("rclone.conf");
+        assert_eq!(std::fs::read(&isolated_config).unwrap(), b"");
+        assert_eq!(std::fs::read(&real_config).unwrap(), b"private test config");
+        assert_eq!(std::env::var_os("RCLONE_CONFIG").unwrap(), isolated_config.as_os_str());
+        std::fs::write(&isolated_config, "qa remote").unwrap();
+        ensure_rclone_config(&data);
+        assert_eq!(std::fs::read(&isolated_config).unwrap(), b"qa remote");
+
+        let bin = temp.join("bin");
+        assert!(install_missing_tools(&bin).await.unwrap_err().contains("QA isolated"));
+        assert!(install_whisper_cli(&bin).await.unwrap_err().contains("QA isolated"));
+        assert!(download_whisper_model(&data, "tiny").await.unwrap_err().contains("QA isolated"));
+        assert!(!bin.exists());
+        assert!(!whisper_models_dir(&data).exists());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
 
     #[cfg(unix)]
     #[tokio::test]

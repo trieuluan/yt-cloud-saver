@@ -4,6 +4,7 @@
 # Fake "remote" = a local directory; `copy` skips if dest/<name> exists (like real rclone).
 D="$(dirname "$0")"
 case "$1" in
+  copyto) printf 'QA fake video\n' > "$3"; exit $? ;;
   lsf) ls -1 "$2" 2>/dev/null; exit 0 ;;
   deletefile) echo "delete $2" >> "$D/calls.log"; rm -f "$2"; exit 0 ;;
   copy) ;;

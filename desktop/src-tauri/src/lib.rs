@@ -45,6 +45,94 @@ use vieneu::{
     remove_vieneu_runtime, stop_vieneu_sidecar, VieneuStatus,
 };
 
+fn qa_isolated() -> bool {
+    #[cfg(debug_assertions)]
+    { std::env::var_os("YTCS_QA_ISOLATED").as_deref() == Some(std::ffi::OsStr::new("1")) }
+    #[cfg(not(debug_assertions))]
+    { false }
+}
+
+fn qa_command_allowed(cmd: &str) -> bool {
+    matches!(cmd,
+        "get_dashboard_state" | "get_library_meta" | "get_ocr_review" |
+        "get_queue_decisions" | "get_queue_snapshot" | "get_ocr_evidence_image" |
+        "list_subtitle_backups" | "get_backup_storage_stats" | "check_local_downloads" | "get_cloud_library" |
+        "download_cloud_video" | "cancel_cloud_download" | "retranslate_subtitle_cache" |
+        "export_subtitle_srt")
+}
+
+fn qa_downloads_dir(data_dir: &std::path::Path) -> Result<PathBuf, String> {
+    let dir = data_dir.join("downloads");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if std::fs::symlink_metadata(&dir).map_err(|e| e.to_string())?.file_type().is_symlink()
+        || dir.canonicalize().map_err(|e| e.to_string())? != dir {
+        return Err("QA cô lập: downloads phải là thư mục thật trong data_dir".into());
+    }
+    Ok(dir)
+}
+
+#[cfg(debug_assertions)]
+fn qa_data_dir(path: Option<&std::ffi::OsStr>, temp: &std::path::Path) -> Result<PathBuf, String> {
+    let path = path.filter(|v| !v.is_empty()).map(PathBuf::from)
+        .ok_or("YTCS_QA_ISOLATED yêu cầu YTCS_DATA_DIR")?;
+    if !path.is_absolute() { return Err("YTCS_DATA_DIR phải là đường dẫn tuyệt đối trong thư mục tạm".into()); }
+    let temp = temp.canonicalize().map_err(|e| format!("Thư mục tạm không hợp lệ: {e}"))?;
+    let path = path.canonicalize().map_err(|e| format!("YTCS_DATA_DIR phải tồn tại: {e}"))?;
+    if path == temp || !path.starts_with(&temp) || !path.is_dir() {
+        return Err("YTCS_DATA_DIR phải là thư mục nằm dưới thư mục tạm".into());
+    }
+    Ok(path)
+}
+
+#[cfg(all(test, not(debug_assertions)))]
+#[test]
+fn qa_isolation_is_disabled_in_release() {
+    std::env::set_var("YTCS_QA_ISOLATED", "1");
+    assert!(!qa_isolated());
+}
+
+#[cfg(all(test, debug_assertions))]
+mod qa_isolation_tests {
+    use super::*;
+    #[test]
+    fn qa_allowlist_blocks_other_commands() {
+        for command in ["download_cloud_video", "cancel_cloud_download", "retranslate_subtitle_cache", "export_subtitle_srt"] {
+            assert!(qa_command_allowed(command));
+        }
+        for command in ["save_url", "connect_gdrive", "install_app_update", "retry_job", "unknown"] {
+            assert!(!qa_command_allowed(command));
+        }
+    }
+
+    #[test]
+    fn qa_download_directory_rejects_symlink() {
+        let root = std::env::temp_dir().join(format!("ytcs-qa-download-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        assert_eq!(qa_downloads_dir(&root).unwrap(), root.join("downloads"));
+        std::fs::remove_dir(root.join("downloads")).unwrap();
+        #[cfg(unix)] {
+            std::os::unix::fs::symlink(std::env::temp_dir(), root.join("downloads")).unwrap();
+            assert!(qa_downloads_dir(&root).is_err());
+            std::fs::remove_file(root.join("downloads")).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn qa_data_dir_rejects_missing_relative_and_outside() {
+        let temp = std::env::temp_dir();
+        assert!(qa_data_dir(None, &temp).is_err());
+        assert!(qa_data_dir(Some(std::ffi::OsStr::new("relative")), &temp).is_err());
+        assert!(qa_data_dir(Some(std::ffi::OsStr::new("/")), &temp).is_err());
+        assert!(qa_data_dir(Some(temp.as_os_str()), &temp).is_err());
+        let child = temp.join(format!("ytcs-qa-dir-test-{}", std::process::id()));
+        std::fs::create_dir_all(&child).unwrap();
+        assert_eq!(qa_data_dir(Some(child.as_os_str()), &temp).unwrap(), child.canonicalize().unwrap());
+        std::fs::remove_dir(child).unwrap();
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CloudSyncProgress {
@@ -65,6 +153,7 @@ pub struct AppState {
 #[serde(rename_all = "camelCase")]
 pub struct DashboardState {
     pub app_version: String,
+    pub qa_isolated: bool,
     pub tools: ToolsStatus,
     pub whisper: WhisperStatus,
     pub ocr: ocr::OcrStatus,
@@ -348,7 +437,7 @@ async fn enqueue_local_imports(
 async fn get_dashboard_state(state: State<'_, AppState>) -> Result<DashboardState, String> {
     let (tools, remotes, jobs, saved) = tokio::join!(
         check_tools(&state.bin_dir),
-        list_remotes(&state.bin_dir),
+        async { if qa_isolated() { Vec::new() } else { list_remotes(&state.bin_dir).await } },
         state.jobs.list_visible(),
         state.jobs.get_saved_ids()
     );
@@ -359,6 +448,7 @@ async fn get_dashboard_state(state: State<'_, AppState>) -> Result<DashboardStat
     let config = load_config(&state.data_dir);
     Ok(DashboardState {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        qa_isolated: qa_isolated(),
         tools,
         whisper,
         ocr,
@@ -414,7 +504,11 @@ async fn download_cloud_video(
         .await
         .ok_or_else(|| download::DownloadError::new("not_found", "video not in cloud library"))?;
     let cfg = load_config(&state.data_dir);
-    let dir = download::resolve_dest_dir(dest_dir.as_deref(), &cfg.download_dir);
+    let dir = if qa_isolated() {
+        qa_downloads_dir(&state.data_dir).map_err(|e| download::DownloadError::new("invalid_path", e))?
+    } else {
+        download::resolve_dest_dir(dest_dir.as_deref(), &cfg.download_dir)
+    };
     let rclone = tools::find_binary("rclone", &state.bin_dir)
         .ok_or_else(|| download::DownloadError::new("other", "rclone is not installed"))?;
     let (cancel, _guard) = download::register(&video_id)
@@ -474,7 +568,7 @@ async fn check_local_downloads(
     state: State<'_, AppState>,
 ) -> Result<std::collections::HashMap<String, String>, String> {
     let cfg = load_config(&state.data_dir);
-    let dir = download::resolve_dest_dir(None, &cfg.download_dir);
+    let dir = if qa_isolated() { qa_downloads_dir(&state.data_dir)? } else { download::resolve_dest_dir(None, &cfg.download_dir) };
     let saved = state.jobs.get_saved_ids().await;
     let mut found = std::collections::HashMap::new();
     for (vid, info) in &saved.files {
@@ -1006,7 +1100,7 @@ async fn retranslate_subtitle_cache(
 ) -> Result<Job, String> {
     let (video_id, title) = translate::prepare_retranslate_from_cache(&state.data_dir, &file_name)?;
     let is_youtube = media_probe::is_youtube_id(&video_id);
-    let title = if is_youtube { translate::resolve_youtube_title_if_missing(&video_id, title).await } else { title };
+    let title = if is_youtube && !qa_isolated() { translate::resolve_youtube_title_if_missing(&video_id, title).await } else { title };
     let url = if is_youtube { format!("https://www.youtube.com/watch?v={video_id}") } else { String::new() };
     Ok(state.jobs.enqueue_translate(url, video_id, title).await)
 }
@@ -1058,6 +1152,7 @@ struct UpdateInfo {
 
 #[tauri::command]
 async fn check_app_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
+    if qa_isolated() { return Err("Bị tắt ở chế độ QA cô lập".into()); }
     let updater = app.updater().map_err(|e| format!("Updater init failed: {e}"))?;
     match updater.check().await.map_err(|e| format!("Update check failed: {e}"))? {
         Some(update) => Ok(Some(UpdateInfo {
@@ -1070,6 +1165,7 @@ async fn check_app_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, S
 
 #[tauri::command]
 async fn install_app_update(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if qa_isolated() { return Err("Bị tắt ở chế độ QA cô lập".into()); }
     let updater = app.updater().map_err(|e| format!("Updater init failed: {e}"))?;
     let Some(update) = updater.check().await.map_err(|e| format!("Update check failed: {e}"))? else {
         return Err("Already on the latest version".to_string());
@@ -1127,6 +1223,11 @@ fn hide_main_window(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(debug_assertions)]
+    let isolated_data_dir = if qa_isolated() {
+        Some(qa_data_dir(std::env::var_os("YTCS_DATA_DIR").as_deref(), &std::env::temp_dir())
+            .unwrap_or_else(|e| { eprintln!("QA cô lập: {e}"); std::process::exit(1) }))
+    } else { None };
     let builder = tauri::Builder::default();
     #[cfg(all(debug_assertions, feature = "mcp-bridge"))]
     let builder = builder.plugin(
@@ -1138,7 +1239,7 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(all(debug_assertions, feature = "mcp-bridge"))]
             app.add_capability(
                 tauri::ipc::CapabilityBuilder::new("mcp-bridge-debug")
@@ -1147,9 +1248,9 @@ pub fn run() {
             )?;
 
             #[cfg(debug_assertions)]
-            let data_dir = std::env::var_os("YTCS_DATA_DIR")
+            let data_dir = isolated_data_dir.clone().or_else(|| std::env::var_os("YTCS_DATA_DIR")
                 .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
+                .map(PathBuf::from))
                 .unwrap_or_else(|| {
                     app.path()
                         .app_data_dir()
@@ -1160,6 +1261,15 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("yt-cloud-saver-data"));
+            if qa_isolated() { eprintln!("QA cô lập — dữ liệu tạm: {}", data_dir.display()); }
+            if qa_isolated() {
+                let config_path = data_dir.join("rclone.conf");
+                if let Ok(meta) = std::fs::symlink_metadata(&config_path) {
+                    if !meta.file_type().is_file() {
+                        return Err("QA cô lập: rclone.conf phải là file thường, không phải symlink".into());
+                    }
+                }
+            }
             let bin_dir = data_dir.join("bin");
             let _ = std::fs::create_dir_all(&bin_dir);
 
@@ -1168,7 +1278,7 @@ pub fn run() {
             let _ = config::migrate_secrets(&data_dir);
             ensure_rclone_config(&data_dir);
             // B3: sweep orphaned `.partial` files (app-pattern, >24h) left by a killed download.
-            {
+            if !qa_isolated() {
                 let cfg = load_config(&data_dir);
                 let dir = download::resolve_dest_dir(None, &cfg.download_dir);
                 download::cleanup_orphan_partials(&dir, download::ORPHAN_MAX_AGE);
@@ -1181,6 +1291,7 @@ pub fn run() {
             let server_port = Arc::new(AtomicU16::new(initial_cfg.port));
 
             if let Some(win) = app.get_webview_window("main") {
+                if qa_isolated() { let _ = win.set_title("QA cô lập — dữ liệu tạm"); }
                 let _ = win.set_min_size(Some(tauri::LogicalSize::new(1080.0, 700.0)));
                 if let Ok(sz) = win.inner_size() {
                     if sz.width < 1080 || sz.height < 700 {
@@ -1190,7 +1301,7 @@ pub fn run() {
             }
 
             #[cfg(debug_assertions)]
-            let background_sync_enabled = std::env::var_os("YTCS_DISABLE_BACKGROUND_SYNC").is_none();
+            let background_sync_enabled = !qa_isolated() && std::env::var_os("YTCS_DISABLE_BACKGROUND_SYNC").is_none();
             #[cfg(not(debug_assertions))]
             let background_sync_enabled = true;
             if background_sync_enabled {
@@ -1220,9 +1331,11 @@ pub fn run() {
                 server_port: Arc::clone(&server_port),
                 app_handle: app.handle().clone(),
             };
-            tauri::async_runtime::spawn(async move {
-                start_server(server_state).await;
-            });
+            if !qa_isolated() {
+                tauri::async_runtime::spawn(async move {
+                    start_server(server_state).await;
+                });
+            }
 
             app.manage(AppState {
                 data_dir,
@@ -1279,7 +1392,14 @@ pub fn run() {
                 api.prevent_close();
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(|invoke| {
+            let cmd = invoke.message.command();
+            // ponytail: QA allows only reviewed local operations; review additions before enabling them.
+            if qa_isolated() && !qa_command_allowed(cmd) {
+                invoke.resolver.reject("Bị tắt ở chế độ QA cô lập");
+                return true;
+            }
+            let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
             get_dashboard_state,
             get_library_meta,
             save_playback_progress,
@@ -1363,7 +1483,9 @@ pub fn run() {
             open_extension_folder,
             open_url,
             open_chrome_extensions
-        ])
+        ];
+            handler(invoke)
+        })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {

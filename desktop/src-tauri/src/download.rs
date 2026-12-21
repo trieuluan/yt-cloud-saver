@@ -277,6 +277,22 @@ mod tests {
         d
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn qa_fake_rclone_copyto_writes_only_fixture_destination() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp();
+        let binary = root.join("rclone");
+        std::fs::write(&binary, include_bytes!("test_fixtures/fake_rclone.sh")).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = root.join("downloads");
+        let result = download_file(&binary, "/usr/bin:/bin", "fake:video.mp4", 0, &dir,
+            ConflictPolicy::Overwrite, &Notify::new(), |_, _, _| {}).await.unwrap();
+        assert_eq!(std::fs::read(&result.path).unwrap(), b"QA fake video\n");
+        assert_eq!(std::path::Path::new(&result.path).parent(), Some(dir.as_path()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn conflict_policies() {
         let d = tmp();

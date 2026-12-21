@@ -5987,6 +5987,9 @@ pub fn prepare_retranslate_from_cache(
     let path = data_dir.join("subtitles").join(file_name);
     let raw = fs::read_to_string(&path).map_err(|e| format!("Subtitle cache not found: {e}"))?;
     let bundle: SubtitleBundle = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if crate::qa_isolated() && (bundle.video_id.is_empty() || !bundle.video_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+        return Err("QA cô lập: video_id không hợp lệ".into());
+    }
     let mut raw_cues: Vec<SubtitleCue> = bundle
         .cues
         .iter()
@@ -6083,9 +6086,13 @@ pub fn export_cached_srt(
     let path = data_dir.join("subtitles").join(file_name);
     let raw = fs::read_to_string(&path).map_err(|e| format!("Subtitle cache not found: {e}"))?;
     let bundle: SubtitleBundle = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    let downloads = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("Downloads"))
-        .unwrap_or_else(std::env::temp_dir);
+    let downloads = if crate::qa_isolated() {
+        crate::qa_downloads_dir(data_dir)?
+    } else {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Downloads"))
+            .unwrap_or_else(std::env::temp_dir)
+    };
     let _ = fs::create_dir_all(&downloads);
     let safe_title: String = bundle
         .title
@@ -6093,10 +6100,13 @@ pub fn export_cached_srt(
         .map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c })
         .take(80)
         .collect();
+    let export_id = if crate::qa_isolated() {
+        bundle.video_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect::<String>()
+    } else { bundle.video_id.clone() };
     let base = if safe_title.trim().is_empty() {
-        bundle.video_id.clone()
+        export_id.clone()
     } else {
-        format!("{} [{}]", safe_title.trim(), bundle.video_id)
+        format!("{} [{}]", safe_title.trim(), export_id)
     };
     let export_mode = mode.unwrap_or("translated");
     let suffix = match export_mode {
@@ -6106,7 +6116,13 @@ pub fn export_cached_srt(
         "bilingual" => format!("{}+orig", bundle.target_lang),
         _ => bundle.target_lang.clone(),
     };
+    let suffix = if crate::qa_isolated() {
+        suffix.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '+' { c } else { '_' }).collect::<String>()
+    } else { suffix };
     let dest = downloads.join(format!("{base}.{suffix}.srt"));
+    if crate::qa_isolated() && fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("QA cô lập: không ghi đè symlink".into());
+    }
     write_srt_file_with_mode(&bundle, &dest, export_mode)?;
     Ok(dest.to_string_lossy().to_string())
 }
