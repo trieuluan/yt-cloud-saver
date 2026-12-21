@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
@@ -135,6 +137,7 @@ pub struct PlaylistVideoItem {
 pub struct LibraryMetaManager {
     data_dir: PathBuf,
     inner: Mutex<LibraryMeta>,
+    sync_lock: Mutex<()>,
 }
 
 impl LibraryMetaManager {
@@ -143,6 +146,7 @@ impl LibraryMetaManager {
         Self {
             data_dir,
             inner: Mutex::new(initial),
+            sync_lock: Mutex::new(()),
         }
     }
 
@@ -485,6 +489,7 @@ pub async fn sync_library_meta_cloud(
     rclone_remote: &str,
     manager: &LibraryMetaManager,
 ) -> Result<LibraryMeta, String> {
+    let _sync_guard = manager.sync_lock.lock().await;
     verify_remote_ready(bin_dir, rclone_remote).await?;
     let rclone = find_binary("rclone", bin_dir)
         .ok_or_else(|| "rclone is not installed".to_string())?;
@@ -509,14 +514,29 @@ pub async fn sync_library_meta_cloud(
         snap
     };
 
-    let local_file = meta_path(data_dir);
-    let _ = Command::new(&rclone)
-        .env("PATH", build_env_path(bin_dir))
-        .args(["copyto", &local_file.to_string_lossy(), &remote_file])
-        .output()
-        .await;
+    upload_meta(&rclone, bin_dir, &remote_file, &merged).await?;
 
     Ok(merged)
+}
+
+async fn upload_meta(rclone: &Path, bin_dir: &Path, remote_file: &str, meta: &LibraryMeta) -> Result<(), String> {
+    let json = serde_json::to_vec(meta).map_err(|e| e.to_string())?;
+    let mut child = Command::new(rclone)
+        .env("PATH", build_env_path(bin_dir))
+        .args(["rcat", remote_file])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start library metadata upload: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("Missing upload stdin")?;
+    let write_result = stdin.write_all(&json).await;
+    drop(stdin);
+    let output = child.wait_with_output().await.map_err(|e| format!("Failed to finish library metadata upload: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("Failed to upload library metadata: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    write_result.map_err(|e| format!("Failed to send library metadata: {e}"))
 }
 
 #[cfg(test)]
@@ -527,6 +547,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ytcs_meta_test_{name}_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn upload_reports_success_and_failure() {
+        let Some(rclone) = std::env::var_os("YTCS_TEST_LOCAL_RCLONE") else { return };
+        let dir = temp_dir("local_upload");
+        let meta = LibraryMeta::default();
+        let destination = format!(":local:{}/library_meta.json", dir.display());
+        upload_meta(Path::new(&rclone), &dir, &destination, &meta).await.unwrap();
+        let uploaded: LibraryMeta = serde_json::from_slice(&fs::read(dir.join("library_meta.json")).unwrap()).unwrap();
+        assert_eq!(uploaded, meta);
+        let invalid = format!(":local:{}/library_meta.json/child", dir.display());
+        assert!(upload_meta(Path::new(&rclone), &dir, &invalid, &meta).await.is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

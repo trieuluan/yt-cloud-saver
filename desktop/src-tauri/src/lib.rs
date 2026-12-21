@@ -1185,21 +1185,27 @@ pub fn run() {
                 }
             }
 
-            let jobs_for_sync = Arc::clone(&jobs);
-            let meta_for_sync = Arc::clone(&library_meta);
-            let data_for_sync = data_dir.clone();
-            let bin_for_sync = bin_dir.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = jobs_for_sync.sync_from_cloud(|_, _| {}).await;
-                let cfg = load_config(&data_for_sync);
-                let _ = library_meta::sync_library_meta_cloud(
-                    &data_for_sync,
-                    &bin_for_sync,
-                    &cfg.rclone_remote,
-                    &meta_for_sync,
-                )
-                .await;
-            });
+            #[cfg(debug_assertions)]
+            let background_sync_enabled = std::env::var_os("YTCS_DISABLE_BACKGROUND_SYNC").is_none();
+            #[cfg(not(debug_assertions))]
+            let background_sync_enabled = true;
+            if background_sync_enabled {
+                let jobs_for_sync = Arc::clone(&jobs);
+                let meta_for_sync = Arc::clone(&library_meta);
+                let data_for_sync = data_dir.clone();
+                let bin_for_sync = bin_dir.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = jobs_for_sync.sync_from_cloud(|_, _| {}).await;
+                    let cfg = load_config(&data_for_sync);
+                    let _ = library_meta::sync_library_meta_cloud(
+                        &data_for_sync,
+                        &bin_for_sync,
+                        &cfg.rclone_remote,
+                        &meta_for_sync,
+                    )
+                    .await;
+                });
+            }
 
             let server_state = ServerState {
                 data_dir: data_dir.clone(),

@@ -33,6 +33,8 @@ const quickUrlInput = document.getElementById('quickUrlInput');
 const quickSaveBtn = document.getElementById('quickSaveBtn');
 const quickSaveError = document.getElementById('quickSaveError');
 const syncDriveBtn = document.getElementById('syncDriveBtn');
+const sidebarDriveStatus = document.getElementById('sidebarDriveStatus');
+const serverAddress = document.getElementById('serverAddress');
 const sidebarDriveSyncTime = document.getElementById('sidebarDriveSyncTime');
 const syncMoreBtn = document.getElementById('syncMoreBtn');
 const syncMoreMenu = document.getElementById('syncMoreMenu');
@@ -2643,6 +2645,8 @@ async function loadState() {
 
     const hasRemote = detectedRemotes.length > 0;
     latestHasRemote = hasRemote;
+    sidebarDriveStatus.textContent = hasRemote ? '● Đã kết nối' : '● Chưa kết nối';
+    sidebarDriveStatus.classList.toggle('connected', hasRemote);
     setupBanner.classList.toggle('hidden', hasRemote);
     accountAvatar.classList.toggle('connected', hasRemote);
     if (backupSubsBtn) backupSubsBtn.disabled = !hasRemote;
@@ -2656,6 +2660,7 @@ async function loadState() {
     if (data.config) {
       latestServerHost = data.config.host || '127.0.0.1';
       latestServerPort = Number(data.serverPort || data.config.port) || 4873;
+      serverAddress.textContent = `${latestServerHost}:${latestServerPort}`;
       latestMaxSubtitleBackups = Number(data.config.maxSubtitleBackups ?? 3) || 3;
       syncBackupLimitSegment(latestMaxSubtitleBackups);
       defaultSubtitleMode = data.config.subtitleMode === 'always' ? 'always' : 'skip';
@@ -2759,12 +2764,15 @@ async function loadState() {
       renderMediaWorkspaces();
     }
   } catch (err) {
+    sidebarDriveStatus.textContent = '● Đang kiểm tra';
+    sidebarDriveStatus.classList.remove('connected');
     connectHint.classList.remove('hidden');
     connectHint.textContent = String(err);
   }
 }
 
 sysBtn.addEventListener('click', () => sysDrawer.classList.toggle('hidden'));
+sidebarDriveStatus.addEventListener('click', () => switchTab('settings'));
 
 provBtns.forEach((btn) => {
   btn.addEventListener('click', () => {

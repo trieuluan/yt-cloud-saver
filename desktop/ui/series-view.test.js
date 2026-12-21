@@ -102,6 +102,8 @@ test('SeriesView renders 3-mode canvas, mosaic covers, and calls reorder_series_
   // Open Playlist Detail and move track 0 down
   ctrl.selectPlaylist('pl1');
   assert.match(container.innerHTML, /pl-detail-hero/);
+  assert.match(container.innerHTML, /Lưu cục bộ · chưa đồng bộ/);
+  assert.doesNotMatch(container.innerHTML, /Đã đồng bộ Cloud/);
   assert.match(container.innerHTML, /draggable="true"/);
 
   await container.dispatch('click', {
@@ -112,4 +114,41 @@ test('SeriesView renders 3-mode canvas, mosaic covers, and calls reorder_series_
   const reorderCall = calls.find(([cmd]) => cmd === 'reorder_series_episodes');
   assert.ok(reorderCall);
   assert.deepEqual(reorderCall[1].episodeIds, ['v2', 'v1', 'v3', 'v4']);
+});
+
+test('playlist sync badge requires confirmed upload and clears on edits or failure', async () => {
+  const container = createContainerMock();
+  const meta = { series: { pl1: { id: 'pl1', title: 'Local', episodes: [] } }, dismissedSuggestions: [] };
+  let fail = false;
+  let currentMetaOverride = null;
+  const ctrl = SeriesView.createController({
+    container,
+    invokeCmd: async (cmd) => {
+      if (fail) throw new Error('upload failed');
+      if (cmd === 'get_library_meta' && currentMetaOverride) return structuredClone(currentMetaOverride);
+      return structuredClone(meta);
+    },
+  });
+  const sync = () => container.dispatch('click', { target: { closest: (selector) => selector === '[data-pl-sync]' ? {} : null } });
+  ctrl.render([], meta);
+  ctrl.selectPlaylist('pl1');
+  assert.match(container.innerHTML, /Lưu cục bộ · chưa đồng bộ/);
+  await sync();
+  assert.match(container.innerHTML, /Đã đồng bộ Cloud/);
+  meta.series.pl1.title = 'Edited';
+  ctrl.render([], meta, true);
+  assert.match(container.innerHTML, /Lưu cục bộ · chưa đồng bộ/);
+  await sync();
+  assert.match(container.innerHTML, /Đã đồng bộ Cloud/);
+  currentMetaOverride = structuredClone(meta);
+  currentMetaOverride.series.pl1.title = 'Changed during upload';
+  await sync();
+  assert.match(container.innerHTML, /Lưu cục bộ · chưa đồng bộ/);
+  currentMetaOverride = null;
+  await sync();
+  assert.match(container.innerHTML, /Đã đồng bộ Cloud/);
+  fail = true;
+  await sync();
+  assert.match(container.innerHTML, /Lưu cục bộ · chưa đồng bộ/);
+  assert.doesNotMatch(container.innerHTML, /Đã đồng bộ Cloud/);
 });

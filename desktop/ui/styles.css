@@ -6673,6 +6673,9 @@ body {
   font-weight: 600;
 }
 
+.drive-status { padding: 0; border: 0; background: none; color: var(--text-3); font: inherit; cursor: pointer; }
+.drive-status.connected { color: var(--emerald-tx); }
+
 .quota-bar {
   height: 4px;
   border-radius: 999px;
@@ -8057,6 +8060,7 @@ body {
 .chan-hero-title { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -0.02em; color: var(--text-1); }
 .chan-hero-meta { margin-top: 3px; display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-3); flex-wrap: wrap; }
 .sync-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; background: var(--emerald-bg); border: 1px solid var(--emerald-bd); color: var(--emerald-tx); font-size: 10.5px; font-weight: 600; }
+.sync-pill.local { background: var(--bg-surface-1); border-color: var(--border-hairline); color: var(--text-3); }
 
 .smart-suggest-bar {
   flex-shrink: 0;

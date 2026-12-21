@@ -32,7 +32,7 @@
         <div id="toolsRow" class="tools-row"></div>
         <div class="sys-actions">
           <button id="installToolsBtn" class="btn-primary btn-xs hidden" type="button">Tải công cụ còn thiếu</button>
-          <span class="muted">127.0.0.1:4873</span>
+          <span id="serverAddress" class="muted">Đang kiểm tra…</span>
         </div>
       </div>
 
@@ -103,7 +103,7 @@
             <div class="drive-quota-card">
               <div class="quota-head">
                 <span>Google Drive</span>
-                <span id="sidebarDriveStatus" style="color:var(--emerald-tx)">● Sẵn sàng</span>
+                <button id="sidebarDriveStatus" class="drive-status" type="button">● Đang kiểm tra</button>
               </div>
               <div id="sidebarDriveMeta" class="quota-meta">
                 <span>—</span>

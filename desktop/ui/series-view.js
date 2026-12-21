@@ -61,6 +61,8 @@ const SeriesView = (() => {
 
     let latestItems = [];
     let latestMeta = null;
+    let syncedPlaylists = new Map();
+    let syncInProgress = false;
     let pendingReorgPreviews = null;
     let lastRenderSig = '';
 
@@ -226,7 +228,7 @@ const SeriesView = (() => {
         addVideoQuery,
         showCreateModal,
         lastMovedVideoId,
-        activePlaylists.map((s) => [s.id, s.title, s.autoNext, s.coverVideoId, (s.episodes || []).map((e) => e.videoId)]),
+        activePlaylists.map((s) => [s.id, s.title, s.autoNext, s.coverVideoId, (s.episodes || []).map((e) => e.videoId), syncedPlaylists.get(s.id) === JSON.stringify(s)]),
         channels.map((c) => [c.name, c.items.length, c.totalSize]),
         suggestions.map((sg) => [sg.signature, sg.items.length]),
         Boolean(pendingReorgPreviews),
@@ -616,7 +618,9 @@ const SeriesView = (() => {
         bodyHtml = `
           <div class="pl-hero-toprow">
             ${backBtnHtml}
-            <span class="sync-pill">${ico('check')}<span>Đã đồng bộ Cloud</span></span>
+            ${syncedPlaylists.get(selectedPl.id) === JSON.stringify(selectedPl)
+              ? `<span class="sync-pill">${ico('check')}<span>Đã đồng bộ Cloud</span></span>`
+              : '<span class="sync-pill local">Lưu cục bộ · chưa đồng bộ</span>'}
           </div>
 
           <div class="pl-detail-hero">
@@ -1413,10 +1417,22 @@ const SeriesView = (() => {
       }
 
       if (e.target.closest('[data-pl-sync]')) {
-        const nextMeta = await invokeCmd('sync_library_meta');
-        if (onMetaUpdated) onMetaUpdated(nextMeta);
-        render(latestItems, nextMeta, true);
-        onToast('Đã đồng bộ danh sách Playlist với Google Drive');
+        if (syncInProgress) return;
+        syncInProgress = true;
+        syncedPlaylists.clear();
+        render(latestItems, latestMeta, true);
+        try {
+          const nextMeta = await invokeCmd('sync_library_meta');
+          const currentMeta = await invokeCmd('get_library_meta');
+          syncedPlaylists = new Map(Object.entries(nextMeta.series || {}).map(([id, series]) => [id, JSON.stringify(series)]));
+          if (onMetaUpdated) onMetaUpdated(currentMeta);
+          render(latestItems, currentMeta, true);
+          onToast('Đã đồng bộ danh sách Playlist với Google Drive');
+        } catch (err) {
+          onToast(`Không thể đồng bộ Playlist: ${err}`);
+        } finally {
+          syncInProgress = false;
+        }
         return;
       }
 
