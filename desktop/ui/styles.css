@@ -7122,10 +7122,9 @@ body {
 }
 
 .card-foot {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   align-items: center;
-  justify-content: space-between;
   gap: 6px;
   padding-top: 5px;
   border-top: 1px solid #222631;
@@ -7173,7 +7172,11 @@ body {
   flex-shrink: 0;
 }
 
-.card-foot .play-inline-btn, .card-foot .mini-act-btn { padding-inline: 4px; font-size: 10px; }
+.card-foot .play-inline-btn, .card-foot .mini-act-btn { min-width: 0; padding-inline: 4px; font-size: 10px; overflow: hidden; text-overflow: ellipsis; justify-content: center; }
+.gal-download-status { margin-top: 6px; font-size: 11px; color: var(--text-2); overflow-wrap: anywhere; }
+.gal-download-status progress { display: block; width: 100%; }
+.gal-conflict-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; margin-top: 4px; }
+.gal-conflict-actions button { min-width: 0; padding: 4px; color: var(--text-1); background: var(--bg-surface-2); border: 1px solid var(--border-subtle); border-radius: 6px; cursor: pointer; }
 
 .mini-act-btn:hover {
   color: #f1f5f9;

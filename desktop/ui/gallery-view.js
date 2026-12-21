@@ -35,9 +35,12 @@ const GalleryView = (() => {
     onPlayVideo,
     onPlayVideoList,
     onDownloadVideo,
+    getDownloadState = () => ({}),
+    onResolveConflict,
     onRevealLocal,
     onOpenOcrReview,
     onOpenTranslate,
+    onRetranslate,
     onOpenSeries,
     onToggleVideoInPlaylist,
     onCreatePlaylistWithVideos,
@@ -85,6 +88,8 @@ const GalleryView = (() => {
         item.size,
         item.durationSec,
         item.hasSub,
+        item.subCache?.fileName || '',
+        getDownloadState(item.videoId),
         item.localPath ? 1 : 0,
         item.origin,
         item.pendingCount,
@@ -100,6 +105,13 @@ const GalleryView = (() => {
 
     const buildCardHtml = (item, thumbUrl) => {
       const vid = item.videoId;
+      const { progress, error, conflict, outcome } = getDownloadState(vid) || {};
+      const pctDownload = Math.max(0, Math.min(100, Math.round(Number(progress?.percent) || 0)));
+      const downloadStatus = progress
+        ? `<div class="gal-download-status" role="status">Đang tải ${pctDownload}%<progress max="100" value="${pctDownload}" aria-label="Tiến độ tải video"></progress></div>`
+        : error ? `<div class="gal-download-status" role="alert">${escapeHtml(error.message || 'Lỗi tải về')}</div>`
+          : conflict ? `<div class="gal-download-status" role="alert">Đã có tệp cùng tên. Chọn cách xử lý:<div class="gal-conflict-actions"><button type="button" data-gal-resolve="overwrite" data-gal-vid="${escapeHtml(vid)}">Ghi đè</button><button type="button" data-gal-resolve="keep_both" data-gal-vid="${escapeHtml(vid)}">Giữ cả hai</button><button type="button" data-gal-resolve="skip" data-gal-vid="${escapeHtml(vid)}">Bỏ qua</button></div></div>`
+            : outcome?.justCompleted ? '<div class="gal-download-status" role="status">Đã tải về máy</div>' : '';
       const durText = CloudLibrary.formatDuration(item.durationSec);
       const sizeText = CloudLibrary.formatBytes(item.size);
       const pos = Number(item.playback?.positionSec || 0);
@@ -145,13 +157,11 @@ const GalleryView = (() => {
         ? `<div class="resume-track"><div class="resume-fill${isDone ? ' done' : ''}" style="width:${isDone ? 100 : pct}%"></div></div>`
         : '';
 
-      const secondaryBtn = item.pendingCount > 0 && item.subCache
-        ? `<button class="mini-act-btn" type="button" data-gal-ocr="${escapeHtml(item.subCache.fileName)}">✎ Duyệt ${item.pendingCount}</button>`
-        : item.localPath
-          ? `<button class="mini-act-btn" type="button" data-gal-reveal="${escapeHtml(item.localPath)}">Finder</button>`
-          : item.remotePath
-            ? `<button class="mini-act-btn" type="button" data-gal-dl="${escapeHtml(vid)}">↓ Lưu</button>`
-            : `<button class="mini-act-btn" type="button" data-gal-tr="${escapeHtml(vid)}">+ Dịch</button>`;
+      const secondaryBtn = item.localPath
+        ? `<button class="mini-act-btn" type="button" data-gal-reveal="${escapeHtml(item.localPath)}">Finder</button>`
+        : item.remotePath
+          ? `<button class="mini-act-btn" type="button" data-gal-dl="${escapeHtml(vid)}"${progress || conflict ? ' disabled' : ''}>${error ? '↻ Thử lại' : '↓ Lưu'}</button>`
+          : !item.subCache ? `<button class="mini-act-btn" type="button" data-gal-tr="${escapeHtml(vid)}">+ Dịch</button>` : '';
 
       const playBtnLabel = pos > 3 && !isDone
         ? (item.localPath ? '▶ Xem tiếp' : '▶ Xem tiếp')
@@ -210,8 +220,11 @@ const GalleryView = (() => {
             <div class="card-mini-actions">
               <button class="mini-act-btn${savedCount ? ' in-pl' : ''}" type="button" data-gal-pl-pop="${escapeHtml(vid)}" title="Lưu vào Playlist">${savedCount ? `✓ Playlist (${savedCount})` : '+ Playlist'}</button>
               ${secondaryBtn}
+              ${item.pendingCount > 0 && item.subCache?.fileName ? `<button class="mini-act-btn" type="button" data-gal-ocr="${escapeHtml(item.subCache.fileName)}">✎ Duyệt ${item.pendingCount}</button>` : ''}
+              ${item.subCache?.fileName && onRetranslate ? `<button class="mini-act-btn" type="button" title="Giữ chữ gốc, chỉ dịch lại; không quét hình hay nghe audio." data-gal-retranslate="${escapeHtml(item.subCache.fileName)}">↻ Chỉ dịch lại</button>` : ''}
             </div>
           </div>
+          ${downloadStatus}
         </div>
         ${popoverHtml}`;
     };
@@ -551,6 +564,16 @@ const GalleryView = (() => {
         const vid = playEl.getAttribute('data-gal-play');
         const item = latestItems.find((i) => i.videoId === vid);
         if (item) onPlayVideo(item);
+        return;
+      }
+      const resolveEl = e.target.closest('[data-gal-resolve]');
+      if (resolveEl && onResolveConflict) {
+        onResolveConflict(resolveEl.getAttribute('data-gal-vid'), resolveEl.getAttribute('data-gal-resolve'));
+        return;
+      }
+      const retranslateEl = e.target.closest('[data-gal-retranslate]');
+      if (retranslateEl && onRetranslate) {
+        onRetranslate(retranslateEl.getAttribute('data-gal-retranslate'));
         return;
       }
       const dlEl = e.target.closest('[data-gal-dl]');

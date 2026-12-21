@@ -1846,16 +1846,22 @@ function renderCloudLibraryView() {
   renderCloudLibraryListOnly();
 }
 
+function renderCloudDownloadState() {
+  if (activityFilter === 'library') renderCloudLibraryListOnly();
+  if (currentMainTab === 'gallery') renderMediaWorkspaces();
+}
+
 async function startCloudDownload(videoId, destDir = null, conflictPolicy = 'skip') {
   cloudDownloadErrors.delete(videoId);
   cloudDownloadConflicts.delete(videoId);
+  cloudDownloadOutcomes.delete(videoId);
   activeCloudDownloads.set(videoId, {
     percent: 0,
     sizeText: '',
     speedText: '',
     destDir: destDir || latestDownloadDir || '~/Downloads',
   });
-  if (activityFilter === 'library') renderCloudLibraryListOnly();
+  renderCloudDownloadState();
 
   try {
     const outcome = await invoke('download_cloud_video', {
@@ -1886,7 +1892,7 @@ async function startCloudDownload(videoId, destDir = null, conflictPolicy = 'ski
       });
     }
   }
-  if (activityFilter === 'library') renderCloudLibraryListOnly();
+  renderCloudDownloadState();
 }
 
 async function pickAndDownload(videoId) {
@@ -1906,11 +1912,22 @@ async function resolveCloudConflict(videoId, policy) {
     if (conflict && conflict.path) {
       latestLocalDownloads[videoId] = conflict.path;
     }
-    if (activityFilter === 'library') renderCloudLibraryListOnly();
+    renderCloudDownloadState();
     return;
   }
   const destDir = conflict && conflict.destDir && conflict.destDir !== '~/Downloads' ? conflict.destDir : null;
   await startCloudDownload(videoId, destDir, policy);
+}
+
+async function retranslateSubtitle(fileName) {
+  if (!window.confirm('Dịch lại sẽ thay thế bản dịch hiện tại, bao gồm các chỉnh sửa. Tiếp tục?')) return;
+  jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
+  try {
+    await invoke('retranslate_subtitle_cache', { fileName });
+    await loadState();
+  } catch (err) {
+    showToast(`Dịch lại thất bại: ${err}`);
+  }
 }
 
 function computeSubBadges(sub, pendingCount) {
@@ -1951,19 +1968,19 @@ function renderSubMoreMenu(sub, isOpen = false) {
   const ytUrl = `https://youtu.be/${escapeHtml(vid)}`;
   const ocrEngine = escapeHtml(latestOcrStatus?.engineName || 'PP-OCRv5');
   const reocrBtn = latestOcrStatus?.ready
-    ? `<button type="button" class="export-option has-hint" data-reocr-sub="${file}"><span>Quét lại OCR</span><span class="menu-opt-hint">${ocrEngine}</span></button>`
-    : `<button type="button" class="export-option has-hint" disabled><span>Quét lại OCR</span><span class="menu-opt-hint">Chưa sẵn sàng</span></button>`;
+    ? `<button type="button" class="export-option has-hint" title="Đọc lại chữ trên hình." data-reocr-sub="${file}"><span>Quét lại OCR</span><span class="menu-opt-hint">${ocrEngine}</span></button>`
+    : `<button type="button" class="export-option has-hint" title="Đọc lại chữ trên hình." disabled><span>Quét lại OCR</span><span class="menu-opt-hint">Chưa sẵn sàng</span></button>`;
 
   return `
     <div class="export-dropdown${isOpen ? ' open' : ''}" data-kind="sub-more" data-file="${file}">
       <button class="icon-more-btn" type="button" data-export-toggle aria-haspopup="menu" aria-expanded="${isOpen ? 'true' : 'false'}" aria-label="Thao tác cho ${escapeHtml(sub.title || sub.fileName)}">⋯</button>
       <div class="export-menu sub-more-menu" role="menu">
         <div class="menu-section-label">Chạy lại</div>
-        <button type="button" role="menuitem" class="export-option has-hint" data-retranslate-sub="${file}">
-          <span>↻ Dịch lại AI</span><span class="menu-opt-hint">Nhanh</span>
+        <button type="button" role="menuitem" class="export-option has-hint" title="Giữ chữ gốc, chỉ dịch lại; không quét hình hay nghe audio." data-retranslate-sub="${file}">
+          <span>↻ Chỉ dịch lại</span><span class="menu-opt-hint">Giữ chữ gốc</span>
         </button>
         ${reocrBtn.replace('<button type="button" ', '<button type="button" role="menuitem" ')}
-        <button type="button" role="menuitem" class="export-option has-hint" data-rewhisper-sub="${file}">
+        <button type="button" role="menuitem" class="export-option has-hint" title="Nghe lại audio để tạo phụ đề." data-rewhisper-sub="${file}">
           <span>Force Whisper</span><span class="menu-opt-hint">Audio</span>
         </button>
         <div class="menu-sep"></div>
@@ -3855,15 +3872,7 @@ jobsList.addEventListener('click', async (e) => {
       activityHint.textContent = `Export failed: ${err}`;
     }
   } else if (retranslateSub) {
-    if (!window.confirm('Dịch lại sẽ thay thế bản dịch hiện tại, bao gồm các chỉnh sửa. Tiếp tục?')) return;
-    jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
-    try {
-      await invoke('retranslate_subtitle_cache', { fileName: retranslateSub });
-      await loadState();
-    } catch (err) {
-      activityHint.classList.remove('hidden');
-      activityHint.textContent = `Re-translate failed: ${err}`;
-    }
+    await retranslateSubtitle(retranslateSub);
   } else if (reocrSub) {
     jobsList.querySelectorAll('.export-dropdown.open').forEach((el) => el.classList.remove('open'));
     try {
@@ -4053,7 +4062,7 @@ if (window.__TAURI__?.event?.listen) {
         speedText: payload.speedText ?? prev.speedText ?? '',
       });
     }
-    if (activityFilter === 'library') renderCloudLibraryListOnly();
+    renderCloudDownloadState();
   });
 }
 
@@ -4142,7 +4151,15 @@ const galleryCtrl = viewGallery && typeof GalleryView !== 'undefined'
           customQueueLabel: `Danh sách đã chọn (${videoIds.length} video)`,
         });
       },
+      getDownloadState: (videoId) => ({
+        progress: activeCloudDownloads.get(videoId),
+        error: cloudDownloadErrors.get(videoId),
+        conflict: cloudDownloadConflicts.get(videoId),
+        outcome: cloudDownloadOutcomes.get(videoId),
+      }),
       onDownloadVideo: (videoId) => startCloudDownload(videoId),
+      onResolveConflict: (videoId, policy) => resolveCloudConflict(videoId, policy),
+      onRetranslate: (fileName) => retranslateSubtitle(fileName),
       onRevealLocal: (path) => invoke('reveal_in_finder', { path }).catch(() => {}),
       onOpenOcrReview: (fileName) => {
         switchTab('activity');
