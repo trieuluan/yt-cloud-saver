@@ -5110,6 +5110,17 @@ fn active_ai_creds(config: &AppConfig) -> (String, String, String) {
     (base_url, api_key, model)
 }
 
+fn is_temperature_error(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::BAD_REQUEST && body.to_ascii_lowercase().contains("temperature")
+}
+
+#[test]
+fn detects_temperature_error() {
+    assert!(is_temperature_error(reqwest::StatusCode::BAD_REQUEST, "Unsupported value: 'temperature' does not support 0.3 with this model. Only the default (1) value is supported"));
+    assert!(!is_temperature_error(reqwest::StatusCode::BAD_REQUEST, "Invalid model"));
+    assert!(!is_temperature_error(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "temperature"));
+}
+
 async fn call_llm_once(config: &AppConfig, prompt: &str) -> Result<String, String> {
     let client = reqwest::Client::new();
     let (cfg_base, cfg_key, cfg_model) = active_ai_creds(config);
@@ -5187,7 +5198,7 @@ async fn call_llm_once(config: &AppConfig, prompt: &str) -> Result<String, Strin
     };
     let endpoint = format!("{}/chat/completions", base.trim_end_matches('/'));
 
-    let mut req = client.post(&endpoint).json(&json!({
+    let mut payload = json!({
         "model": model,
         "stream": false,
         "messages": [
@@ -5195,8 +5206,9 @@ async fn call_llm_once(config: &AppConfig, prompt: &str) -> Result<String, Strin
             { "role": "user", "content": prompt }
         ],
         "temperature": 0.3
-    }));
+    });
 
+    let mut req = client.post(&endpoint).json(&payload);
     if !cfg_key.is_empty() {
         req = req.bearer_auth(&cfg_key);
     }
@@ -5205,8 +5217,22 @@ async fn call_llm_once(config: &AppConfig, prompt: &str) -> Result<String, Strin
         .send()
         .await
         .map_err(|e| format!("LLM request failed ({endpoint}): {e}"))?;
-    let status = resp.status();
-    let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let mut status = resp.status();
+    let mut body_text = resp.text().await.map_err(|e| e.to_string())?;
+    if config.ai_provider != "ollama" && is_temperature_error(status, &body_text) {
+        payload.as_object_mut().unwrap().remove("temperature");
+        let mut req = client.post(&endpoint).json(&payload);
+        if !cfg_key.is_empty() {
+            req = req.bearer_auth(&cfg_key);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("LLM request failed ({endpoint}): {e}"))?;
+        status = resp.status();
+        body_text = resp.text().await.map_err(|e| e.to_string())?;
+    }
+    let body: Value = serde_json::from_str(&body_text).map_err(|e| e.to_string())?;
     if !status.is_success() {
         return Err(format!("LLM HTTP {status}: {body}"));
     }
