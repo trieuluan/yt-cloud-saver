@@ -312,6 +312,13 @@ async function interactionCheck() {
       }),
     },
   });
+  const selectCategory = async (category) => click({ filter: category });
+  const bulkCategory = async (category) => {
+    await selectCategory(category);
+    dialogChoice = 'confirm';
+    await click({ bulkCategory: category }, ['data-bulk-category']);
+    dialogChoice = 'cancel';
+  };
   const historyInput = (attr, value) => listeners.input[0]({
     target: {
       id: '',
@@ -357,7 +364,7 @@ async function interactionCheck() {
   // 0 changes state: open preview before staging anything
   await window.openOcrReview('fixture.json');
   assert.match(panel.innerHTML, /Duyệt &amp; Sửa Sub/);
-  assert.match(panel.innerHTML, /Thay tất cả đề xuất/);
+  assert.match(panel.innerHTML, /Áp dụng tất cả sửa chữ \(2\)/);
   assert.match(panel.innerHTML, /Thừa ký tự/);
 
   await click({}, ['data-go-preview']);
@@ -495,6 +502,100 @@ async function interactionCheck() {
   assert.deepEqual(Array.from(committed, (change) => change.action), ['replace', 'replace']);
   assert.equal(committed[0].original, '这是你身为晚辈的礼');
   assert.equal(committed[1].original, '你这个媳妇什么样子自己清楚');
+
+  // Bulk controls count actionable suggestions and disable empty actions.
+  fixture.cues = [{ original: 'ordinary text' }];
+  await window.openOcrReview('fixture.json');
+  assert.match(panel.innerHTML, /<button[^>]*disabled[^>]*>Áp dụng tất cả sửa chữ \(0\)<\/button>/);
+  for (const [category, label] of [['duplicate', 'Gộp tất cả cue trùng'], ['noise', 'Xoá tất cả nhiễu']]) {
+    await selectCategory(category);
+    assert.match(panel.innerHTML, new RegExp(`<button[^>]*disabled[^>]*>${label} \\(0\\)</button>`));
+  }
+  assert.doesNotMatch(panel.innerHTML, /Thay tất cả đề xuất/);
+
+  // A duplicate bulk action stages a merge, not a text replacement.
+  fixture.cues = [
+    { original: 'longer dialogue', translated: 'a', startMs: 0, endMs: 1000 },
+    { original: 'dialogue', translated: 'b', startMs: 900, endMs: 2000, ocrReview: { suggestion: { kind: 'duplicate' } } },
+  ];
+  await window.openOcrReview('fixture.json');
+  await selectCategory('duplicate');
+  assert.match(panel.innerHTML, /Gộp tất cả cue trùng \(1\)/);
+  await bulkCategory('duplicate');
+  await click({}, ['data-go-preview']);
+  committed = null;
+  await click({}, ['data-commit-save']);
+  assert.deepEqual(Array.from(committed || [], (change) => [change.action, change.cueIndex, change.keepIndex]), [['merge', 1, 0]]);
+  assert.equal(committed[0].original, 'longer dialogue');
+  assert.equal(committed[0].startMs, 0);
+  assert.equal(committed[0].endMs, 2000);
+
+  // Overlapping duplicate pairs cannot both be staged in one batch.
+  fixture.cues = [0, 1, 2].map((i) => ({
+    original: 'A', translated: 'A', startMs: i * 1000, endMs: (i + 1) * 1000,
+    ...(i ? { ocrReview: { suggestion: { kind: 'duplicate' } } } : {}),
+  }));
+  await window.openOcrReview('fixture.json');
+  await bulkCategory('duplicate');
+  assert.match(panel.innerHTML, /(?:bỏ qua[^<]*1|1[^<]*bỏ qua)/i);
+  await click({}, ['data-go-preview']);
+  committed = null;
+  await click({}, ['data-commit-save']);
+  assert.deepEqual(Array.from(committed || [], (change) => [change.action, change.cueIndex]), [['merge', 1]]);
+
+  // A compatible edit on the previous cue must survive the duplicate batch.
+  fixture.cues = [
+    { ...cue, startMs: 0, endMs: 1000, translated: 'a' },
+    { original: 'duplicate', startMs: 900, endMs: 2000, ocrReview: { suggestion: { kind: 'duplicate' } } },
+  ];
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  await click({ stage: 'replace' });
+  await click({}, ['data-go-list']);
+  await bulkCategory('duplicate');
+  await click({}, ['data-go-preview']);
+  committed = null;
+  await click({}, ['data-commit-save']);
+  assert.deepEqual(Array.from(committed || [], (change) => change.action), ['replace', 'merge']);
+
+  // A delete of the chosen merge target conflicts and must be skipped.
+  fixture.cues = [
+    { ...backgroundCue, original: 'noise that is much longer', startMs: 0, endMs: 1000 },
+    { original: 'A', startMs: 900, endMs: 2000, ocrReview: { suggestion: { kind: 'duplicate' } } },
+  ];
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  await click({ stage: 'delete' });
+  await click({}, ['data-go-list']);
+  await bulkCategory('duplicate');
+  assert.match(panel.innerHTML, /(?:bỏ qua[^<]*1|1[^<]*bỏ qua)/i);
+  await click({}, ['data-go-preview']);
+  committed = null;
+  await click({}, ['data-commit-save']);
+  assert.deepEqual(Array.from(committed || [], (change) => change.action), ['delete']);
+
+  // Noise with four Han characters or a keep proposal must never be deleted.
+  fixture.cues = [
+    { ...backgroundCue, original: '一二三', startMs: 0, endMs: 1000 },
+    { ...backgroundCue, original: '一二三四', startMs: 1000, endMs: 2000 },
+    { original: 'abc', startMs: 2000, endMs: 3000, ocrReview: { suggestion: { kind: 'noise', keep: 'abc' } } },
+    { ...backgroundCue, original: '...', startMs: 3000, endMs: 4000 },
+  ];
+  await window.openOcrReview('fixture.json');
+  await selectCategory('noise');
+  assert.match(panel.innerHTML, /Xoá tất cả nhiễu \(2\)/);
+  await bulkCategory('noise');
+  // One undo reverts the whole batch, not only its last cue.
+  await click({}, ['data-undo']);
+  assert.match(panel.innerHTML, /Xoá tất cả nhiễu \(2\)/);
+  await click({}, ['data-go-preview']);
+  assert.match(panel.innerHTML, /Chưa có thay đổi/);
+  await click({}, ['data-go-list']);
+  await bulkCategory('noise');
+  await click({}, ['data-go-preview']);
+  committed = null;
+  await click({}, ['data-commit-save']);
+  assert.deepEqual(Array.from(committed || [], (change) => [change.action, change.cueIndex]), [['delete', 0], ['delete', 3]]);
 
   // Rust background suggestions appear in the noise group and can be deleted.
   fixture.cues = [backgroundCue];

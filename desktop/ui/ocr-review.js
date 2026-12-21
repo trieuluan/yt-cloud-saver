@@ -18,22 +18,22 @@ const OcrReview = (() => {
   const jobCaches = (job, caches) => job.videoId ? caches.filter((cache) => cache.videoId === job.videoId && isOcrSource(cache.source)) : [];
   const hasReview = (bundle) => (bundle?.cues || []).some((cue) => cue.ocrReview && (cue.ocrReview.suggestion.kind === 'trim' || cue.ocrReview.suggestion.kind === 'uncertain' || cue.ocrReview.suggestion.kind === 'sign' || cue.ocrReview.suggestion.kind === 'background' || cue.ocrReview.suggestion.kind === 'noise'));
   const normalizeText = (text) => String(text || '').replace(/\s+/g, ' ').trim();
-  const differs = (cue) => { const keep = cue.ocrReview?.suggestion.keep; return Boolean(keep) && normalizeText(keep) !== normalizeText(cue.original); };
-  const canApply = (cue) => cue.ocrReview?.suggestion.kind === 'trim' && differs(cue);
+  const differs = (cue) => { const keep = cue.ocrReview?.suggestion?.keep; return Boolean(keep) && normalizeText(keep) !== normalizeText(cue.original); };
+  const canApply = (cue) => cue.ocrReview?.suggestion?.kind === 'trim' && differs(cue);
   const duplicateLabels = { keep_first: 'Giữ #1', keep_second: 'Giữ #2', merge: 'Gộp 2 cue', keep_both: 'Giữ cả 2' };
-  const isDuplicate = (cue) => cue.ocrReview?.suggestion.kind === 'duplicate';
-  const actionable = (cue) => Boolean(cue.ocrReview) && (isDuplicate(cue) || (['noise', 'background'].includes(cue.ocrReview.suggestion.kind) && !cue.ocrReview.suggestion.keep) || ((cue.ocrReview.suggestion.kind === 'trim' || cue.ocrReview.suggestion.kind === 'uncertain') && differs(cue)));
-  const problemLabel = (cue) => isDuplicate(cue) ? 'Cue trùng lặp' : cue.ocrReview?.suggestion.kind === 'trim' && differs(cue) ? 'Thừa ký tự' : ['noise', 'background'].includes(cue.ocrReview?.suggestion.kind) && !cue.ocrReview.suggestion.keep ? 'Nhiễu không phải thoại' : 'Chữ sai so với frame';
-  const categoryOf = (cue) => isDuplicate(cue) ? 'duplicate' : cue.ocrReview?.suggestion.kind === 'trim' && differs(cue) ? 'trim' : ['noise', 'background'].includes(cue.ocrReview?.suggestion.kind) && !cue.ocrReview.suggestion.keep ? 'noise' : 'mismatch';
+  const isDuplicate = (cue) => cue.ocrReview?.suggestion?.kind === 'duplicate';
+  const actionable = (cue) => Boolean(cue.ocrReview?.suggestion) && (isDuplicate(cue) || (['noise', 'background'].includes(cue.ocrReview.suggestion.kind) && !cue.ocrReview.suggestion.keep) || ((cue.ocrReview.suggestion.kind === 'trim' || cue.ocrReview.suggestion.kind === 'uncertain') && differs(cue)));
+  const problemLabel = (cue) => isDuplicate(cue) ? 'Cue trùng lặp' : cue.ocrReview?.suggestion?.kind === 'trim' && differs(cue) ? 'Thừa ký tự' : ['noise', 'background'].includes(cue.ocrReview?.suggestion?.kind) && !cue.ocrReview.suggestion.keep ? 'Nhiễu không phải thoại' : 'Chữ sai so với frame';
+  const categoryOf = (cue) => isDuplicate(cue) ? 'duplicate' : cue.ocrReview?.suggestion?.kind === 'trim' && differs(cue) ? 'trim' : ['noise', 'background'].includes(cue.ocrReview?.suggestion?.kind) && !cue.ocrReview.suggestion.keep ? 'noise' : 'mismatch';
   const reviewQueue = (cues) => cues.map((cue, index) => ({ cue, index })).filter(({ cue }) => actionable(cue)).map(({ index }) => index);
-  const signCues = (cues) => cues.map((cue, index) => ({ cue, index })).filter(({ cue }) => cue.ocrReview?.suggestion.kind === 'sign');
+  const signCues = (cues) => cues.map((cue, index) => ({ cue, index })).filter(({ cue }) => cue.ocrReview?.suggestion?.kind === 'sign');
   const originalParts = (cue) => {
     const suggestion = cue.ocrReview?.suggestion;
     const keep = suggestion?.kind === 'trim' && suggestion.keep;
     const offset = keep ? cue.original.indexOf(keep) : -1;
     return offset < 0 ? ['', cue.original, ''] : [cue.original.slice(0, offset), keep, cue.original.slice(offset + keep.length)];
   };
-  const isProtected = (cue) => Boolean(cue?.ocrReview?.suggestion.locked);
+  const isProtected = (cue) => Boolean(cue?.ocrReview?.suggestion?.locked);
   const nextPending = (position, queue, decisions) => { for (let index = position + 1; index < queue.length; index += 1) if (!decisions[queue[index]]) return index; return queue.length; };
   const firstPending = (queue, decisions) => nextPending(-1, queue, decisions);
   const snapshotState = (position, decisions, postponed) => ({ position, decisions: { ...decisions }, postponed: [...postponed] });
@@ -373,6 +373,44 @@ if (typeof document !== 'undefined') {
     return items;
   };
 
+  const changesConflict = (a, b) => {
+    if (a.cueIndex === b.cueIndex) return true;
+    const conflicts = (merge, other) => {
+      if (!['merge', 'keep_first', 'keep_second'].includes(merge.action) || other.cueIndex !== merge.cueIndex - 1) return false;
+      const keepsPrevious = merge.action === 'keep_first' || (merge.action === 'merge' && merge.keepIndex === other.cueIndex);
+      return !((['replace', 'manual'].includes(other.action) && (merge.action === 'merge' || keepsPrevious)) || (other.action === 'keep' && keepsPrevious) || (other.action === 'delete' && !keepsPrevious) || (other.action === 'merge' && merge.action === 'merge'));
+    };
+    return conflicts(a, b) || conflicts(b, a);
+  };
+
+  const batchCandidates = (items, kind) => {
+    const changes = Object.values(staged).filter((change) => change.action !== 'deferred');
+    const occupied = new Set();
+    const candidates = [];
+    let excluded = 0;
+    for (const item of filterItems(items, kind).filter(isPending)) {
+      const { cue, index } = item;
+      const suggestion = cue.ocrReview?.suggestion;
+      if (!suggestion) { excluded += 1; continue; }
+      if (kind === 'noise' && (suggestion.keep || OcrReview.hanCount(cue.original) >= 4 || !['noise', 'background'].includes(suggestion.kind))) {
+        excluded += 1;
+        continue;
+      }
+      const indexes = kind === 'duplicate' ? [index - 1, index] : [index];
+      const previous = bundle.cues[index - 1];
+      const proposed = kind === 'duplicate'
+        ? { action: 'merge', cueIndex: index, keepIndex: previous && cue.original.length < previous.original.length ? index - 1 : index }
+        : { action: 'delete', cueIndex: index };
+      if ((kind === 'duplicate' && !previous) || indexes.some((i) => occupied.has(i)) || changes.some((change) => changesConflict(proposed, change))) {
+        excluded += 1;
+        continue;
+      }
+      indexes.forEach((i) => occupied.add(i));
+      candidates.push(item);
+    }
+    return { candidates, excluded };
+  };
+
   const badgeHtml = (cue) => {
     const cat = OcrReview.categoryOf(cue);
     if (cat === 'duplicate') return '<span class="sub-badge sub-badge-duplicate">Cue trùng lặp</span>';
@@ -456,6 +494,9 @@ if (typeof document !== 'undefined') {
 
   const renderState1 = (items, stats) => {
     const visible = filterItems(items, filter);
+    const batch = ['duplicate', 'noise'].includes(filter) ? batchCandidates(items, filter) : null;
+    const batchLabel = filter === 'duplicate' ? 'Gộp tất cả cue trùng' : 'Xoá tất cả nhiễu';
+    const batchTip = batch ? `${busy ? 'Đang xử lý. ' : !batch.candidates.length ? 'Không có mục đủ điều kiện. ' : ''}${batchLabel} đang chờ trong tab này; ${filter === 'noise' ? 'bỏ qua đề xuất giữ chữ, từ 4 chữ Hán và mục không phải nhiễu' : 'bỏ qua các cặp chồng lấn hoặc xung đột'} (${batch.excluded} mục). Thay đổi chưa được lưu.` : '';
     const pct = stats.total ? Math.round((stats.decided / stats.total) * 100) : 0;
     const rowsHtml = visible.length
       ? visible.map((item) => {
@@ -556,7 +597,8 @@ if (typeof document !== 'undefined') {
           <button type="button" class="chip${filter === 'noise' ? ' active' : ''}" data-filter="noise">Nhiễu <span>${stats.noise}</span></button>
           <button type="button" class="chip${filter === 'decided' ? ' active' : ''}" data-filter="decided">Đã sửa <span>${stats.decided}</span></button>
         </div>
-        <button type="button" class="sub-btn sub-btn-sm" data-bulk-apply ${stats.safeBulkCandidates.length === 0 || busy ? 'disabled' : ''}>Thay tất cả đề xuất (${stats.safeBulkCandidates.length})</button>
+        <button type="button" class="sub-btn sub-btn-sm" data-bulk-apply title="${busy ? 'Đang xử lý. ' : !stats.safeBulkCandidates.length ? 'Không có đề xuất sửa chữ đang chờ. ' : ''}Áp dụng đề xuất sửa chữ cho tất cả mục đang chờ, không phụ thuộc tab; cue trùng và nhiễu có nút riêng. Thay đổi chưa được lưu." ${stats.safeBulkCandidates.length === 0 || busy ? 'disabled' : ''}>Áp dụng tất cả sửa chữ (${stats.safeBulkCandidates.length})</button>
+        ${batch ? `<span title="${escape(batchTip)}"><button type="button" class="sub-btn sub-btn-sm" data-bulk-category="${filter}" title="${escape(batchTip)}" ${!batch.candidates.length || busy ? 'disabled' : ''}>${batchLabel} (${batch.candidates.length})</button></span>` : ''}
       </div>
 
       ${message ? `<div class="ocr-review-notice" style="margin:10px 16px 0;" role="status">${escape(message)}</div>` : ''}
@@ -1529,6 +1571,42 @@ if (typeof document !== 'undefined') {
     render();
   };
 
+  const stageBatchCategory = async (kind) => {
+    if (busy || filter !== kind) return;
+    const { candidates, excluded } = batchCandidates(allItems(), kind);
+    if (!candidates.length) return;
+    const label = kind === 'duplicate' ? 'gộp cue trùng' : 'xóa nhiễu';
+    const choice = await reviewDialog('Xác nhận thao tác hàng loạt',
+      `Sẽ ${label} ${candidates.length} mục đang chờ. Bỏ qua ${excluded} mục không đủ điều kiện hoặc xung đột. Thay đổi chưa ghi file, bấm Lưu file sub mới ghi.`,
+      '<button type="button" class="sub-btn" data-choice="cancel">Hủy</button><button type="button" class="sub-btn sub-btn-primary" data-choice="confirm">Xác nhận</button>');
+    if (choice !== 'confirm' || busy || filter !== kind) return;
+    const current = batchCandidates(allItems(), kind);
+    if (current.candidates.length !== candidates.length || current.candidates.some((item, i) => item.index !== candidates[i].index)) {
+      message = 'Danh sách đã thay đổi. Vui lòng xác nhận lại.';
+      render();
+      return;
+    }
+    const keys = [], prev = {};
+    for (const item of current.candidates) {
+      const { cue, index } = item;
+      const k = OcrReview.key(item);
+      keys.push(k);
+      prev[k] = staged[k] ? { ...staged[k] } : null;
+      const base = { cueIndex: index, expectedStartMs: cue.startMs, expectedOriginal: cue.original };
+      if (kind === 'noise') staged[k] = { action: 'delete', ...base };
+      else {
+        const previous = bundle.cues[index - 1];
+        const recIsSecond = cue.original.length >= previous.original.length;
+        const chosen = recIsSecond ? cue : previous;
+        staged[k] = { action: 'merge', ...base, keepIndex: recIsSecond ? index : index - 1, startMs: Math.min(previous.startMs, cue.startMs), endMs: Math.max(previous.endMs, cue.endMs), original: chosen.original, translated: chosen.translated };
+      }
+    }
+    history.push({ keys, prev, viewState, currentKey });
+    saveError = '';
+    message = `Đã ${label} tạm ${keys.length} mục; bỏ qua ${current.excluded} mục không đủ điều kiện hoặc xung đột. Chưa lưu vào file sub.`;
+    render();
+  };
+
   const undo = () => {
     const entry = history.pop();
     if (!entry) return;
@@ -1921,6 +1999,7 @@ if (typeof document !== 'undefined') {
       render();
       return;
     }
+    if (button.dataset.bulkCategory) return stageBatchCategory(button.dataset.bulkCategory);
     if (button.hasAttribute('data-bulk-apply')) return stageBulkSafe();
     if (button.hasAttribute('data-undo')) return undo();
     if (button.hasAttribute('data-go-preview')) { viewState = 'preview'; message = ''; saveError = ''; render(); return; }
