@@ -138,8 +138,39 @@ const TheaterPlayer = (() => {
     return Math.min(3.5, Math.max(uSpeed * rate, fitRate));
   };
 
-  const findActiveCueIndex = (cues = [], nowMs = 0) => {
+  const cueOrderCache = new WeakMap();
+  const findActiveCueIndex = (cues = [], nowMs = 0, previous = -1) => {
     if (!Array.isArray(cues) || !cues.length) return -1;
+    let prefixEnds = cueOrderCache.get(cues);
+    if (prefixEnds === undefined) {
+      prefixEnds = [];
+      let maxEnd = -Infinity;
+      for (let index = 0; index < cues.length; index += 1) {
+        const cue = cues[index];
+        if (!Number.isFinite(cue?.startMs) || (index && cue.startMs < cues[index - 1].startMs)) {
+          prefixEnds = null;
+          break;
+        }
+        const end = Number(cue.endMs);
+        if (!Number.isNaN(end)) maxEnd = Math.max(maxEnd, end);
+        prefixEnds.push(maxEnd);
+      }
+      cueOrderCache.set(cues, prefixEnds);
+    }
+    if (prefixEnds) {
+      for (const index of [previous, previous + 1]) {
+        const cue = cues[index];
+        if (cue && (index === 0 || prefixEnds[index - 1] < nowMs) && nowMs >= cue.startMs && nowMs <= cue.endMs) return index;
+      }
+      let low = 0;
+      let high = cues.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (prefixEnds[mid] >= nowMs) high = mid;
+        else low = mid + 1;
+      }
+      return low < cues.length && nowMs >= cues[low].startMs && nowMs <= cues[low].endMs ? low : -1;
+    }
     for (let i = 0; i < cues.length; i += 1) {
       const c = cues[i];
       if (nowMs >= c.startMs && nowMs <= c.endMs) return i;
@@ -236,6 +267,10 @@ const TheaterPlayer = (() => {
     let seekTimer = null;
     let activeDrawerTab = 'cues'; // 'cues' | 'playlist'
     let cueSearchQuery = '';
+    let cueSearchTimer = null;
+    let cueView = null;
+    let activeCueIndex = -1;
+    const searchCache = new WeakMap();
     let autoScrollCues = true;
     let playbackRate = 1.0;
     let settingsView = null; // null | 'root' | 'speed' | 'subtitles' | 'fontsize' | 'dubbing'
@@ -247,6 +282,7 @@ const TheaterPlayer = (() => {
     let previewLoadingId = '';
     let pipTrack = null;
     let stageResizeObserver = null;
+    let cueResizeObserver = null;
     let lastSpokenIdx = -1;
     let speakSeq = 0;
     let mediaLoadSeq = 0;
@@ -486,7 +522,7 @@ const TheaterPlayer = (() => {
       const sh = Math.max(1, Number(stageRect?.height) || vRect.height || 495);
 
       const pxX = vRect.left + (subPosX / 100) * vRect.width;
-      const pxY = vRect.top + ((subPosManual ? subPosY : clampSubY(subPosY)) / 100) * vRect.height;
+      const pxY = vRect.top + (clampSubY(subPosY) / 100) * vRect.height;
 
       if (box) {
         box.style.left = `${((pxX / sw) * 100).toFixed(2)}%`;
@@ -499,16 +535,26 @@ const TheaterPlayer = (() => {
       }
     };
 
+    let pipBundle = null;
+    let pipMode = null;
     const syncPipTextTrack = () => {
       const v = container.querySelector('#tpVideo');
       if (!v || typeof v.addTextTrack !== 'function') return;
       if (!pipTrack) {
         pipTrack = v.addTextTrack('captions', 'Tiếng Việt', 'vi');
         pipTrack.mode = 'disabled';
+        pipBundle = null;
+        pipMode = null;
       }
+      if (pipBundle === subBundle && pipMode === subMode) return;
+      pipBundle = subBundle;
+      pipMode = subMode;
+      const previousMode = pipTrack.mode;
+      pipTrack.mode = 'hidden';
       while (pipTrack.cues && pipTrack.cues.length > 0) {
         pipTrack.removeCue(pipTrack.cues[0]);
       }
+      pipTrack.mode = previousMode;
       const CueCtor = typeof VTTCue !== 'undefined' ? VTTCue : null;
       if (!CueCtor || !hasSubCues() || subMode === 'off') return;
       for (const c of subBundle.cues) {
@@ -964,6 +1010,8 @@ const TheaterPlayer = (() => {
       pipTrack = null;
       stageResizeObserver?.disconnect();
       stageResizeObserver = null;
+      cueResizeObserver?.disconnect();
+      cueResizeObserver = null;
       stopPreviewVoice();
       stopDub(true);
       clearAutoNextTimer();
@@ -1288,16 +1336,22 @@ const TheaterPlayer = (() => {
       }
       const nowMs = (v.currentTime || 0) * 1000;
       const cues = subBundle?.cues || [];
-      const idx = findActiveCueIndex(cues, nowMs);
+      const idx = findActiveCueIndex(cues, nowMs, activeCueIndex);
       const cue = idx >= 0 ? cues[idx] : null;
       const activeSign = (subBundle?.signs || []).find((s) => s.reviewStatus !== 'pending' && s.reviewStatus !== 'rejected' && Boolean(s.translated) && nowMs >= s.startMs && nowMs <= s.endMs) || null;
       renderSubOverlay(cue, activeSign);
       syncTransportUi(v);
 
-      if (idx !== lastSpokenIdx) {
+      if (idx !== activeCueIndex) {
+        activeCueIndex = idx;
+        if (idx >= 0 && subBundle?.partial && !cueSearchQuery.trim() && cueView && !cueView.positions.has(idx)) updateDynamicPanels();
         container.querySelectorAll('.tp-cue-row.active').forEach((el) => el.classList.remove('active'));
         if (idx >= 0) {
-          const row = container.querySelector(`.tp-cue-row[data-cue-idx="${idx}"]`);
+          let row = container.querySelector(`.tp-cue-row[data-cue-idx="${idx}"]`);
+          if (!row && autoScrollCues && activeDrawerTab === 'cues') {
+            scrollToCue(idx);
+            row = container.querySelector(`.tp-cue-row[data-cue-idx="${idx}"]`);
+          }
           if (row) {
             row.classList.add('active');
             if (autoScrollCues && activeDrawerTab === 'cues' && typeof row.scrollIntoView === 'function') {
@@ -1305,6 +1359,8 @@ const TheaterPlayer = (() => {
             }
           }
         }
+      }
+      if (idx !== lastSpokenIdx) {
         if (dubEnabled && idx >= 0 && !v.paused) {
           lastSpokenIdx = idx;
           speakCue(cue, idx);
@@ -1315,6 +1371,67 @@ const TheaterPlayer = (() => {
 
       persistProgress(false);
       activeRaf = requestAnimationFrame(tick);
+    };
+
+    const cueOffsetIndex = (offsets, value) => {
+      let low = 0;
+      let high = offsets.length - 1;
+      while (low < high) {
+        const mid = Math.floor((low + high + 1) / 2);
+        if (offsets[mid] <= value) low = mid;
+        else high = mid - 1;
+      }
+      return Math.min(low, offsets.length - 2);
+    };
+
+    const renderCueWindow = (force = false) => {
+      const view = cueView;
+      if (!view || activeDrawerTab !== 'cues' || !view.items.length) return;
+      const body = view.body;
+      const top = body.scrollTop || 0;
+      const first = Math.max(0, cueOffsetIndex(view.offsets, top) - 5);
+      const last = Math.min(view.items.length, cueOffsetIndex(view.offsets, top + (body.clientHeight || 600)) + 6);
+      if (!force && first === view.first && last === view.last) return;
+      view.first = first;
+      view.last = last;
+      body.innerHTML = `<div style="height:${view.offsets[first]}px;flex:none"></div>` + view.items.slice(first, last).map(({ c, idx }) => `
+        <div class="tp-cue-row${idx === activeCueIndex ? ' active' : ''}" data-cue-idx="${idx}" data-cue-sec="${(c.startMs || 0) / 1000}">
+          <div class="tp-cue-meta"><span>#${idx + 1} · ${formatTime((c.startMs || 0) / 1000)}</span>${c.speaker ? `<span>${escapeHtml(c.speaker)}</span>` : ''}</div>
+          <div class="tp-cue-vi">${escapeHtml(c.translated || c.original || '')}</div>
+          ${c.original && c.translated && c.original !== c.translated ? `<div class="tp-cue-orig">${escapeHtml(c.original)}</div>` : ''}
+        </div>`).join('') + `<div style="height:${view.offsets[view.items.length] - view.offsets[last]}px;flex:none"></div>`;
+      const anchor = cueOffsetIndex(view.offsets, top);
+      let correction = 0;
+      let changed = false;
+      body.querySelectorAll?.('.tp-cue-row').forEach((row, index) => {
+        const position = first + index;
+        const height = row.offsetHeight + 6;
+        if (row.offsetHeight && Math.abs(view.heights[position] - height) > 0.5) {
+          if (position < anchor) correction += height - view.heights[position];
+          view.heights[position] = height;
+          changed = true;
+        }
+      });
+      if (changed) {
+        for (let index = 0; index < view.items.length; index += 1) view.offsets[index + 1] = view.offsets[index] + view.heights[index];
+        body.scrollTop = top + correction;
+        if (body.firstElementChild) body.firstElementChild.style.height = `${view.offsets[first]}px`;
+        if (body.lastElementChild) body.lastElementChild.style.height = `${view.offsets[view.items.length] - view.offsets[last]}px`;
+      }
+    };
+
+    const scrollToCue = (idx) => {
+      const view = cueView;
+      if (!view) return;
+      const position = view.positions.get(idx);
+      if (position === undefined) return;
+      const top = view.offsets[position];
+      const bottom = view.offsets[position + 1];
+      const body = view.body;
+      if (top < body.scrollTop || bottom > body.scrollTop + body.clientHeight) {
+        body.scrollTop = Math.max(0, top - (body.clientHeight || 600) / 2);
+        renderCueWindow();
+      }
     };
 
     const getBaseQueueIds = () => {
@@ -1355,15 +1472,6 @@ const TheaterPlayer = (() => {
       const nowMs = (container.querySelector('#tpVideo')?.currentTime || 0) * 1000;
       const activeIndex = Math.max(0, findActiveCueIndex(cues, nowMs));
       const start = Math.max(0, activeIndex - 20);
-      const filteredCues = cues
-        .map((c, idx) => ({ c, idx }))
-        .filter(({ c, idx }) => {
-          if (!q && subBundle?.partial) return idx >= start && idx < start + 40;
-          if (!q) return true;
-          return String(c.translated || '').toLowerCase().includes(q)
-            || String(c.original || '').toLowerCase().includes(q)
-            || String(c.speaker || '').toLowerCase().includes(q);
-        });
 
       const cuesTabBtn = container.querySelector('[data-tp-dtab="cues"]');
       if (cuesTabBtn) cuesTabBtn.textContent = `Phụ đề & Thoại (${cues.length})`;
@@ -1378,7 +1486,9 @@ const TheaterPlayer = (() => {
       const bodyEl = container.querySelector('#tpDrawerBody');
       if (bodyEl) {
         const scrollTop = bodyEl.scrollTop;
+        bodyEl.classList.toggle('tp-cue-virtual', activeDrawerTab === 'cues');
         if (activeDrawerTab === 'playlist') {
+          cueView = null;
           const base = getServerBase();
           const curIdx = Math.max(0, playlist.findIndex((p) => p.videoId === currentItem.videoId));
           const plTitle = currentSeries?.title || customQueueTitle || currentItem.channelFolder || 'Danh sách phát';
@@ -1412,19 +1522,25 @@ const TheaterPlayer = (() => {
               </div>`
             : '<p class="empty" style="padding:16px 8px;">Chưa có video khác trong danh sách phát.</p>';
         } else {
-          bodyEl.innerHTML = filteredCues.length
-            ? filteredCues.slice(0, 300).map(({ c, idx }) => `
-                <div class="tp-cue-row" data-cue-idx="${idx}" data-cue-sec="${(c.startMs || 0) / 1000}">
-                  <div class="tp-cue-meta">
-                    <span>#${idx + 1} · ${formatTime((c.startMs || 0) / 1000)}</span>
-                    ${c.speaker ? `<span>${escapeHtml(c.speaker)}</span>` : ''}
-                  </div>
-                  <div class="tp-cue-vi">${escapeHtml(c.translated || c.original || '')}</div>
-                  ${c.original && c.translated && c.original !== c.translated ? `<div class="tp-cue-orig">${escapeHtml(c.original)}</div>` : ''}
-                </div>`).join('')
-            : `<p class="empty" style="padding:16px 8px;">${cues.length ? 'Không tìm thấy câu thoại phù hợp.' : 'Video này chưa có phụ đề dịch. Bấm "Dịch AI" từ thư viện để tạo phụ đề.'}</p>`;
+          const partialStart = !q && subBundle?.partial ? start : -1;
+          if (!cueView || cueView.body !== bodyEl || cueView.bundle !== subBundle || cueView.query !== q || cueView.partialStart !== partialStart) {
+            let searchable = subBundle && searchCache.get(subBundle);
+            if (!searchable && subBundle) {
+              searchable = cues.map((cue) => [cue.translated, cue.original, cue.speaker].map((text) => String(text || '').toLowerCase()));
+              searchCache.set(subBundle, searchable);
+            }
+            const items = cues.map((c, idx) => ({ c, idx })).filter(({ idx }) => q
+              ? searchable[idx].some((text) => text.includes(q))
+              : partialStart < 0 || (idx >= partialStart && idx < partialStart + 40));
+            const heights = items.map(() => 76);
+            const offsets = [0];
+            heights.forEach((height) => offsets.push(offsets[offsets.length - 1] + height));
+            cueView = { body: bodyEl, bundle: subBundle, query: q, partialStart, items, heights, offsets, positions: new Map(items.map((item, index) => [item.idx, index])), first: -1, last: -1 };
+            if (items.length) renderCueWindow(true);
+            else bodyEl.innerHTML = `<p class="empty" style="padding:16px 8px;">${cues.length ? 'Không tìm thấy câu thoại phù hợp.' : 'Video này chưa có phụ đề dịch. Bấm "Dịch AI" từ thư viện để tạo phụ đề.'}</p>`;
+          }
         }
-        bodyEl.scrollTop = scrollTop;
+        if (activeDrawerTab === 'playlist') bodyEl.scrollTop = scrollTop;
       }
 
       const resumeMeta = container.querySelector('#tpResumeSubCount');
@@ -1692,6 +1808,18 @@ const TheaterPlayer = (() => {
           if (subTuneOpen) renderSubPopover();
         });
         stageResizeObserver.observe(stageNode);
+      }
+      const cueBody = container.querySelector('#tpDrawerBody');
+      if (cueBody && typeof ResizeObserver !== 'undefined') {
+        let width = 0;
+        cueResizeObserver?.disconnect();
+        cueResizeObserver = new ResizeObserver(() => {
+          if (cueBody.clientWidth !== width) {
+            width = cueBody.clientWidth;
+            renderCueWindow(true);
+          } else renderCueWindow();
+        });
+        cueResizeObserver.observe(cueBody);
       }
 
       const v = container.querySelector('#tpVideo');
@@ -1980,6 +2108,10 @@ const TheaterPlayer = (() => {
       showControls();
     }, { passive: false });
 
+    container.addEventListener('scroll', (event) => {
+      if (event.target === cueView?.body) renderCueWindow();
+    }, true);
+
     container.addEventListener('touchstart', (event) => {
       if (!event.target.closest('#tpDrawerBody')) return;
       autoScrollCues = false;
@@ -2048,6 +2180,10 @@ const TheaterPlayer = (() => {
 
     container.addEventListener('pointerdown', (e) => {
       const win = typeof window !== 'undefined' ? window : globalThis;
+      if (e.target.id === 'tpDrawerBody') {
+        autoScrollCues = false;
+        container.querySelector('#tpAutoScrollBtn')?.classList.remove('is-on');
+      }
       const subBox = e.target.closest('#tpSubOverlay');
       if (subBox && subTuneOpen) {
         e.stopPropagation();
@@ -2144,8 +2280,12 @@ const TheaterPlayer = (() => {
 
     container.addEventListener('input', (e) => {
       if (e.target.id === 'tpCueSearch') {
-        cueSearchQuery = e.target.value || '';
-        updateDynamicPanels();
+        const value = e.target.value || '';
+        clearTimeout(cueSearchTimer);
+        cueSearchTimer = setTimeout(() => {
+          cueSearchQuery = value;
+          updateDynamicPanels();
+        }, 150);
         return;
       }
       if (e.target.id === 'tpFontRange') {
@@ -2499,6 +2639,10 @@ const TheaterPlayer = (() => {
         autoScrollCues = !autoScrollCues;
         const btn = container.querySelector('#tpAutoScrollBtn');
         if (btn) btn.classList.toggle('is-on', autoScrollCues);
+        if (autoScrollCues && activeCueIndex >= 0) {
+          scrollToCue(activeCueIndex);
+          container.querySelector(`.tp-cue-row[data-cue-idx="${activeCueIndex}"]`)?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+        }
         return;
       }
       if (e.target.closest('[data-tp-cancel-next]')) {
@@ -2584,6 +2728,9 @@ const TheaterPlayer = (() => {
       subBundle = null;
       preparedUpTo = -1;
       cueSearchQuery = '';
+      clearTimeout(cueSearchTimer);
+      cueView = null;
+      activeCueIndex = -1;
       isStagedPaused = !autoPlay;
       isShuffleActive = Boolean(shuffle);
       customQueueTitle = customQueueLabel || null;
@@ -2716,6 +2863,7 @@ const TheaterPlayer = (() => {
 
     const destroy = () => {
       clearTimeout(videoClickTimer);
+      clearTimeout(cueSearchTimer);
       teardownMedia();
       document.removeEventListener?.('keydown', onDocKeydown);
       document.removeEventListener?.('fullscreenchange', onFullscreenChange);

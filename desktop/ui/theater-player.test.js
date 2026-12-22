@@ -178,7 +178,7 @@ test('pause survives metadata reload and play toggle resumes', async () => {
   }
 });
 
-function createMockDomEnv({ subResponse = null, prefs = {}, layoutMemory, onExpandMini, onPlayLibraryItem, onProgressSaved } = {}) {
+function createMockDomEnv({ subResponse = null, prefs = {}, layoutMemory, onExpandMini, onPlayLibraryItem, onProgressSaved, cueDom = false } = {}) {
   const saved = {
     document: global.document,
     window: global.window,
@@ -246,14 +246,37 @@ function createMockDomEnv({ subResponse = null, prefs = {}, layoutMemory, onExpa
   nodes.set('#tpVideo', video);
   const stage = getNode('#tpStage');
   stage.contains = () => false;
+  const body = getNode('#tpDrawerBody');
+  let cueRows = [];
+  if (cueDom) {
+    body.clientHeight = 500;
+    body.scrollTop = 0;
+    Object.defineProperty(body, 'innerHTML', {
+      get() { return this.html || ''; },
+      set(value) {
+        this.html = value;
+        cueRows = Array.from(value.matchAll(/class="tp-cue-row( active)?" data-cue-idx="(\d+)"/g), (match) => {
+          const row = makeEl();
+          row.dataset.cueIdx = match[2];
+          row.offsetHeight = 70;
+          if (match[1]) row.classList.add('active');
+          return row;
+        });
+      },
+    });
+    body.querySelectorAll = () => cueRows;
+  }
 
   const container = {
     classList: makeEl().classList,
     isConnected: true,
     getClientRects: () => [1],
     addEventListener(type, fn) { handlers[type] = fn; },
-    querySelector: getNode,
-    querySelectorAll: () => [],
+    querySelector(selector) {
+      if (cueDom && selector.startsWith('.tp-cue-row[data-cue-idx=')) return cueRows.find((row) => selector.includes(`"${row.dataset.cueIdx}"`)) || null;
+      return getNode(selector);
+    },
+    querySelectorAll(selector) { return cueDom && selector === '.tp-cue-row.active' ? cueRows.filter((row) => row.classList.contains('active')) : []; },
     set innerHTML(value) { this.html = value; },
   };
   if (layoutMemory) {
@@ -298,6 +321,7 @@ function createMockDomEnv({ subResponse = null, prefs = {}, layoutMemory, onExpa
     tick() { animationFrame(); },
     savedPrefs,
     container,
+    getCueRows: () => cueRows,
     cleanup() {
       controller.destroy();
       Object.assign(global, saved);
@@ -942,4 +966,113 @@ test('browser TTS uses speechSynthesis vi-VN instead of /tts endpoint', async ()
     if (savedUtter !== undefined) global.SpeechSynthesisUtterance = savedUtter;
     env.cleanup();
   }
+});
+
+test('cue lookup matches linear scan with gaps, overlaps and unsorted input', () => {
+  let seed = 12345;
+  const random = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  let start = 0;
+  const cues = Array.from({ length: 20000 }, () => {
+    start += Math.floor(random() * 8);
+    return { startMs: start, endMs: start + Math.floor(random() * 12) };
+  });
+  for (let index = 0; index < 3000; index++) {
+    const time = Math.floor(random() * (start + 20));
+    const previous = Math.floor(random() * (cues.length + 1)) - 1;
+    assert.equal(TheaterPlayer.findActiveCueIndex(cues, time, previous), cues.findIndex((cue) => time >= cue.startMs && time <= cue.endMs));
+  }
+  for (const sample of [
+    [{ startMs: 0, endMs: 20 }, { startMs: 20, endMs: 30 }],
+    [{ startMs: 0, endMs: 100 }, { startMs: 10, endMs: 30 }, { startMs: 30, endMs: 40 }],
+    [{ startMs: 10, endMs: 20 }, { startMs: 0, endMs: 30 }],
+    [{ startMs: 0, endMs: 10 }, { startMs: NaN, endMs: 100 }, { startMs: 5, endMs: 30 }],
+  ]) {
+    for (const time of [0, 10, 15, 20, 30, 40, 100, 101]) {
+      for (let previous = -1; previous < sample.length; previous++) {
+        assert.equal(TheaterPlayer.findActiveCueIndex(sample, time, previous), sample.findIndex((cue) => time >= cue.startMs && time <= cue.endMs));
+      }
+    }
+  }
+});
+
+test('sorted overlapping cues use cached binary lookup', () => {
+  let reads = 0;
+  const cues = Array.from({ length: 20000 }, (_, index) => ({
+    get startMs() { reads++; return index; },
+    endMs: index + 10,
+  }));
+  assert.equal(TheaterPlayer.findActiveCueIndex(cues, 19000), 18990);
+  reads = 0;
+  assert.equal(TheaterPlayer.findActiveCueIndex(cues, 19000, 19000), 18990);
+  assert.ok(reads < 100, `lookup read ${reads} cue starts`);
+});
+
+test('20000 cues stay virtual, update active classes, jump and debounce search', async () => {
+  const cues = Array.from({ length: 20000 }, (_, index) => ({ startMs: index * 1000, endMs: index * 1000 + 900, translated: `Câu ${index}` }));
+  const env = createMockDomEnv({ subResponse: { cues }, cueDom: true });
+  try {
+    await env.controller.openVideo({ videoId: 'large' });
+    assert.ok(env.getCueRows().length < 100);
+    env.video.currentTime = 0;
+    env.tick();
+    const first = env.getCueRows()[0];
+    env.video.currentTime = 1;
+    env.tick();
+    assert.equal(env.getCueRows()[0], first);
+    assert.equal(env.getCueRows().find((row) => row.dataset.cueIdx === '1').classList.contains('active'), true);
+    const body = env.getNode('#tpDrawerBody');
+    body.scrollTop = 19999 * 76;
+    env.handlers.scroll({ target: body });
+    assert.ok(env.getCueRows().some((row) => row.dataset.cueIdx === '19999'));
+    env.handlers.input({ target: { id: 'tpCueSearch', value: 'Câu 19999' } });
+    assert.ok(env.getCueRows().length > 1);
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.deepEqual(env.getCueRows().map((row) => row.dataset.cueIdx), ['19999']);
+  } finally { env.cleanup(); }
+});
+
+test('disabled text track replaces cues only when bundle or mode changes', async () => {
+  const savedCue = global.VTTCue;
+  global.VTTCue = class { constructor(start, end, text) { Object.assign(this, { start, end, text }); } };
+  const env = createMockDomEnv({ subResponse: { cues: [{ startMs: 0, endMs: 1000, translated: 'Một', original: 'One' }, { startMs: 1000, endMs: 2000, translated: 'Hai' }] } });
+  const stored = [];
+  let additions = 0;
+  const track = { mode: 'disabled', get cues() { return this.mode === 'disabled' ? null : stored; }, addCue(cue) { additions++; stored.push(cue); }, removeCue(cue) { stored.splice(stored.indexOf(cue), 1); } };
+  env.video.addTextTrack = () => track;
+  try {
+    await env.controller.openVideo({ videoId: 'track' });
+    assert.equal(stored.length, 2);
+    env.controller.syncLibraryContext([]);
+    env.controller.syncLibraryContext([]);
+    assert.equal(additions, 2);
+    const target = { closest: (selector) => selector === '[data-tp-ssub]' ? target : null, getAttribute: () => 'original' };
+    env.handlers.click({ target });
+    assert.equal(stored.length, 1);
+    assert.equal(track.mode, 'disabled');
+    const second = { closest: (selector) => selector === '[data-tp-ssub]' ? second : null, getAttribute: () => 'bilingual' };
+    env.handlers.click({ target: second });
+    assert.equal(stored.length, 2);
+  } finally { env.cleanup(); global.VTTCue = savedCue; }
+});
+
+test('manual subtitle position is clamped using measured bilingual overlay height', async () => {
+  const env = createMockDomEnv({ subResponse: { cues: [{ startMs: 0, endMs: 20000, translated: 'Một', original: 'One' }] }, prefs: { subPosY: 96, subMode: 'bilingual', fontSize: 48 } });
+  try {
+    env.getNode('#tpStage').getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 500 });
+    env.getNode('#tpSubOverlay').offsetHeight = 140;
+    await env.controller.openVideo({ videoId: 'overlay' });
+    env.tick();
+    assert.ok(parseFloat(env.getNode('#tpSubOverlay').style.top) <= 86);
+  } finally { env.cleanup(); }
+});
+
+test('partial cue window follows playback outside its current 40 cues', async () => {
+  const cues = Array.from({ length: 100 }, (_, index) => ({ startMs: index * 1000, endMs: index * 1000 + 900, translated: `Câu ${index}` }));
+  const env = createMockDomEnv({ subResponse: { cues, partial: true }, cueDom: true });
+  try {
+    await env.controller.openVideo({ videoId: 'partial' });
+    env.video.currentTime = 80;
+    env.tick();
+    assert.ok(env.getCueRows().some((row) => row.dataset.cueIdx === '80'));
+  } finally { env.cleanup(); }
 });

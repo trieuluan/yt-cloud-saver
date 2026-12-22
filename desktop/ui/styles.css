@@ -7979,7 +7979,9 @@ body {
 .tp-ep-item { width: 100%; text-align: left; padding: 7px 9px; border-radius: 7px; border: 1px solid #252b38; background: #181c26; color: #cbd5e1; font-size: 11.5px; cursor: pointer; }
 .tp-ep-item.playing { background: #15253d; border-color: #3b82f6; color: #fff; font-weight: 600; }
 
-.tp-cue-list { padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; flex: 1; overflow-y: auto; }
+.tp-cue-list { padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; flex: 1; overflow-y: auto; overflow-anchor: none; }
+.tp-cue-list.tp-cue-virtual { gap: 0; }
+.tp-cue-virtual .tp-cue-row { flex: none; margin-bottom: 6px; }
 .tp-cue-row { padding: 8px 10px; border-radius: 8px; background: #10141d; border: 1px solid #212836; cursor: pointer; }
 .tp-cue-row.active { border-color: #3b82f6; background: #152238; }
 .tp-cue-meta { display: flex; justify-content: space-between; font-family: var(--sub-mono); font-size: 10px; color: #94a3b8; }
