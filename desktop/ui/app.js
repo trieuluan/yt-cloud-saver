@@ -1462,13 +1462,22 @@ function renderCloudJobCardHtml(job, openDropdownKind = null, openDropdownFile =
     ? '<div class="cloud-size-warning">Dung lượng ước tính trên 5 GB · Quá trình tải có thể mất nhiều thời gian</div>'
     : '';
 
+  const isDetailSelected = typeof detailCtrl !== 'undefined' && Boolean(detailCtrl?.state?.open && detailCtrl?.state?.activeJobId === job.id);
+  const detailAttrs = isSubtitle
+    ? ` data-open-detail="${escapeHtml(job.id)}" role="button" tabindex="0" aria-pressed="${isDetailSelected}"`
+    : '';
+  const detailHint = isSubtitle
+    ? `<span class="card-detail-affordance">${isDetailSelected ? 'Chi tiết •' : 'Chi tiết ›'}</span>`
+    : '';
+
   return `
-    <div class="job-item cloud-card ${cardCls}">
+    <div class="job-item cloud-card ${cardCls}${isDetailSelected ? ' is-selected' : ''}"${detailAttrs}>
       <div class="job-top">
         <div class="cloud-head-main">
           <span class="cloud-pill ${pillCls}">${pillText}</span>
           <span class="job-title-text" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
         </div>
+        ${detailHint}
         <button class="btn-ghost btn-xs" type="button" data-cancel="${escapeHtml(job.id)}">Huỷ</button>
       </div>
       <div class="cloud-meta${metaCls ? ` ${metaCls}` : ''}">${dotsHtml}<span>${metaText}</span></div>
@@ -2469,7 +2478,9 @@ function renderTranslateCard(job, cachedItems = [], allJobs = []) {
     const sourcePillHtml = sourceInfo
       ? SubtitleSource.renderSourcePill({ source: sourceInfo.source, ocrEngine: sourceInfo.ocrEngine, inline: true })
       : '';
-    return `<div class="translate-card ${cardTone}"><div class="translate-card-head"><span class="translate-card-badge">${escapeHtml(badge)}</span>${sourcePillHtml}<strong title="${escapeHtml(job.title || job.url || '')}">${escapeHtml(job.title || job.url || '')}</strong>${action}${deleteAction}</div><div class="translate-phases">${phases}</div>${phase === 'process' || failed || key === 'cancelled' ? bars : ''}${phase === 'prepare' && !failed && key === 'running' ? `<div class="translate-track"><span class="ocr" style="width:${Math.min(100, Math.max(0, Number(job.progress) || 0))}%"></span></div>` : ''}<div class="translate-card-foot"><span>${key === 'cancelled' ? 'Đã dừng · ' : ''}${escapeHtml(phase === 'prepare' && key === 'running' ? (job.stageText || '') : (positions || job.stageText || ''))}</span><span>${escapeHtml(rightFoot)}</span></div>${job.configSnapshot?.ocrSuggestions && job.stageCode === 'analyzing_noise' ? '<div class="translate-card-foot">Đang phân tích nhiễu…</div>' : ''}${error ? `<div class="tq-error">${escapeHtml(error)}</div>` : ''}</div>`;
+    const isDetailSelected = typeof detailCtrl !== 'undefined' && Boolean(detailCtrl?.state?.open && detailCtrl?.state?.activeJobId === job.id);
+    const detailHint = `<span class="card-detail-affordance">${isDetailSelected ? 'Chi tiết •' : 'Chi tiết ›'}</span>`;
+    return `<div class="translate-card ${cardTone}${isDetailSelected ? ' is-selected' : ''}" data-open-detail="${escapeHtml(job.id)}" role="button" tabindex="0" aria-pressed="${isDetailSelected}"><div class="translate-card-head"><span class="translate-card-badge">${escapeHtml(badge)}</span>${sourcePillHtml}<strong title="${escapeHtml(job.title || job.url || '')}">${escapeHtml(job.title || job.url || '')}</strong>${detailHint}${action}${deleteAction}</div><div class="translate-phases">${phases}</div>${phase === 'process' || failed || key === 'cancelled' ? bars : ''}${phase === 'prepare' && !failed && key === 'running' ? `<div class="translate-track"><span class="ocr" style="width:${Math.min(100, Math.max(0, Number(job.progress) || 0))}%"></span></div>` : ''}<div class="translate-card-foot"><span>${key === 'cancelled' ? 'Đã dừng · ' : ''}${escapeHtml(phase === 'prepare' && key === 'running' ? (job.stageText || '') : (positions || job.stageText || ''))}</span><span>${escapeHtml(rightFoot)}</span></div>${job.configSnapshot?.ocrSuggestions && job.stageCode === 'analyzing_noise' ? '<div class="translate-card-foot">Đang phân tích nhiễu…</div>' : ''}${error ? `<div class="tq-error">${escapeHtml(error)}</div>` : ''}</div>`;
   }
   const key = TranslateQueue.statusKey(job);
   const meta = TranslateQueue.statusMeta(job);
@@ -2517,8 +2528,9 @@ function renderTranslateCard(job, cachedItems = [], allJobs = []) {
     ? SubtitleSource.renderSourcePill({ source: tqSourceInfo.source, ocrEngine: tqSourceInfo.ocrEngine, inline: true })
     : '';
 
+  const isDetailSelected = typeof detailCtrl !== 'undefined' && Boolean(detailCtrl?.state?.open && detailCtrl?.state?.activeJobId === job.id);
   return `
-    <div class="tq-card${key === 'running' ? ' is-running' : ''}">
+    <div class="tq-card${key === 'running' ? ' is-running' : ''}${isDetailSelected ? ' is-selected' : ''}" data-open-detail="${escapeHtml(job.id)}" role="button" tabindex="0" aria-pressed="${isDetailSelected}">
       <div class="tq-head">
         <span class="tq-icon ${key}">${TQ_ICONS[key] || TQ_ICONS.error}</span>
         <div class="tq-main">
@@ -2528,6 +2540,7 @@ function renderTranslateCard(job, cachedItems = [], allJobs = []) {
             ${tqSourceHtml}
             <span class="tq-lang">${escapeHtml(lang.source)} → ${escapeHtml(lang.target)}</span>
             <span>${detail}</span>
+            <span class="card-detail-affordance">${isDetailSelected ? 'Chi tiết •' : 'Chi tiết ›'}</span>
           </div>
           ${progressHtml}
           ${errorHtml}
@@ -2816,6 +2829,10 @@ async function loadState() {
       showToast(`✓ Đã chuyển ${data.migratedKeys} key vào kho an toàn`);
     }
     renderJobs(data.jobs, data.translations || []);
+    if (detailCtrl) {
+      detailCtrl.syncFromDashboard(data.jobs || [], data.translations || []);
+      void pollDetailSnapshot();
+    }
     if (typeof renderMediaWorkspaces === 'function') {
       renderMediaWorkspaces();
     }
@@ -3920,6 +3937,11 @@ jobsList.addEventListener('click', async (e) => {
     }
   } else if (deleteSub) {
     await confirmDeleteSubtitle(deleteSub);
+  } else if (!target.closest('button, a, input, select, .export-dropdown')) {
+    const detailTrigger = target.closest('[data-open-detail]');
+    if (detailTrigger && detailCtrl) {
+      openJobDetailById(detailTrigger.getAttribute('data-open-detail'));
+    }
   }
 });
 
@@ -4483,6 +4505,121 @@ if (window.__TAURI__?.event?.listen && localImportCtrl) {
     }
   });
 }
+
+const detailCtrl = typeof TranslateDetail !== 'undefined'
+  ? TranslateDetail.createController({
+      panelEl: document.getElementById('translateDetailPanel'),
+      scrimEl: document.getElementById('translateDetailScrim'),
+      headEl: document.getElementById('dpHead'),
+      tabsBarEl: document.getElementById('dpTabsBar'),
+      toolbarEl: document.getElementById('dpToolbar'),
+      colHeadEl: document.getElementById('dpColHead'),
+      scrollEl: document.getElementById('dpScroll'),
+      jumpBtnEl: document.getElementById('jumpLatestBtn'),
+      footEl: document.getElementById('dpFoot'),
+      onAction: async (action, ctx) => {
+        const job = ctx?.job;
+        if (!job) return;
+        if (action === 'cancel') {
+          await invoke('cancel_job', { id: job.id });
+          await loadState();
+        } else if (action === 'retry') {
+          if (retryPending.has(job.id)) return;
+          retryPending.add(job.id);
+          retryErrors.delete(job.id);
+          try {
+            const newJob = await invoke('retry_job', { id: job.id, track: ctx.track || null });
+            if (newJob) {
+              detailCtrl.openJob(newJob, { focusClose: false });
+            }
+            await loadState();
+          } catch (err) {
+            retryErrors.set(job.id, `Thử lại thất bại: ${err}`);
+          } finally {
+            retryPending.delete(job.id);
+            renderJobs(latestJobs, latestTranslations);
+          }
+        } else if (action === 'delete') {
+          await invoke('delete_job', { id: job.id });
+          detailCtrl.close({ restoreFocus: false });
+          await loadState();
+        } else if (action === 'open-ai') {
+          detailCtrl.close({ restoreFocus: false });
+          switchTab('ai');
+        } else if (action === 'review' && ctx.matchedSub?.fileName) {
+          await openOcrReview(ctx.matchedSub.fileName);
+        }
+      },
+      onCloseFocusRestore: (_jobId, triggerSelector) => {
+        renderJobs(latestJobs, latestTranslations);
+        if (triggerSelector) {
+          document.querySelector(triggerSelector)?.focus();
+        }
+      },
+    })
+  : null;
+
+async function pollDetailSnapshot() {
+  if (!detailCtrl) return;
+  const token = detailCtrl.beginPoll();
+  if (!token) return;
+  let resp = null;
+  let ok = false;
+  try {
+    resp = await invoke('get_translation_job_detail', {
+      req: {
+        jobId: token.jobId,
+        rawCursor: token.rawCursor,
+        bundleCursor: token.bundleCursor,
+      },
+    });
+    ok = true;
+  } catch {
+    // Keep existing detail snapshot if transient IPC fails; finalSyncDone stays false so next poll retries.
+    ok = false;
+  }
+  const { followUp } = detailCtrl.finishPoll(token, resp, ok);
+  if (followUp) {
+    void pollDetailSnapshot();
+  }
+}
+
+function openJobDetailById(jobId) {
+  if (!detailCtrl || !jobId) return;
+  const job = latestJobs.find((j) => j.id === jobId);
+  if (!job || !TranslateDetail.canOpenForJob(job)) return;
+  const targetLang = job.configSnapshot?.targetLang || job.quality || '';
+  const matchedSub = latestTranslations.find((s) => (
+    s.videoId === job.videoId
+    && (!targetLang || !s.targetLang || s.targetLang.toLowerCase() === targetLang.toLowerCase())
+  )) || null;
+  detailCtrl.openJob(job, {
+    matchedSub,
+    triggerSelector: `[data-open-detail="${CSS.escape(job.id)}"]`,
+    focusClose: true,
+  });
+  renderJobs(latestJobs, latestTranslations);
+  void pollDetailSnapshot();
+}
+
+jobsList?.addEventListener('keydown', (e) => {
+  if (e.target.closest('button, a, input, select, .export-dropdown')) return;
+  const trigger = e.target.closest('[data-open-detail]');
+  if (!trigger) return;
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    openJobDetailById(trigger.getAttribute('data-open-detail'));
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && detailCtrl?.state?.open) {
+    const reviewOpen = typeof ocrReviewPanel !== 'undefined' && ocrReviewPanel && !ocrReviewPanel.classList.contains('hidden');
+    if (reviewOpen) return;
+    e.preventDefault();
+    detailCtrl.close({ restoreFocus: true });
+  }
+});
 
 switchTab('gallery');
 refreshLibraryMeta();

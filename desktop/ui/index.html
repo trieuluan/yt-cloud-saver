@@ -135,7 +135,8 @@
           <section id="viewImport" class="view hidden"></section>
 
           <!-- ACTIVITY VIEW -->
-          <section id="viewActivity" class="view">
+          <section id="viewActivity" class="view activity-split">
+            <div class="activity-pane">
         <div id="setupBanner" class="setup-banner hidden">
           <div>
             <div class="banner-title">Kết nối Google Drive để bắt đầu</div>
@@ -232,6 +233,19 @@
           <p class="empty">Chưa có hoạt động nào.</p>
         </div>
         <section id="ocrReviewPanel" class="card ocr-review hidden" aria-label="Duyệt &amp; Sửa Sub"></section>
+            </div>
+            <div id="translateDetailScrim" class="detail-scrim" aria-hidden="true"></div>
+            <aside id="translateDetailPanel" class="detail-panel is-closed" role="dialog" aria-modal="false" aria-labelledby="dpTitle" tabindex="-1">
+              <div class="dp-head" id="dpHead"></div>
+              <div class="dp-tabs-bar" id="dpTabsBar"></div>
+              <div class="dp-toolbar" id="dpToolbar"></div>
+              <div class="dp-table-wrap" id="dpTableWrap">
+                <div id="dpColHead" class="dp-col-head"></div>
+                <div id="dpScroll" class="dp-scroll" tabindex="0" aria-label="Danh sách câu thoại"></div>
+                <button id="jumpLatestBtn" class="jump-latest-pill hidden" type="button"></button>
+              </div>
+              <div class="dp-foot" id="dpFoot"></div>
+            </aside>
       </section>
 
       <!-- SETTINGS VIEW -->
@@ -854,6 +868,7 @@
     <script src="subtitle-status.js"></script>
     <script src="ocr-review.js"></script>
     <script src="translate-queue.js"></script>
+    <script src="translate-detail.js"></script>
     <script src="cloud-library.js"></script>
     <script src="series-grouping.js"></script>
     <script src="theater-player.js"></script>

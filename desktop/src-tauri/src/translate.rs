@@ -1178,6 +1178,8 @@ pub struct SubtitleBundle {
     pub signs: Vec<crate::ocr::SignCue>,
     #[serde(default)]
     pub ocr_review_history: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub cues: Vec<SubtitleCue>,
 }
 
@@ -1284,6 +1286,12 @@ struct RawCuesCache {
     completed_chunks: usize,
     #[serde(default)]
     total_chunks: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scanned_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    total_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
     cues: Vec<SubtitleCue>,
 }
 
@@ -1303,7 +1311,8 @@ fn raw_cache_matches_media(cache: &RawCuesCache, fingerprint: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 static RAW_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn save_raw_cache_ext(
+#[allow(clippy::too_many_arguments)]
+fn save_raw_cache_full(
     data_dir: &Path,
     video_id: &str,
     source: &str,
@@ -1315,6 +1324,9 @@ fn save_raw_cache_ext(
     completed_chunks: usize,
     total_chunks: usize,
     media_fingerprint: Option<&str>,
+    scanned_ms: Option<u64>,
+    total_duration_ms: Option<u64>,
+    run_id: Option<&str>,
 ) -> Result<(), String> {
     let _guard = RAW_CACHE_LOCK.lock().map_err(|e| e.to_string())?;
     let path = raw_cache_path(data_dir, video_id);
@@ -1331,10 +1343,44 @@ fn save_raw_cache_ext(
         partial,
         completed_chunks,
         total_chunks,
+        scanned_ms,
+        total_duration_ms,
+        run_id: run_id.map(str::to_owned),
         cues: cues.to_vec(),
     };
     let json = serde_json::to_vec_pretty(&cache).map_err(|e| e.to_string())?;
     atomic_cache_write(&path, &json)
+}
+
+fn save_raw_cache_ext(
+    data_dir: &Path,
+    video_id: &str,
+    source: &str,
+    ocr_engine: Option<String>,
+    hardsub_box: Option<crate::ocr::HardsubBox>,
+    signs: &[crate::ocr::SignCue],
+    cues: &[SubtitleCue],
+    partial: bool,
+    completed_chunks: usize,
+    total_chunks: usize,
+    media_fingerprint: Option<&str>,
+) -> Result<(), String> {
+    save_raw_cache_full(
+        data_dir,
+        video_id,
+        source,
+        ocr_engine,
+        hardsub_box,
+        signs,
+        cues,
+        partial,
+        completed_chunks,
+        total_chunks,
+        media_fingerprint,
+        None,
+        None,
+        None,
+    )
 }
 
 fn raw_cache_checkpoint(result: Result<(), String>) {
@@ -2390,6 +2436,7 @@ async fn translate_batch_exact(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn translate_cue_batches<F: Fn(TranslateEvent)>(
     cues: &mut [SubtitleCue],
     translated_all: &mut Vec<SubtitleCue>,
@@ -2404,6 +2451,7 @@ async fn translate_cue_batches<F: Fn(TranslateEvent)>(
     total_duration_ms: Option<u64>,
     playhead_ms: Option<u64>,
     requests: &mut usize,
+    active_run_id: Option<&str>,
 ) -> Result<bool, String> {
     let title_opt = (!title.trim().is_empty()).then_some(title);
     let playhead_idx = playhead_ms.map(|ms| playhead_cue_index(cues, ms as f64 / 1000.0)).unwrap_or(0);
@@ -2484,6 +2532,7 @@ async fn translate_cue_batches<F: Fn(TranslateEvent)>(
             speaker_overrides: BTreeMap::new(),
             scene_note: memory.scene_note.clone(),
             signs: Vec::new(),
+            run_id: active_run_id.map(str::to_owned),
             cues: translated_all.clone(),
         };
         cache_checkpoint(data_dir, &mut partial_bundle);
@@ -2726,8 +2775,8 @@ fn migrate_cache(mut bundle: SubtitleBundle) -> SubtitleBundle {
 }
 
 fn media_fingerprint(path: &Path, duration_ms: u64) -> Result<String, String> {
-    use std::io::{Read, Seek, SeekFrom};
     use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
     let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     let mut hash = Sha256::new();
@@ -3630,6 +3679,7 @@ pub fn failed_cue_ranges(cues: &[SubtitleCue]) -> Vec<std::ops::Range<usize>> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn run_progressive_ocr_and_translate<F>(
     data_dir: &Path,
     bin_dir: &Path,
@@ -3643,6 +3693,7 @@ async fn run_progressive_ocr_and_translate<F>(
     force_ocr: bool,
     allow_auto_skip_same_lang: bool,
     local_media_path: Option<&Path>,
+    active_run_id: Option<&str>,
     translation_failed: &mut bool,
     on_event: &F,
 ) -> Result<Option<ExtractedRawBundle>, String>
@@ -3803,6 +3854,7 @@ where
                         speaker_overrides: BTreeMap::new(),
                         scene_note: memory.scene_note.clone(),
                         signs: signs_all.clone(),
+                        run_id: active_run_id.map(str::to_owned),
                         cues: translated_all.clone(),
                     };
                     cache_checkpoint(data_dir, &mut partial_bundle);
@@ -3862,8 +3914,14 @@ where
             Ok(res) => res,
             Err(ocr_err) => {
                 // Single-track error policy (B5c): OCR error puts OCR in error and holds translate in waiting.
-                let src_label = if any_gap_fill { "hardsub-ocr+whisper" } else { "hardsub-ocr" };
-                raw_cache_checkpoint(save_raw_cache_ext(
+                let src_label = if any_gap_fill {
+                    "hardsub-ocr+whisper"
+                } else {
+                    "hardsub-ocr"
+                };
+                let err_scanned = ((seg_start_sec * 1000.0).round() as u64)
+                    .min(total_duration_ms.unwrap_or(u64::MAX));
+                raw_cache_checkpoint(save_raw_cache_full(
                     data_dir,
                     video_id,
                     src_label,
@@ -3875,8 +3933,13 @@ where
                     seg_idx,
                     total_segs,
                     Some(&fingerprint),
+                    Some(err_scanned),
+                    total_duration_ms,
+                    active_run_id,
                 ));
-                on_event(TranslateEvent::track_error(scan_pct, "ocr", &ocr_err, &ocr_err));
+                on_event(TranslateEvent::track_error(
+                    scan_pct, "ocr", &ocr_err, &ocr_err,
+                ));
                 on_event(TranslateEvent::track_waiting(scan_pct, "translate"));
                 return Err(ocr_err);
             }
@@ -3934,7 +3997,9 @@ where
         let seg_sign_offset = signs_all.len();
         signs_all.extend(seg_signs.iter().cloned());
 
-        raw_cache_checkpoint(save_raw_cache_ext(
+        let seg_end_ms = (((seg_start_sec + seg_len_sec) * 1000.0).round() as u64)
+            .min(total_duration_ms.unwrap_or(u64::MAX));
+        raw_cache_checkpoint(save_raw_cache_full(
             data_dir,
             video_id,
             src_label,
@@ -3946,6 +4011,9 @@ where
             seg_idx + 1,
             total_segs,
             Some(&fingerprint),
+            Some(seg_end_ms),
+            total_duration_ms,
+            active_run_id,
         ));
 
         on_event(TranslateEvent::milestone(
@@ -3991,6 +4059,7 @@ where
                 speaker_overrides: BTreeMap::new(),
                 scene_note: memory.scene_note.clone(),
                 signs: Vec::new(),
+                run_id: active_run_id.map(str::to_owned),
                 cues: translated_all.clone(),
             };
             cache_checkpoint(data_dir, &mut partial_bundle);
@@ -4093,6 +4162,7 @@ where
                 speaker_overrides: BTreeMap::new(),
                 scene_note: memory.scene_note.clone(),
                 signs: signs_all.clone(),
+                run_id: active_run_id.map(str::to_owned),
                 cues: translated_all.clone(),
             };
             cache_checkpoint(data_dir, &mut partial_bundle);
@@ -4127,6 +4197,7 @@ where
                 speaker_overrides: BTreeMap::new(),
                 scene_note: memory.scene_note.clone(),
                 signs: signs_all.clone(),
+                run_id: active_run_id.map(str::to_owned),
                 cues: translated_all.clone(),
             };
             cache_checkpoint(data_dir, &mut partial_bundle);
@@ -4159,8 +4230,12 @@ where
 
     if let Some(tr_err) = translate_error.or(gap_failure) {
         *translation_failed = true;
-        let src_label = if any_gap_fill { "hardsub-ocr+whisper" } else { "hardsub-ocr" };
-        raw_cache_checkpoint(save_raw_cache_ext(
+        let src_label = if any_gap_fill {
+            "hardsub-ocr+whisper"
+        } else {
+            "hardsub-ocr"
+        };
+        raw_cache_checkpoint(save_raw_cache_full(
             data_dir,
             video_id,
             src_label,
@@ -4172,6 +4247,9 @@ where
             total_segs,
             total_segs,
             Some(&fingerprint),
+            total_duration_ms,
+            total_duration_ms,
+            active_run_id,
         ));
         return Err(tr_err);
     }
@@ -4381,6 +4459,7 @@ pub(crate) fn resolve_sub_tmp_dir(temp_dir: &str, video_id: &str, has_partial_ra
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn extract_raw_cues<F>(
     data_dir: &Path,
     bin_dir: &Path,
@@ -4390,6 +4469,7 @@ async fn extract_raw_cues<F>(
     title: &str,
     allow_auto_skip_same_lang: bool,
     local_media_path: Option<&Path>,
+    active_run_id: Option<&str>,
     on_event: &F,
 ) -> Result<ExtractedRawBundle, String>
 where
@@ -4548,6 +4628,7 @@ where
             force_ocr,
             allow_auto_skip_same_lang,
             local_media_path,
+            active_run_id,
             &mut translation_failed,
             on_event,
         )
@@ -4634,6 +4715,7 @@ where
         existing_raw,
         allow_auto_skip_same_lang,
         local_media_path,
+        active_run_id,
         on_event,
     )
     .await
@@ -4677,6 +4759,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn extract_whisper_cues<F>(
     data_dir: &Path,
     bin_dir: &Path,
@@ -4689,6 +4772,7 @@ async fn extract_whisper_cues<F>(
     existing_raw: Option<RawCuesCache>,
     allow_auto_skip_same_lang: bool,
     local_media_path: Option<&Path>,
+    active_run_id: Option<&str>,
     on_event: &F,
 ) -> Result<ExtractedRawBundle, String>
 where
@@ -4914,6 +4998,7 @@ where
             total_duration_ms,
             get_playhead(video_id),
             &mut requests,
+            active_run_id,
         )
         .await?;
     }
@@ -5145,14 +5230,23 @@ where
             total_duration_ms,
         ));
         let completed_chunks = chunk_idx + 1;
-        raw_cache_checkpoint(save_raw_cache(
+        let chunk_scanned_ms =
+            ((completed_chunks as u64) * chunk_ms).min(total_duration_ms.unwrap_or(u64::MAX));
+        raw_cache_checkpoint(save_raw_cache_full(
             data_dir,
             video_id,
             "whisper",
+            None,
+            None,
+            &[],
             &raw_all,
             completed_chunks < total_chunks,
             completed_chunks,
             total_chunks,
+            None,
+            Some(chunk_scanned_ms),
+            total_duration_ms,
+            active_run_id,
         ));
         let _ = fs::remove_file(chunk_wav);
 
@@ -5197,6 +5291,7 @@ where
                 total_duration_ms,
                 get_playhead(video_id),
                 &mut requests,
+                active_run_id,
             )
             .await?;
         }
@@ -5757,6 +5852,37 @@ pub(crate) async fn translate_video_subtitles_inner<F>(
 where
     F: Fn(TranslateEvent),
 {
+    translate_video_subtitles_inner_with_run_id(
+        data_dir,
+        bin_dir,
+        config,
+        url,
+        video_id,
+        title,
+        allow_auto_skip_same_lang,
+        local_media_path,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn translate_video_subtitles_inner_with_run_id<F>(
+    data_dir: &Path,
+    bin_dir: &Path,
+    config: &AppConfig,
+    url: &str,
+    video_id: &str,
+    title: &str,
+    allow_auto_skip_same_lang: bool,
+    local_media_path: Option<&Path>,
+    active_run_id: Option<&str>,
+    on_progress: F,
+) -> Result<SubtitleBundle, String>
+where
+    F: Fn(TranslateEvent),
+{
     let callback = &on_progress;
     let last_text = std::sync::Mutex::new(String::new());
     let emit = |mut event: TranslateEvent| {
@@ -5840,13 +5966,15 @@ where
                     title,
                     allow_auto_skip_same_lang,
                     local_media_path,
+                    active_run_id,
                     &emit,
                 )
                 .await
                 {
                     Ok(ext) => {
                         if ext.source != "youtube-cc-target" {
-                            raw_cache_checkpoint(save_raw_cache_ext(
+                            let max_end_ms = ext.cues.iter().map(|c| c.end_ms).max();
+                            raw_cache_checkpoint(save_raw_cache_full(
                                 data_dir,
                                 video_id,
                                 &ext.source,
@@ -5859,6 +5987,9 @@ where
                                 0,
                                 // ponytail: extraction does not return media duration; pass its session fingerprint here once available.
                                 None,
+                                max_end_ms,
+                                max_end_ms,
+                                active_run_id,
                             ));
                         }
                         (
@@ -5915,6 +6046,7 @@ where
             speaker_overrides: BTreeMap::new(),
             scene_note: extracted_memory.scene_note.clone(),
             signs,
+            run_id: active_run_id.map(str::to_owned),
             cues,
         };
         if let Err(err) = save_cached_subtitles(data_dir, &mut bundle) {
@@ -6013,6 +6145,7 @@ where
             speaker_overrides: BTreeMap::new(),
             scene_note: memory.scene_note.clone(),
             signs: signs.clone(),
+            run_id: active_run_id.map(str::to_owned),
             cues: translated_all.clone(),
         };
         cache_checkpoint(data_dir, &mut partial_bundle);
@@ -6041,6 +6174,7 @@ where
         speaker_overrides: BTreeMap::new(),
         scene_note: memory.scene_note,
         signs,
+        run_id: active_run_id.map(str::to_owned),
         cues: translated_all,
     };
     refresh_coverage(&mut bundle);
@@ -6225,6 +6359,14 @@ pub fn prepare_retranslate_from_cache(
     data_dir: &Path,
     file_name: &str,
 ) -> Result<(String, String), String> {
+    let (vid, title, _) = prepare_retranslate_from_cache_with_run_id(data_dir, file_name)?;
+    Ok((vid, title))
+}
+
+pub fn prepare_retranslate_from_cache_with_run_id(
+    data_dir: &Path,
+    file_name: &str,
+) -> Result<(String, String, String), String> {
     let _guard = QUEUE_DECISIONS_LOCK
         .lock()
         .map_err(|error| error.to_string())?;
@@ -6261,7 +6403,9 @@ pub fn prepare_retranslate_from_cache(
             s
         })
         .collect();
-    save_raw_cache_ext(
+    let seed_run_id = uuid::Uuid::new_v4().to_string();
+    let total_dur = raw_cues.iter().map(|c| c.end_ms).max();
+    save_raw_cache_full(
         data_dir,
         &bundle.video_id,
         &bundle.source,
@@ -6273,9 +6417,12 @@ pub fn prepare_retranslate_from_cache(
         0,
         0,
         (!bundle.media_fingerprint.is_empty()).then_some(bundle.media_fingerprint.as_str()),
+        None,
+        total_dur,
+        Some(&seed_run_id),
     )?;
     let _ = fs::remove_file(&path);
-    Ok((bundle.video_id, bundle.title))
+    Ok((bundle.video_id, bundle.title, seed_run_id))
 }
 
 pub fn prepare_rewhisper_from_cache(
@@ -6517,6 +6664,7 @@ pub fn write_srt_file(bundle: &SubtitleBundle, dest: &Path) -> Result<(), String
         speaker_overrides: BTreeMap::new(),
         scene_note: String::new(),
         signs: Vec::new(),
+        run_id: None,
         cues: normalize_cues_for_mov_text(&bundle.cues),
     };
     write_srt_file_with_mode(&normalized, dest, "translated")
@@ -6950,6 +7098,458 @@ pub async fn restore_subtitles_from_cloud(
         return Err(err_txt.trim().to_string());
     }
     Ok(list_cached_subtitles(data_dir).len())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslationDetailRequest {
+    pub job_id: String,
+    #[serde(default)]
+    pub raw_cursor: Option<String>,
+    #[serde(default)]
+    pub bundle_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranslationDetailContext {
+    pub job_id: String,
+    pub kind: String,
+    pub status: String,
+    pub video_id: Option<String>,
+    pub target_lang: String,
+    pub subtitle_decision: Option<String>,
+    pub translation_run_id: Option<String>,
+    pub resume_from_run_id: Option<String>,
+    pub ocr_mode: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobCueRow {
+    pub idx: usize,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub original: String,
+    pub translated: String,
+    pub state: CueState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobSignRow {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub original: String,
+    pub translated: String,
+    pub kind: crate::ocr::SignKind,
+    pub review_status: crate::ocr::SignReviewStatus,
+    pub confidence: f32,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslationDetailMeta {
+    pub job_id: String,
+    pub kind: String,
+    pub status: String,
+    pub video_id: Option<String>,
+    pub target_lang: String,
+    pub source: Option<String>,
+    pub ocr_engine: Option<String>,
+    pub completed_chunks: usize,
+    pub total_chunks: usize,
+    pub scanned_ms: u64,
+    pub total_duration_ms: Option<u64>,
+    pub raw_partial: bool,
+    pub bundle_partial: bool,
+    pub raw_cue_count: usize,
+    pub translated_cue_count: usize,
+    pub failed_cue_count: usize,
+    pub sign_count: usize,
+    pub subtitle_decision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslationDetailResponse {
+    pub unchanged: bool,
+    pub raw_cursor: String,
+    pub bundle_cursor: String,
+    pub meta: TranslationDetailMeta,
+    pub cues: Vec<JobCueRow>,
+    pub signs: Vec<JobSignRow>,
+}
+
+fn stat_cursor(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(format!("{mtime_ns}:{}", meta.len()))
+}
+
+fn cursor_matches_stat(
+    req_cursor: Option<&str>,
+    actual_stat: Option<&str>,
+    allow_stale_match: bool,
+) -> bool {
+    let Some(req) = req_cursor else {
+        return false;
+    };
+    match actual_stat {
+        None => req == "none",
+        Some(stat) => {
+            req == stat || (allow_stale_match && req.strip_prefix("stale:") == Some(stat))
+        }
+    }
+}
+
+fn run_id_matches(cache_run_id: Option<&str>, ctx: &TranslationDetailContext) -> bool {
+    if ctx.translation_run_id.is_none() && ctx.resume_from_run_id.is_none() {
+        return true;
+    }
+    let Some(found) = cache_run_id else {
+        return false;
+    };
+    ctx.translation_run_id.as_deref() == Some(found)
+        || ctx.resume_from_run_id.as_deref() == Some(found)
+}
+
+fn is_raw_cache_eligible(
+    data_dir: &Path,
+    video_id: &str,
+    raw: &RawCuesCache,
+    ctx: &TranslationDetailContext,
+) -> bool {
+    if !run_id_matches(raw.run_id.as_deref(), ctx) {
+        return false;
+    }
+    if let Some(override_mode) = peek_source_override(data_dir, video_id) {
+        if override_mode == "whisper" && raw.source.starts_with("hardsub-ocr") {
+            return false;
+        }
+        if override_mode == "ocr" && raw.source == "whisper" {
+            return false;
+        }
+    }
+    if ctx.ocr_mode.as_deref() == Some("off") && raw.source.starts_with("hardsub-ocr") {
+        return false;
+    }
+    true
+}
+
+fn is_bundle_cache_eligible(
+    bundle_path: &Path,
+    bundle: &SubtitleBundle,
+    ctx: &TranslationDetailContext,
+) -> bool {
+    if ctx.status == "done" {
+        if matches!(
+            ctx.subtitle_decision.as_deref(),
+            Some("embed_failed" | "skipped_same_lang")
+        ) {
+            return false;
+        }
+        if bundle.run_id.is_some() {
+            return run_id_matches(bundle.run_id.as_deref(), ctx);
+        }
+        // Legacy compatibility when `run_id` is absent on old completed bundles: require mtime >= job created_at.
+        if let (Ok(created), Ok(meta)) = (
+            chrono::DateTime::parse_from_rfc3339(&ctx.created_at),
+            fs::metadata(bundle_path),
+        ) {
+            if let Ok(modified) = meta.modified() {
+                let created_sys = std::time::SystemTime::from(created.with_timezone(&chrono::Utc));
+                return modified + std::time::Duration::from_secs(2) >= created_sys;
+            }
+        }
+        return true;
+    }
+    if !bundle.partial {
+        return false;
+    }
+    run_id_matches(bundle.run_id.as_deref(), ctx)
+}
+
+fn cue_from_bundle_row(idx: usize, cue: &SubtitleCue) -> JobCueRow {
+    JobCueRow {
+        idx,
+        start_ms: cue.start_ms,
+        end_ms: cue.end_ms,
+        original: cue.original.clone(),
+        translated: cue.translated.clone(),
+        state: cue.state,
+        speaker: cue.speaker.clone(),
+    }
+}
+
+fn sign_row_from_sign(sign: &crate::ocr::SignCue) -> JobSignRow {
+    JobSignRow {
+        start_ms: sign.start_ms,
+        end_ms: sign.end_ms,
+        original: sign.original.clone(),
+        translated: sign.translated.clone(),
+        kind: sign.kind,
+        review_status: sign.review_status,
+        confidence: sign.confidence,
+        note: sign.note.clone(),
+    }
+}
+
+pub fn read_translation_detail_snapshot(
+    data_dir: &Path,
+    ctx: &TranslationDetailContext,
+    req: &TranslationDetailRequest,
+) -> Result<TranslationDetailResponse, String> {
+    let base_meta = TranslationDetailMeta {
+        job_id: ctx.job_id.clone(),
+        kind: ctx.kind.clone(),
+        status: ctx.status.clone(),
+        video_id: ctx.video_id.clone(),
+        target_lang: ctx.target_lang.clone(),
+        source: None,
+        ocr_engine: None,
+        completed_chunks: 0,
+        total_chunks: 0,
+        scanned_ms: 0,
+        total_duration_ms: None,
+        raw_partial: false,
+        bundle_partial: false,
+        raw_cue_count: 0,
+        translated_cue_count: 0,
+        failed_cue_count: 0,
+        sign_count: 0,
+        subtitle_decision: ctx.subtitle_decision.clone(),
+    };
+
+    let Some(video_id) = ctx
+        .video_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        let unchanged = req.raw_cursor.as_deref() == Some("none")
+            && req.bundle_cursor.as_deref() == Some("none");
+        return Ok(TranslationDetailResponse {
+            unchanged,
+            raw_cursor: "none".to_string(),
+            bundle_cursor: "none".to_string(),
+            meta: base_meta,
+            cues: Vec::new(),
+            signs: Vec::new(),
+        });
+    };
+
+    let raw_path = raw_cache_path(data_dir, video_id);
+    let bundle_path = cache_path(data_dir, video_id, &ctx.target_lang);
+    let raw_stat = stat_cursor(&raw_path);
+    let bundle_stat = stat_cursor(&bundle_path);
+
+    let raw_match = cursor_matches_stat(req.raw_cursor.as_deref(), raw_stat.as_deref(), true);
+    let bundle_match = cursor_matches_stat(
+        req.bundle_cursor.as_deref(),
+        bundle_stat.as_deref(),
+        ctx.status != "done",
+    );
+
+    if raw_match && bundle_match {
+        return Ok(TranslationDetailResponse {
+            unchanged: true,
+            raw_cursor: req.raw_cursor.clone().unwrap_or_else(|| "none".to_string()),
+            bundle_cursor: req
+                .bundle_cursor
+                .clone()
+                .unwrap_or_else(|| "none".to_string()),
+            meta: base_meta,
+            cues: Vec::new(),
+            signs: Vec::new(),
+        });
+    }
+
+    let (raw_cursor, raw_opt) = match raw_stat {
+        None => ("none".to_string(), None),
+        Some(stat) => match load_raw_cache(data_dir, video_id) {
+            Some(raw) if is_raw_cache_eligible(data_dir, video_id, &raw, ctx) => (stat, Some(raw)),
+            _ => (format!("stale:{stat}"), None),
+        },
+    };
+
+    let (bundle_cursor, bundle_opt) = match bundle_stat {
+        None => ("none".to_string(), None),
+        Some(stat) => match load_cached_subtitles(data_dir, video_id, &ctx.target_lang) {
+            Some(bundle) if is_bundle_cache_eligible(&bundle_path, &bundle, ctx) => {
+                (stat, Some(bundle))
+            }
+            _ => (format!("stale:{stat}"), None),
+        },
+    };
+
+    let cues: Vec<JobCueRow> = match (&raw_opt, &bundle_opt) {
+        (Some(raw), Some(bundle)) => {
+            let mut by_key: HashMap<(u64, String), &SubtitleCue> = HashMap::new();
+            let mut by_start: HashMap<u64, &SubtitleCue> = HashMap::new();
+            for tr in &bundle.cues {
+                by_key.insert((tr.start_ms, tr.original.clone()), tr);
+                by_start.entry(tr.start_ms).or_insert(tr);
+            }
+            raw.cues
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let matched = by_key
+                        .get(&(r.start_ms, r.original.clone()))
+                        .copied()
+                        .or_else(|| {
+                            by_start
+                                .get(&r.start_ms)
+                                .copied()
+                                .filter(|t| t.original == r.original)
+                        });
+                    if let Some(tr) = matched {
+                        JobCueRow {
+                            idx: i + 1,
+                            start_ms: r.start_ms,
+                            end_ms: r.end_ms.max(tr.end_ms),
+                            original: r.original.clone(),
+                            translated: tr.translated.clone(),
+                            state: tr.state,
+                            speaker: tr.speaker.clone().or_else(|| r.speaker.clone()),
+                        }
+                    } else {
+                        JobCueRow {
+                            idx: i + 1,
+                            start_ms: r.start_ms,
+                            end_ms: r.end_ms,
+                            original: r.original.clone(),
+                            translated: String::new(),
+                            state: CueState::Pending,
+                            speaker: r.speaker.clone(),
+                        }
+                    }
+                })
+                .collect()
+        }
+        (None, Some(bundle)) => bundle
+            .cues
+            .iter()
+            .enumerate()
+            .map(|(i, c)| cue_from_bundle_row(i + 1, c))
+            .collect(),
+        (Some(raw), None) => raw
+            .cues
+            .iter()
+            .enumerate()
+            .map(|(i, c)| JobCueRow {
+                idx: i + 1,
+                start_ms: c.start_ms,
+                end_ms: c.end_ms,
+                original: c.original.clone(),
+                translated: String::new(),
+                state: CueState::Pending,
+                speaker: c.speaker.clone(),
+            })
+            .collect(),
+        (None, None) => Vec::new(),
+    };
+
+    let signs: Vec<JobSignRow> = match (&raw_opt, &bundle_opt) {
+        (Some(raw), Some(bundle)) => {
+            if !bundle.signs.is_empty() {
+                let mut tr_map: HashMap<(u64, String), &crate::ocr::SignCue> = HashMap::new();
+                for s in &bundle.signs {
+                    tr_map.insert((s.start_ms, s.original.clone()), s);
+                }
+                let mut merged: Vec<JobSignRow> = raw
+                    .signs
+                    .iter()
+                    .map(|s| {
+                        if let Some(tr) = tr_map.get(&(s.start_ms, s.original.clone())) {
+                            sign_row_from_sign(tr)
+                        } else {
+                            sign_row_from_sign(s)
+                        }
+                    })
+                    .collect();
+                for s in &bundle.signs {
+                    if !raw
+                        .signs
+                        .iter()
+                        .any(|r| r.start_ms == s.start_ms && r.original == s.original)
+                    {
+                        merged.push(sign_row_from_sign(s));
+                    }
+                }
+                merged
+            } else {
+                raw.signs.iter().map(sign_row_from_sign).collect()
+            }
+        }
+        (None, Some(bundle)) => bundle.signs.iter().map(sign_row_from_sign).collect(),
+        (Some(raw), None) => raw.signs.iter().map(sign_row_from_sign).collect(),
+        (None, None) => Vec::new(),
+    };
+
+    let translated_cue_count = cues
+        .iter()
+        .filter(|c| matches!(c.state, CueState::Final | CueState::Passthrough))
+        .count();
+    let failed_cue_count = cues.iter().filter(|c| c.state == CueState::Failed).count();
+    let scanned_ms = raw_opt
+        .as_ref()
+        .and_then(|r| r.scanned_ms)
+        .or_else(|| cues.iter().map(|c| c.end_ms).max())
+        .unwrap_or(0);
+    let total_duration_ms = raw_opt
+        .as_ref()
+        .and_then(|r| r.total_duration_ms)
+        .or_else(|| {
+            bundle_opt
+                .as_ref()
+                .and_then(|b| b.cues.iter().map(|c| c.end_ms).max())
+        });
+
+    let meta = TranslationDetailMeta {
+        job_id: ctx.job_id.clone(),
+        kind: ctx.kind.clone(),
+        status: ctx.status.clone(),
+        video_id: ctx.video_id.clone(),
+        target_lang: ctx.target_lang.clone(),
+        source: bundle_opt
+            .as_ref()
+            .map(|b| b.source.clone())
+            .or_else(|| raw_opt.as_ref().map(|r| r.source.clone())),
+        ocr_engine: bundle_opt
+            .as_ref()
+            .and_then(|b| b.ocr_engine.clone())
+            .or_else(|| raw_opt.as_ref().and_then(|r| r.ocr_engine.clone())),
+        completed_chunks: raw_opt.as_ref().map(|r| r.completed_chunks).unwrap_or(0),
+        total_chunks: raw_opt.as_ref().map(|r| r.total_chunks).unwrap_or(0),
+        scanned_ms,
+        total_duration_ms,
+        raw_partial: raw_opt.as_ref().is_some_and(|r| r.partial),
+        bundle_partial: bundle_opt.as_ref().is_some_and(|b| b.partial),
+        raw_cue_count: cues.len(),
+        translated_cue_count,
+        failed_cue_count,
+        sign_count: signs.len(),
+        subtitle_decision: ctx.subtitle_decision.clone(),
+    };
+
+    Ok(TranslationDetailResponse {
+        unchanged: false,
+        raw_cursor,
+        bundle_cursor,
+        meta,
+        cues,
+        signs,
+    })
 }
 
 #[cfg(test)]
@@ -8105,6 +8705,7 @@ esac
             speaker_overrides: BTreeMap::new(),
             scene_note: String::new(),
             signs: Vec::new(),
+            run_id: None,
             cues: vec![
                 cue(0, 500, SuggestionKind::Keep, None),
                 cue(1500, 2000, SuggestionKind::Duplicate, Some(decision)),
@@ -8339,6 +8940,7 @@ esac
                 evidence_file: None,
                 note: String::new(),
             }],
+            run_id: None,
             cues: vec![],
         };
         let raw_json = serde_json::to_string(&bundle).unwrap();
@@ -9071,5 +9673,315 @@ mod version_label_tests {
         fs::remove_dir_all(&d2).unwrap();
         assert!(marker.is_file(), "removing run 2 tmp dir must not delete run 1 files");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn mk_detail_ctx(
+        video_id: &str,
+        status: &str,
+        run_id: Option<&str>,
+        resume_id: Option<&str>,
+    ) -> TranslationDetailContext {
+        TranslationDetailContext {
+            job_id: "job_test".to_string(),
+            kind: "translate".to_string(),
+            status: status.to_string(),
+            video_id: Some(video_id.to_string()),
+            target_lang: "Vietnamese".to_string(),
+            subtitle_decision: None,
+            translation_run_id: run_id.map(str::to_owned),
+            resume_from_run_id: resume_id.map(str::to_owned),
+            ocr_mode: Some("auto".to_string()),
+            created_at: "2026-12-22T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn detail_snapshot_stat_cursor_returns_unchanged_and_strips_ocr_review() {
+        let dir = fixture_dir("detail-snap");
+        let vid = "snapVid1";
+        let run_id = "run-live-1";
+        let mut raw_cue = SubtitleCue {
+            state: CueState::Pending,
+            user_edited: false,
+            id: "c1".into(),
+            version: 1,
+            start_ms: 1000,
+            end_ms: 3000,
+            original: "你好".into(),
+            translated: String::new(),
+            speaker: Some("M:A".into()),
+            ocr_review: Some(OcrReview {
+                suggestion: crate::ocr::suggestion::Suggestion {
+                    kind: crate::ocr::suggestion::SuggestionKind::Duplicate,
+                    keep: None,
+                    locked: false,
+                    stable_frames: 2,
+                    reason: "dup".into(),
+                    evidence: None,
+                },
+                decision: None,
+            }),
+        };
+        let raw_cue_2 = SubtitleCue {
+            start_ms: 4000,
+            end_ms: 6000,
+            original: "世界".into(),
+            ocr_review: None,
+            ..raw_cue.clone()
+        };
+        save_raw_cache_full(
+            &dir,
+            vid,
+            "hardsub-ocr",
+            Some("apple-vision".into()),
+            None,
+            &[],
+            &[raw_cue.clone(), raw_cue_2],
+            true,
+            1,
+            4,
+            None,
+            Some(180_000),
+            Some(720_000),
+            Some(run_id),
+        )
+        .unwrap();
+        raw_cue.translated = "Xin chào".into();
+        raw_cue.state = CueState::Final;
+        let mut partial_bundle = SubtitleBundle {
+            schema_version: 2,
+            rev: 1,
+            media_fingerprint: String::new(),
+            source_fp: String::new(),
+            config_fp: String::new(),
+            model_version: String::new(),
+            prompt_version: String::new(),
+            coverage: Vec::new(),
+            raw_coverage: Vec::new(),
+            ocr_review_history: vec![serde_json::json!({"cue": 1})],
+            video_id: vid.to_string(),
+            title: "Test".to_string(),
+            target_lang: "Vietnamese".to_string(),
+            source: "hardsub-ocr".to_string(),
+            ocr_engine: Some("apple-vision".to_string()),
+            hardsub_box: None,
+            partial: true,
+            glossary: Default::default(),
+            cast: Default::default(),
+            speaker_overrides: Default::default(),
+            scene_note: String::new(),
+            signs: Vec::new(),
+            run_id: Some(run_id.to_string()),
+            cues: vec![raw_cue],
+        };
+        save_cached_subtitles(&dir, &mut partial_bundle).unwrap();
+
+        let ctx = mk_detail_ctx(vid, "downloading", Some(run_id), None);
+        let first = read_translation_detail_snapshot(
+            &dir,
+            &ctx,
+            &TranslationDetailRequest {
+                job_id: "job_test".into(),
+                raw_cursor: None,
+                bundle_cursor: None,
+            },
+        )
+        .unwrap();
+        assert!(!first.unchanged);
+        assert_eq!(first.cues.len(), 2);
+        assert_eq!(first.cues[0].state, CueState::Final);
+        assert_eq!(first.cues[0].translated, "Xin chào");
+        assert_eq!(first.cues[1].state, CueState::Pending);
+        assert_eq!(first.meta.scanned_ms, 180_000);
+        assert_eq!(first.meta.total_duration_ms, Some(720_000));
+        let serialized = serde_json::to_string(&first).unwrap();
+        assert!(!serialized.contains("ocrReview"));
+
+        let second = read_translation_detail_snapshot(
+            &dir,
+            &ctx,
+            &TranslationDetailRequest {
+                job_id: "job_test".into(),
+                raw_cursor: Some(first.raw_cursor),
+                bundle_cursor: Some(first.bundle_cursor),
+            },
+        )
+        .unwrap();
+        assert!(second.unchanged);
+        assert!(second.cues.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn detail_snapshot_blocks_stale_caches_and_preserves_retranslate_and_retry() {
+        let dir = fixture_dir("detail-stale");
+        let vid = "staleVid1";
+        let old_cue = SubtitleCue {
+            state: CueState::Final,
+            user_edited: false,
+            id: "old1".into(),
+            version: 1,
+            start_ms: 1000,
+            end_ms: 2500,
+            original: "旧台词".into(),
+            translated: "Lời thoại cũ".into(),
+            speaker: None,
+            ocr_review: None,
+        };
+        // 1. Old completed bundle sits on disk while new job is queued/downloading.
+        let mut old_bundle = SubtitleBundle {
+            schema_version: 2,
+            rev: 1,
+            media_fingerprint: String::new(),
+            source_fp: String::new(),
+            config_fp: String::new(),
+            model_version: String::new(),
+            prompt_version: String::new(),
+            coverage: Vec::new(),
+            raw_coverage: Vec::new(),
+            ocr_review_history: Vec::new(),
+            video_id: vid.to_string(),
+            title: "Old".to_string(),
+            target_lang: "Vietnamese".to_string(),
+            source: "hardsub-ocr".to_string(),
+            ocr_engine: Some("apple-vision".to_string()),
+            hardsub_box: None,
+            partial: false,
+            glossary: Default::default(),
+            cast: Default::default(),
+            speaker_overrides: Default::default(),
+            scene_note: String::new(),
+            signs: Vec::new(),
+            run_id: Some("old-run".to_string()),
+            cues: vec![old_cue.clone()],
+        };
+        save_cached_subtitles(&dir, &mut old_bundle).unwrap();
+        let queued_ctx = mk_detail_ctx(vid, "queued", Some("new-run"), None);
+        let resp1 = read_translation_detail_snapshot(
+            &dir,
+            &queued_ctx,
+            &TranslationDetailRequest {
+                job_id: "job_test".into(),
+                raw_cursor: None,
+                bundle_cursor: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            resp1.cues.is_empty(),
+            "queued/running job must ignore old completed bundle"
+        );
+        assert!(resp1.bundle_cursor.starts_with("stale:"));
+
+        // 2. Errored reocr job after .bak restore must also ignore old completed bundle.
+        let err_ctx = mk_detail_ctx(vid, "error", Some("new-run"), None);
+        let resp2 = read_translation_detail_snapshot(
+            &dir,
+            &err_ctx,
+            &TranslationDetailRequest {
+                job_id: "job_test".into(),
+                raw_cursor: None,
+                bundle_cursor: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            resp2.cues.is_empty(),
+            "errored job must not show restored .bak completed bundle"
+        );
+
+        // 3. Leftover OCR raw cache when new job forces Whisper must be rejected.
+        save_raw_cache_full(
+            &dir,
+            vid,
+            "hardsub-ocr",
+            Some("apple-vision".into()),
+            None,
+            &[],
+            &[old_cue.clone()],
+            true,
+            1,
+            3,
+            None,
+            Some(10_000),
+            Some(30_000),
+            Some("new-run"),
+        )
+        .unwrap();
+        write_source_override(&dir, vid, "whisper");
+        let resp3 = read_translation_detail_snapshot(
+            &dir,
+            &queued_ctx,
+            &TranslationDetailRequest {
+                job_id: "job_test".into(),
+                raw_cursor: None,
+                bundle_cursor: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            resp3.cues.is_empty(),
+            "source_override=whisper must reject hardsub-ocr raw cache"
+        );
+        let _ = fs::remove_file(source_override_path(&dir, vid));
+
+        // 4. Retranslate seeds raw cache with seed_run_id -> shows raw cues with Pending state.
+        let file_name = cache_path(&dir, vid, "Vietnamese")
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let (_, _, seed_run_id) =
+            prepare_retranslate_from_cache_with_run_id(&dir, &file_name).unwrap();
+        let retran_ctx = mk_detail_ctx(vid, "downloading", Some(&seed_run_id), None);
+        let resp4 = read_translation_detail_snapshot(
+            &dir,
+            &retran_ctx,
+            &TranslationDetailRequest {
+                job_id: "job_test".into(),
+                raw_cursor: None,
+                bundle_cursor: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(resp4.cues.len(), 1);
+        assert_eq!(resp4.cues[0].state, CueState::Pending);
+        assert!(resp4.cues[0].translated.is_empty());
+
+        // 5. Retry preserves resume_from_run_id checkpoint.
+        let retry_ctx = mk_detail_ctx(vid, "downloading", Some("retry-run"), Some(&seed_run_id));
+        let resp5 = read_translation_detail_snapshot(
+            &dir,
+            &retry_ctx,
+            &TranslationDetailRequest {
+                job_id: "job_test".into(),
+                raw_cursor: None,
+                bundle_cursor: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(resp5.cues.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn raw_cache_deserializes_legacy_json_without_scanned_ms_or_run_id() {
+        let legacy = serde_json::json!({
+            "source": "whisper",
+            "partial": true,
+            "completed_chunks": 1,
+            "total_chunks": 2,
+            "cues": [{
+                "startMs": 0,
+                "endMs": 2000,
+                "original": "Hello",
+                "translated": ""
+            }]
+        });
+        let parsed: RawCuesCache = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.scanned_ms, None);
+        assert_eq!(parsed.total_duration_ms, None);
+        assert_eq!(parsed.run_id, None);
+        assert_eq!(parsed.cues.len(), 1);
     }
 }

@@ -1,9 +1,12 @@
 use crate::config::{load_config, AppConfig, SubtitleEmbedMode};
 use crate::tools::{
     build_env_path, find_binary, scan_remote_videos, scan_subtitle_video_ids, verify_remote_ready,
-    CloudFileInfo, ytdlp_command,
+    ytdlp_command, CloudFileInfo,
 };
-use crate::translate::{classify_track_error, iso639_2_lang_code, languages_match, load_cached_subtitles, translate_video_subtitles_inner, write_srt_file, SubtitleBundle, TrackError, TranslateEvent, ALREADY_TARGET_LANG_PREFIX};
+use crate::translate::{
+    classify_track_error, iso639_2_lang_code, languages_match, load_cached_subtitles,
+    write_srt_file, SubtitleBundle, TrackError, TranslateEvent, ALREADY_TARGET_LANG_PREFIX,
+};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -508,6 +511,10 @@ pub struct Job {
     pub steps: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub providers: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_from_run_id: Option<String>,
     #[serde(default)]
     pub phase_progress: u8,
     #[serde(default)]
@@ -1996,9 +2003,16 @@ if [ -f "$(dirname "$0")/fail" ]; then exit 1; fi
         manager.inner.lock().await.running_jobs.remove(&job.id);
         let (events_tx, _) = tokio::sync::broadcast::channel(1);
         let (_, outcome_rx) = tokio::sync::watch::channel(None);
-        manager.in_flight_translations.lock().unwrap().insert("fixture::japanese".into(), InFlightTranslation {
-            events_tx, outcome_rx, subscribers: 0, cancel_tx: None,
-        });
+        manager.in_flight_translations.lock().unwrap().insert(
+            "fixture::japanese".into(),
+            InFlightTranslation {
+                events_tx,
+                outcome_rx,
+                subscribers: 0,
+                cancel_tx: None,
+                run_id: None,
+            },
+        );
         assert!(manager.retry("retry", None).await.is_err());
         manager.in_flight_translations.lock().unwrap().remove("fixture::japanese");
         let result = manager.retry("retry", None).await.unwrap().unwrap();
@@ -2626,8 +2640,8 @@ fn normalize_channel_name(name: &str) -> String {
 
 #[cfg(test)]
 mod channel_name_tests {
-    use super::*;
     use super::normalize_channel_name as nc;
+    use super::*;
     fn tmp() -> PathBuf {
         let d = std::env::temp_dir().join(format!("ytcs-chan-{}", Uuid::new_v4()));
         fs::create_dir_all(&d).unwrap();
@@ -3363,6 +3377,7 @@ struct InFlightTranslation {
     outcome_rx: tokio::sync::watch::Receiver<Option<Result<TranslateOutcome, String>>>,
     subscribers: usize,
     cancel_tx: Option<oneshot::Sender<()>>,
+    run_id: Option<String>,
 }
 
 struct SubscriberGuard {
@@ -3798,9 +3813,21 @@ impl JobManager {
             phase: None,
             step: None,
             subtitle_mode: Some(req.subtitle_mode.unwrap_or(config.subtitle_mode)),
-            subtitle_decision: None, subtitle_source: None, subtitle_reason: None, detected_audio_lang: None, has_foreign_hardsub: None,
-            config_snapshot: Some(JobConfigSnapshot { subtitle_mode: Some(req.subtitle_mode.unwrap_or(config.subtitle_mode)), ..JobConfigSnapshot::from(&config) }),
-            phases: None, tracks: None, steps: None, providers: None,
+            subtitle_decision: None,
+            subtitle_source: None,
+            subtitle_reason: None,
+            detected_audio_lang: None,
+            has_foreign_hardsub: None,
+            config_snapshot: Some(JobConfigSnapshot {
+                subtitle_mode: Some(req.subtitle_mode.unwrap_or(config.subtitle_mode)),
+                ..JobConfigSnapshot::from(&config)
+            }),
+            phases: None,
+            tracks: None,
+            steps: None,
+            providers: None,
+            translation_run_id: None,
+            resume_from_run_id: None,
             phase_progress: 0,
             phase_total_bytes: None,
             retrying: false,
@@ -3882,6 +3909,8 @@ impl JobManager {
             tracks: None,
             steps: None,
             providers: None,
+            translation_run_id: None,
+            resume_from_run_id: None,
             phase_progress: 0,
             phase_total_bytes: None,
             retrying: false,
@@ -3924,6 +3953,17 @@ impl JobManager {
             .await
     }
 
+    pub async fn enqueue_translate_with_run_id(
+        self: &Arc<Self>,
+        url: String,
+        video_id: String,
+        title: String,
+        run_id: String,
+    ) -> Job {
+        self.enqueue_translate_inner(url, video_id, title, false, None, None, Some(run_id))
+            .await
+    }
+
     pub async fn enqueue_translate_full(
         self: &Arc<Self>,
         url: String,
@@ -3932,6 +3972,28 @@ impl JobManager {
         allow_auto_skip: bool,
         local_source_path: Option<String>,
         force_source: Option<String>,
+    ) -> Job {
+        self.enqueue_translate_inner(
+            url,
+            video_id,
+            title,
+            allow_auto_skip,
+            local_source_path,
+            force_source,
+            None,
+        )
+        .await
+    }
+
+    async fn enqueue_translate_inner(
+        self: &Arc<Self>,
+        url: String,
+        video_id: String,
+        title: String,
+        allow_auto_skip: bool,
+        local_source_path: Option<String>,
+        force_source: Option<String>,
+        preferred_run_id: Option<String>,
     ) -> Job {
         if let Some(ref mode) = force_source {
             if matches!(mode.as_str(), "ocr" | "whisper") {
@@ -3974,8 +4036,14 @@ impl JobManager {
             step: translation.step,
             subtitle_mode: None, subtitle_decision: None, subtitle_source: None, subtitle_reason: None, detected_audio_lang: None, has_foreign_hardsub: None,
             config_snapshot: Some(snapshot),
-            phases: Some(translation.phases), tracks: Some(translation.tracks),
-            steps: Some(translation.steps), providers: Some(translation.providers),
+            phases: Some(translation.phases),
+            tracks: Some(translation.tracks),
+            steps: Some(translation.steps),
+            providers: Some(translation.providers),
+            translation_run_id: Some(
+                preferred_run_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
+            ),
+            resume_from_run_id: None,
             phase_progress: 0,
             phase_total_bytes: None,
             retrying: false,
@@ -4020,6 +4088,36 @@ impl JobManager {
     where
         F: Fn(TranslateEvent) + Send,
     {
+        self.run_coordinated_translation_with_run_id_param(
+            config,
+            url,
+            video_id,
+            title,
+            allow_auto_skip,
+            local_media_path,
+            caller_cancel_rx,
+            None,
+            on_event,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_coordinated_translation_with_run_id_param<F>(
+        &self,
+        config: AppConfig,
+        url: String,
+        video_id: String,
+        title: String,
+        allow_auto_skip: bool,
+        local_media_path: Option<PathBuf>,
+        caller_cancel_rx: Option<oneshot::Receiver<()>>,
+        preferred_run_id: Option<String>,
+        on_event: F,
+    ) -> Result<TranslateOutcome, String>
+    where
+        F: Fn(TranslateEvent) + Send,
+    {
         #[cfg(test)]
         let test_hook = self
             .test_translate_hook
@@ -4027,12 +4125,13 @@ impl JobManager {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
 
-        self.run_coordinated_translation_with(
+        self.run_coordinated_translation_with_run(
             config,
             video_id,
             caller_cancel_rx,
+            preferred_run_id,
             on_event,
-            move |data_dir, bin_dir, cfg, vid, ev_sender| {
+            move |data_dir, bin_dir, cfg, vid, run_id, ev_sender| {
                 let url = url.clone();
                 let title = title.clone();
                 let local_media_path = local_media_path.clone();
@@ -4043,7 +4142,7 @@ impl JobManager {
                     if let Some(hook) = test_hook {
                         return hook(data_dir, bin_dir, cfg, vid, ev_sender).await;
                     }
-                    translate_video_subtitles_inner(
+                    crate::translate::translate_video_subtitles_inner_with_run_id(
                         &data_dir,
                         &bin_dir,
                         &cfg,
@@ -4052,6 +4151,7 @@ impl JobManager {
                         &title,
                         allow_auto_skip,
                         local_media_path.as_deref(),
+                        run_id.as_deref(),
                         move |event| {
                             let _ = ev_sender.send(event);
                         },
@@ -4067,7 +4167,7 @@ impl JobManager {
         &self,
         config: AppConfig,
         video_id: String,
-        mut caller_cancel_rx: Option<oneshot::Receiver<()>>,
+        caller_cancel_rx: Option<oneshot::Receiver<()>>,
         on_event: F,
         run_pipeline: P,
     ) -> Result<TranslateOutcome, String>
@@ -4084,6 +4184,42 @@ impl JobManager {
             + 'static,
         PFut: std::future::Future<Output = Result<SubtitleBundle, String>> + Send + 'static,
     {
+        self.run_coordinated_translation_with_run(
+            config,
+            video_id,
+            caller_cancel_rx,
+            None,
+            on_event,
+            move |data_dir, bin_dir, cfg, vid, _run_id, ev_sender| {
+                run_pipeline(data_dir, bin_dir, cfg, vid, ev_sender)
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn run_coordinated_translation_with_run<F, P, PFut>(
+        &self,
+        config: AppConfig,
+        video_id: String,
+        mut caller_cancel_rx: Option<oneshot::Receiver<()>>,
+        preferred_run_id: Option<String>,
+        on_event: F,
+        run_pipeline: P,
+    ) -> Result<TranslateOutcome, String>
+    where
+        F: Fn(TranslateEvent) + Send,
+        P: FnOnce(
+                PathBuf,
+                PathBuf,
+                AppConfig,
+                String,
+                Option<String>,
+                tokio::sync::broadcast::Sender<TranslateEvent>,
+            ) -> PFut
+            + Send
+            + 'static,
+        PFut: std::future::Future<Output = Result<SubtitleBundle, String>> + Send + 'static,
+    {
         let key = format!("{video_id}::{}", config.target_lang.to_lowercase());
         let (mut ev_rx, mut out_rx) = {
             let mut map = self.in_flight_translations.lock().unwrap_or_else(|e| e.into_inner());
@@ -4094,6 +4230,7 @@ impl JobManager {
                 let (events_tx, ev_rx) = tokio::sync::broadcast::channel(128);
                 let (outcome_tx, outcome_rx) = tokio::sync::watch::channel(None);
                 let (prod_cancel_tx, mut prod_cancel_rx) = oneshot::channel();
+                let active_run_id = preferred_run_id.or_else(|| Some(Uuid::new_v4().to_string()));
                 map.insert(
                     key.clone(),
                     InFlightTranslation {
@@ -4101,6 +4238,7 @@ impl JobManager {
                         outcome_rx: outcome_rx.clone(),
                         subscribers: 1,
                         cancel_tx: Some(prod_cancel_tx),
+                        run_id: active_run_id.clone(),
                     },
                 );
 
@@ -4116,6 +4254,7 @@ impl JobManager {
                         bin_dir.clone(),
                         config.clone(),
                         prod_vid,
+                        active_run_id,
                         ev_sender,
                     );
                     tokio::pin!(pipeline);
@@ -4208,11 +4347,12 @@ impl JobManager {
         let url = job.url.clone();
         let video_id = job.video_id.clone().unwrap_or_default();
         let local_path = job.local_source_path.clone().map(PathBuf::from);
+        let preferred_run_id = job.translation_run_id.clone();
         let mgr = Arc::clone(self);
         let job_id = job.id.clone();
         tokio::spawn(async move {
             let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
-            let coord = mgr.run_coordinated_translation(
+            let coord = mgr.run_coordinated_translation_with_run_id_param(
                 config.clone(),
                 url,
                 video_id.clone(),
@@ -4220,6 +4360,7 @@ impl JobManager {
                 allow_auto_skip,
                 local_path,
                 Some(rx),
+                preferred_run_id,
                 |event| {
                     let _ = events_tx.send(event);
                 },
@@ -4276,9 +4417,17 @@ impl JobManager {
                 }
                 Err(err) => {
                     if err != "Cancelled" {
-                        mgr.mark_translation_track_error_if_unset(&job_id, &err).await;
-                        mgr.update_job(&job_id, Some("error"), None, Some(JobStage::Code("failed")), None, Some(err))
+                        mgr.mark_translation_track_error_if_unset(&job_id, &err)
                             .await;
+                        mgr.update_job(
+                            &job_id,
+                            Some("error"),
+                            None,
+                            Some(JobStage::Code("failed")),
+                            None,
+                            Some(err),
+                        )
+                        .await;
                     }
                 }
             }
@@ -4505,8 +4654,12 @@ impl JobManager {
                 }
             }
             job.config_snapshot = Some(snapshot);
-            job.phases = Some(translation.phases); job.tracks = Some(translation.tracks);
-            job.steps = Some(translation.steps); job.providers = Some(translation.providers);
+            job.phases = Some(translation.phases);
+            job.tracks = Some(translation.tracks);
+            job.steps = Some(translation.steps);
+            job.providers = Some(translation.providers);
+            job.resume_from_run_id = old.translation_run_id.or(old.resume_from_run_id);
+            job.translation_run_id = Some(Uuid::new_v4().to_string());
             job.phase = Some(translation.phase);
             job.step = translation.step;
             job.error_phase = None;
@@ -4625,6 +4778,28 @@ impl JobManager {
         if let Some(job) = state.jobs.iter_mut().find(|j| j.id == id) {
             if job.status == "cancelled" { return; }
             let p = event.progress.min(99);
+            let mut translation = TranslationState {
+                phase: "process".into(),
+                step: None,
+                phases: job.phases.take().unwrap_or_else(default_translation_phases),
+                tracks: job.tracks.take().unwrap_or_default(),
+                steps: job.steps.take().unwrap_or_default(),
+                providers: job.providers.take().unwrap_or_default(),
+            };
+            translation.observe(event);
+            if translation.steps.iter().any(|s| s == "whisper")
+                && !translation.providers.contains_key("whisper")
+            {
+                if let Some(snapshot) = job.config_snapshot.as_ref() {
+                    translation
+                        .providers
+                        .insert("whisper".into(), allowlisted_whisper_label(snapshot));
+                }
+            }
+            job.phases = Some(translation.phases);
+            job.tracks = Some(translation.tracks);
+            job.steps = Some(translation.steps);
+            job.providers = Some(translation.providers);
             job.phase = Some("subtitle".into());
             job.step = Some("2/3".into());
             job.progress = p;
@@ -4638,7 +4813,62 @@ impl JobManager {
         }
     }
 
-    async fn update_job(&self, id: &str, status: Option<&str>, progress: Option<u8>, stage: Option<JobStage>, file_name: Option<String>, error: Option<String>) {
+    pub async fn lookup_translation_detail_target(
+        &self,
+        id: &str,
+    ) -> Result<crate::translate::TranslationDetailContext, String> {
+        let job = {
+            let state = self.inner.lock().await;
+            state
+                .jobs
+                .iter()
+                .find(|j| j.id == id)
+                .cloned()
+                .ok_or_else(|| "Job not found".to_string())?
+        };
+        let target_lang = job
+            .config_snapshot
+            .as_ref()
+            .map(|s| s.target_lang.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if job.kind == "translate" && !job.quality.trim().is_empty() {
+                    job.quality.clone()
+                } else {
+                    load_config(&self.data_dir).target_lang
+                }
+            });
+        let in_flight_run_id = job.video_id.as_deref().and_then(|vid| {
+            let key = format!("{vid}::{}", target_lang.to_lowercase());
+            self.in_flight_translations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .and_then(|entry| entry.run_id.clone())
+        });
+        Ok(crate::translate::TranslationDetailContext {
+            job_id: job.id,
+            kind: job.kind,
+            status: job.status,
+            video_id: job.video_id,
+            target_lang,
+            subtitle_decision: job.subtitle_decision,
+            translation_run_id: in_flight_run_id.or(job.translation_run_id),
+            resume_from_run_id: job.resume_from_run_id,
+            ocr_mode: job.config_snapshot.as_ref().map(|s| s.ocr_mode.clone()),
+            created_at: job.created_at,
+        })
+    }
+
+    async fn update_job(
+        &self,
+        id: &str,
+        status: Option<&str>,
+        progress: Option<u8>,
+        stage: Option<JobStage>,
+        file_name: Option<String>,
+        error: Option<String>,
+    ) {
         let mut state = self.inner.lock().await;
         if let Some(job) = state.jobs.iter_mut().find(|j| j.id == id) {
             if job.status == "cancelled" { return; }
@@ -4958,8 +5188,21 @@ impl JobManager {
                     self.update_job(&job.id, None, Some(0), Some(JobStage::Code("sub_preparing")), None, None).await;
                     match &video_id {
                         Some(vid) => {
-                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TranslateEvent>();
-                            let coord = self.run_coordinated_translation(
+                            let cloud_run_id = Uuid::new_v4().to_string();
+                            {
+                                let mut state = self.inner.lock().await;
+                                if let Some(entry) = state
+                                    .jobs
+                                    .iter_mut()
+                                    .find(|j| j.id == job.id && j.status != "cancelled")
+                                {
+                                    entry.translation_run_id = Some(cloud_run_id.clone());
+                                }
+                                self.persist_locked(&state.jobs);
+                            }
+                            let (tx, mut rx) =
+                                tokio::sync::mpsc::unbounded_channel::<TranslateEvent>();
+                            let coord = self.run_coordinated_translation_with_run_id_param(
                                 config.clone(),
                                 if is_local { String::new() } else { job.url.clone() },
                                 vid.clone(),
@@ -4967,6 +5210,7 @@ impl JobManager {
                                 true,
                                 Some(file_path.clone()),
                                 None,
+                                Some(cloud_run_id),
                                 |event| {
                                     let _ = tx.send(event);
                                 },
@@ -5121,39 +5365,39 @@ impl JobManager {
                                 }
                             }
                         }
-                    }
-                    if let Some(pct) = progress.observe(&line) {
-                        if let Some(size) = progress.total_bytes() {
-                            self.set_phase_total(&job.id, size).await;
+                        if let Some(pct) = progress.observe(&line) {
+                            if let Some(size) = progress.total_bytes() {
+                                self.set_phase_total(&job.id, size).await;
+                            }
+                            let step = format!("{}/{}", progress.step(), progress.total());
+                            self.update_job(
+                                &job.id,
+                                None,
+                                Some(pct),
+                                Some(JobStage::Code("downloading")),
+                                None,
+                                None,
+                            )
+                            .await;
+                            self.update_job_stats(
+                                &job.id,
+                                progress.size_text.clone(),
+                                progress.speed_text.clone(),
+                                Some("download".into()),
+                                Some(step),
+                            )
+                            .await;
+                        } else if line.contains("[Merger]") || line.contains("Merging formats") {
+                            self.update_job(
+                                &job.id,
+                                None,
+                                Some(99),
+                                Some(JobStage::Code("merging")),
+                                None,
+                                None,
+                            )
+                            .await;
                         }
-                        let step = format!("{}/{}", progress.step(), progress.total());
-                        self.update_job(
-                            &job.id,
-                            None,
-                            Some(pct),
-                            Some(JobStage::Code("downloading")),
-                            None,
-                            None,
-                        )
-                        .await;
-                        self.update_job_stats(
-                            &job.id,
-                            progress.size_text.clone(),
-                            progress.speed_text.clone(),
-                            Some("download".into()),
-                            Some(step),
-                        )
-                        .await;
-                    } else if line.contains("[Merger]") || line.contains("Merging formats") {
-                        self.update_job(
-                            &job.id,
-                            None,
-                            Some(99),
-                            Some(JobStage::Code("merging")),
-                            None,
-                            None,
-                        )
-                        .await;
                     }
                 }
             }
@@ -5654,8 +5898,18 @@ mod library_tests {
             phase: None,
             step: None,
             config_snapshot: None,
-            subtitle_mode: None, subtitle_decision: None, subtitle_source: None, subtitle_reason: None, detected_audio_lang: None, has_foreign_hardsub: None,
-            phases: None, tracks: None, steps: None, providers: None,
+            subtitle_mode: None,
+            subtitle_decision: None,
+            subtitle_source: None,
+            subtitle_reason: None,
+            detected_audio_lang: None,
+            has_foreign_hardsub: None,
+            phases: None,
+            tracks: None,
+            steps: None,
+            providers: None,
+            translation_run_id: None,
+            resume_from_run_id: None,
             phase_progress: 0,
             phase_total_bytes: None,
             retrying: false,
@@ -5911,6 +6165,7 @@ mod coordinator_tests {
             speaker_overrides: Default::default(),
             scene_note: String::new(),
             signs: Vec::new(),
+            run_id: None,
             cues: vec![crate::translate::SubtitleCue {
                 state: crate::translate::CueState::Final,
                 user_edited: false,

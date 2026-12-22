@@ -59,7 +59,7 @@ fn qa_command_allowed(cmd: &str) -> bool {
         "get_queue_decisions" | "get_queue_snapshot" | "get_ocr_evidence_image" |
         "list_subtitle_backups" | "get_backup_storage_stats" | "check_local_downloads" | "get_cloud_library" |
         "download_cloud_video" | "cancel_cloud_download" | "retranslate_subtitle_cache" |
-        "export_subtitle_srt")
+        "get_translation_job_detail" | "export_subtitle_srt")
 }
 
 fn qa_downloads_dir(data_dir: &std::path::Path) -> Result<PathBuf, String> {
@@ -432,6 +432,18 @@ async fn enqueue_local_imports(
         queued.push(job);
     }
     Ok(queued)
+}
+
+#[tauri::command]
+async fn get_translation_job_detail(
+    state: State<'_, AppState>,
+    req: translate::TranslationDetailRequest,
+) -> Result<translate::TranslationDetailResponse, String> {
+    let ctx = state
+        .jobs
+        .lookup_translation_detail_target(&req.job_id)
+        .await?;
+    translate::read_translation_detail_snapshot(&state.data_dir, &ctx, &req)
 }
 
 #[tauri::command]
@@ -1109,11 +1121,11 @@ async fn retranslate_subtitle_cache(
     state: State<'_, AppState>,
     file_name: String,
 ) -> Result<Job, String> {
-    let (video_id, title) = translate::prepare_retranslate_from_cache(&state.data_dir, &file_name)?;
+    let (video_id, title, seed_run_id) = translate::prepare_retranslate_from_cache_with_run_id(&state.data_dir, &file_name)?;
     let is_youtube = media_probe::is_youtube_id(&video_id);
     let title = if is_youtube && !qa_isolated() { translate::resolve_youtube_title_if_missing(&video_id, title).await } else { title };
     let url = if is_youtube { format!("https://www.youtube.com/watch?v={video_id}") } else { String::new() };
-    Ok(state.jobs.enqueue_translate(url, video_id, title).await)
+    Ok(state.jobs.enqueue_translate_with_run_id(url, video_id, title, seed_run_id).await)
 }
 
 #[tauri::command]
@@ -1546,6 +1558,7 @@ pub fn run() {
             }
             let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
             get_dashboard_state,
+            get_translation_job_detail,
             get_library_meta,
             save_playback_progress,
             update_video_meta,
@@ -1632,7 +1645,7 @@ pub fn run() {
             open_extension_folder,
             open_url,
             open_chrome_extensions
-        ];
+            ];
             handler(invoke)
         })
         .build(tauri::generate_context!())
