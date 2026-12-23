@@ -859,8 +859,6 @@ if (typeof document !== 'undefined') {
           ${signs.length ? `<span class="chip-sep" aria-hidden="true"></span><button type="button" class="chip chip-sign${filter === 'sign' ? ' active' : ''}" data-filter="sign"><span class="chip-dot"></span>Chữ cảnh <span>${signPendingCount} chờ / ${signs.length}</span></button>` : ''}
           <button type="button" class="chip${filter === 'decided' ? ' active' : ''}" data-filter="decided">Đã sửa <span>${stats.decided}</span></button>
         </div>
-        ${isSignTab ? '' : `<button type="button" class="sub-btn sub-btn-sm" data-bulk-apply title="${busy ? 'Đang xử lý. ' : !stats.safeBulkCandidates.length ? 'Không có đề xuất sửa chữ đang chờ. ' : ''}Áp dụng đề xuất sửa chữ cho tất cả mục đang chờ, không phụ thuộc tab; cue trùng và nhiễu có nút riêng. Thay đổi chưa được lưu." ${stats.safeBulkCandidates.length === 0 || busy ? 'disabled' : ''}>Áp dụng tất cả sửa chữ (${stats.safeBulkCandidates.length})</button>`}
-        ${batch ? `<span title="${escape(batchTip)}"><button type="button" class="sub-btn sub-btn-sm" data-bulk-category="${filter}" title="${escape(batchTip)}" ${!batch.candidates.length || busy ? 'disabled' : ''}>${batchLabel} (${batch.candidates.length})</button></span>` : ''}
       </div>
       ${isSignTab ? `
         <div class="sign-subbar">
@@ -881,9 +879,12 @@ if (typeof document !== 'undefined') {
         <div class="queue-list">${rowsHtml}</div>
       </div>
 
-      <div class="action-footer">
+      <div class="action-footer review-list-footer">
         <span class="file-meta">Thay đổi được giữ tạm cho tới khi bấm Lưu file sub</span>
         <div class="action-group">
+          ${isSignTab ? '' : `<button type="button" class="sub-btn sub-btn-sm" data-bulk-apply title="${busy ? 'Đang xử lý. ' : !stats.safeBulkCandidates.length ? 'Không có đề xuất sửa chữ đang chờ. ' : ''}Áp dụng đề xuất sửa chữ cho tất cả mục đang chờ, không phụ thuộc tab; cue trùng và nhiễu có nút riêng. Thay đổi chưa được lưu." ${stats.safeBulkCandidates.length === 0 || busy ? 'disabled' : ''}>Áp dụng tất cả sửa chữ (${stats.safeBulkCandidates.length})</button>
+          ${batch ? `<span title="${escape(batchTip)}"><button type="button" class="sub-btn sub-btn-sm" data-bulk-category="${filter}" title="${escape(batchTip)}" ${!batch.candidates.length || busy ? 'disabled' : ''}>${batchLabel} (${batch.candidates.length})</button></span>` : ''}
+          <span class="footer-sep" aria-hidden="true"></span>`}
           <button type="button" class="sub-btn sub-btn-sm" data-undo ${!history.length || busy ? 'disabled' : ''}>↶ Hoàn tác</button>
           <button type="button" class="sub-btn sub-btn-sm sub-btn-success" data-go-preview>Xem trước kết quả (${stats.stagedCount})</button>
         </div>

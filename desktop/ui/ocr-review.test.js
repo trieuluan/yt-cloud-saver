@@ -570,10 +570,15 @@ async function interactionCheck() {
   fixture.cues = [{ original: 'ordinary text' }];
   await window.openOcrReview('fixture.json');
   assert.match(panel.innerHTML, /<button[^>]*disabled[^>]*>Áp dụng tất cả sửa chữ \(0\)<\/button>/);
+  assert.match(panel.innerHTML, /class="action-footer review-list-footer"[\s\S]*?data-bulk-apply[\s\S]*?class="footer-sep"[\s\S]*?data-undo/);
+  assert.doesNotMatch(panel.innerHTML.match(/<div class="filter-strip">[\s\S]*?<\/div>\s*<\/div>/)[0], /data-bulk-/);
   for (const [category, label] of [['duplicate', 'Gộp tất cả cue trùng'], ['noise', 'Xoá tất cả nhiễu']]) {
     await selectCategory(category);
     assert.match(panel.innerHTML, new RegExp(`<button[^>]*disabled[^>]*>${label} \\(0\\)</button>`));
+    assert.match(panel.innerHTML, /class="action-footer review-list-footer"[\s\S]*?data-bulk-apply[\s\S]*?data-bulk-category=[\s\S]*?class="footer-sep"[\s\S]*?data-undo/);
   }
+  await selectCategory('decided');
+  assert.match(panel.innerHTML, /class="action-footer review-list-footer"[\s\S]*?data-bulk-apply[\s\S]*?class="footer-sep"[\s\S]*?data-undo/);
   assert.doesNotMatch(panel.innerHTML, /Thay tất cả đề xuất/);
 
   // A duplicate bulk action stages a merge, not a text replacement.
@@ -907,6 +912,7 @@ async function interactionCheck() {
   ];
   await window.openOcrReview('fixture.json', { initialState: 'sign' });
   assert.match(panel.innerHTML, /Chữ cảnh/);
+  assert.doesNotMatch(panel.innerHTML, /data-bulk-apply|data-bulk-category|class="footer-sep"/);
   assert.match(panel.innerHTML, /静音模式。/);
   assert.doesNotMatch(panel.innerHTML, /I'm yours/);
   assert.match(panel.innerHTML, /Ẩn chữ trang trí trên áo \(1\)/);

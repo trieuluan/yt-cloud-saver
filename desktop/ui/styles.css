@@ -3197,6 +3197,48 @@ button.frame-chip.active {
   flex-wrap: wrap;
 }
 
+.ocr-review .filter-chips {
+  flex-wrap: nowrap;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.ocr-review .filter-chips .chip,
+.ocr-review .filter-chips .chip-sep {
+  flex-shrink: 0;
+}
+
+.review-list-footer,
+.review-list-footer .action-group {
+  flex-wrap: nowrap;
+}
+
+.review-list-footer .file-meta {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-list-footer .action-group {
+  flex-shrink: 0;
+}
+
+.review-list-footer .footer-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--sub-border-strong);
+  margin: 0 2px;
+}
+
+@media (max-width: 1160px) {
+  .ocr-review .filter-chips { gap: 4px; }
+  .ocr-review .filter-chips .chip { padding-inline: 8px; gap: 4px; }
+  .review-list-footer { padding-inline: 12px; gap: 8px; }
+  .review-list-footer .action-group { gap: 6px; }
+}
+
 /* State 3: Duplicate Timeline */
 .overlap-banner {
   display: flex;
