@@ -47,13 +47,20 @@ const TheaterPlayer = (() => {
     const vw = Number(videoWidth) || 0;
     const vh = Number(videoHeight) || 0;
     if (vw <= 0 || vh <= 0) return { left: 0, top: 0, width: sw, height: sh };
-    const vidAspect = vw / vh;
-    const stageAspect = sw / sh;
-    let rw = sw;
-    let rh = sh;
-    if (stageAspect > vidAspect + 0.01) rw = sh * vidAspect;
-    else if (stageAspect < vidAspect - 0.01) rh = sw / vidAspect;
+    const scale = Math.min(sw / vw, sh / vh);
+    const rw = vw * scale;
+    const rh = vh * scale;
     return { left: (sw - rw) * 0.5, top: (sh - rh) * 0.5, width: rw, height: rh };
+  };
+  const computeSignRect = (rect, sign) => {
+    const pct = (value) => Math.max(0, Math.min(100, Number(value) || 0));
+    const x = pct(sign.xPct), y = pct(sign.yPct);
+    return {
+      left: rect.left + rect.width * x / 100,
+      top: rect.top + rect.height * y / 100,
+      width: rect.width * Math.min(pct(sign.wPct), 100 - x) / 100,
+      height: rect.height * Math.min(pct(sign.hPct), 100 - y) / 100,
+    };
   };
   const computeScaledFontSize = (basePx, videoWidthPx, isExpanded = false) => {
     const base = clampFontSize(basePx);
@@ -1218,17 +1225,43 @@ const TheaterPlayer = (() => {
       if (resumeEl && !isStagedPaused) resumeEl.classList.add('hidden');
     };
 
-    const renderSubOverlay = (cue, activeSign) => {
-      const box = container.querySelector('#tpSubOverlay');
-      const signEl = container.querySelector('#tpSignPill');
-      if (signEl) {
-        if (activeSign?.translated || activeSign?.original) {
-          signEl.textContent = `[Bảng chữ OCR] ${activeSign.translated || activeSign.original}`;
-          signEl.classList.remove('hidden');
-        } else {
-          signEl.classList.add('hidden');
+    const renderSigns = (signs, video) => {
+      const layer = container.querySelector('#tpSignOverlay');
+      const stage = container.querySelector('#tpStage');
+      if (!layer || !stage) return;
+      const rect = computeRenderedVideoRect({ width: stage.clientWidth, height: stage.clientHeight }, video.videoWidth, video.videoHeight);
+      const visible = !container.classList.contains('tp-mini') && video.videoWidth && video.videoHeight ? signs : [];
+      const key = JSON.stringify([rect, visible]);
+      if (layer.dataset.renderKey === key) return;
+      layer.dataset.renderKey = key;
+      layer.replaceChildren();
+      visible.forEach((sign) => {
+        const bounds = computeSignRect(rect, sign);
+        if (!bounds.width || !bounds.height) return;
+        const el = document.createElement('div');
+        el.className = sign.solidPlate ? 'tp-sign has-solid-plate' : 'tp-sign';
+        const text = document.createElement('span');
+        text.textContent = sign.translated;
+        el.appendChild(text);
+        const bg = /^#[\da-f]{3}([\da-f]{3})?$/i.test(sign.bgHex || '') ? sign.bgHex : '#111827';
+        const fullBg = bg.length === 4 ? `#${[...bg.slice(1)].map((digit) => digit + digit).join('')}` : bg;
+        Object.assign(el.style, {
+          left: `${bounds.left}px`, top: `${bounds.top}px`, width: `${bounds.width}px`, height: `${bounds.height}px`,
+          color: /^#[\da-f]{3}([\da-f]{3})?$/i.test(sign.fgHex || '') ? sign.fgHex : '#ffffff',
+          backgroundColor: sign.solidPlate ? bg : `${fullBg}e6`,
+          fontFamily: sign.fontStyle === 'serif' ? 'serif' : 'sans-serif',
+        });
+        layer.appendChild(el);
+        let size = Math.max(8, Math.min(48, bounds.height * 0.65, rect.width / 35));
+        el.style.fontSize = `${size}px`;
+        while (size > 8 && (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth)) {
+          size = Math.max(8, size - 1);
+          el.style.fontSize = `${size}px`;
         }
-      }
+      });
+    };
+    const renderSubOverlay = (cue) => {
+      const box = container.querySelector('#tpSubOverlay');
       if (!box) return;
       if (!hasSubCues() || subMode === 'off' || !cue) {
         box.classList.add('hidden');
@@ -1338,8 +1371,9 @@ const TheaterPlayer = (() => {
       const cues = subBundle?.cues || [];
       const idx = findActiveCueIndex(cues, nowMs, activeCueIndex);
       const cue = idx >= 0 ? cues[idx] : null;
-      const activeSign = (subBundle?.signs || []).find((s) => s.reviewStatus !== 'pending' && s.reviewStatus !== 'rejected' && Boolean(s.translated) && nowMs >= s.startMs && nowMs <= s.endMs) || null;
-      renderSubOverlay(cue, activeSign);
+      const activeSigns = (subBundle?.signs || []).filter((s) => s.reviewStatus !== 'pending' && s.reviewStatus !== 'rejected' && Boolean(s.translated) && nowMs >= s.startMs && nowMs <= s.endMs);
+      renderSigns(activeSigns, v);
+      renderSubOverlay(cue);
       syncTransportUi(v);
 
       if (idx !== activeCueIndex) {
@@ -1628,6 +1662,7 @@ const TheaterPlayer = (() => {
             </div>
             <div class="tp-stage" id="tpStage">
               <video id="tpVideo" src="${escapeHtml(streamUrl)}" poster="${escapeHtml(thumbUrl)}" playsinline preload="metadata"></video>
+              <div id="tpSignOverlay" class="tp-sign-overlay" aria-hidden="true"></div>
               <div id="tpLoadingOverlay" class="tp-loading${isStagedPaused ? ' hidden' : ''}" role="status" aria-live="polite">
                 <div class="tp-loading-spinner" aria-hidden="true"></div>
                 <span id="tpLoadingText">${currentItem.localPath ? 'Đang nạp video…' : 'Đang kết nối Google Drive…'}</span>
@@ -1643,7 +1678,6 @@ const TheaterPlayer = (() => {
               <div id="tpSeekRipple" class="tp-seek-ripple" aria-live="polite"></div>
               <div class="tp-top-overlay">
                 <span class="tp-stage-series">${currentSeries ? `Playlist: ${escapeHtml(currentSeries.title)}` : escapeHtml(customQueueTitle || currentItem.channelFolder || 'Video đơn lẻ')}</span>
-                <span id="tpSignPill" class="tp-sign-pill hidden"></span>
               </div>
 
               <div id="tpResumeOverlay" class="tp-resume-card${isStagedPaused ? '' : ' hidden'}">
@@ -2901,6 +2935,7 @@ const TheaterPlayer = (() => {
     rememberedSpeed,
     clampFontSize,
     computeRenderedVideoRect,
+    computeSignRect,
     computeScaledFontSize,
   };
 })();

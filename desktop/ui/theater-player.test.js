@@ -218,7 +218,8 @@ function createMockDomEnv({ subResponse = null, prefs = {}, layoutMemory, onExpa
       closest() { return null; },
       getBoundingClientRect() { return { left: 100, width: 50, top: 0, height: 38 }; },
       focus() {},
-      appendChild(child) { child.parentNode = this; return child; },
+      replaceChildren(...children) { this.children = children; },
+      appendChild(child) { child.parentNode = this; (this.children ||= []).push(child); return child; },
       insertBefore(child) { child.parentNode = this; return child; },
       querySelector() { return null; },
     };
@@ -284,6 +285,7 @@ function createMockDomEnv({ subResponse = null, prefs = {}, layoutMemory, onExpa
     global.localStorage = { getItem: (key) => storage[key] ?? null, setItem: (key, value) => { storage[key] = value; } };
   }
   global.document = {
+    createElement() { return makeEl(); },
     addEventListener(type, fn) { handlers[type] = fn; },
     removeEventListener(type) { delete handlers[type]; },
     activeElement: null,
@@ -1074,5 +1076,59 @@ test('partial cue window follows playback outside its current 40 cues', async ()
     env.video.currentTime = 80;
     env.tick();
     assert.ok(env.getCueRows().some((row) => row.dataset.cueIdx === '80'));
+  } finally { env.cleanup(); }
+});
+
+test('sign coordinates respect letterboxing and clamp to the video', () => {
+  const sign = { xPct: 25, yPct: 25, wPct: 50, hPct: 50 };
+  const letterbox = TheaterPlayer.computeRenderedVideoRect({ width: 800, height: 600 }, 1920, 1080);
+  assert.deepEqual(TheaterPlayer.computeSignRect(letterbox, sign), { left: 200, top: 187.5, width: 400, height: 225 });
+  const pillarbox = TheaterPlayer.computeRenderedVideoRect({ width: 800, height: 600 }, 600, 800);
+  assert.deepEqual(TheaterPlayer.computeSignRect(pillarbox, sign), { left: 287.5, top: 150, width: 225, height: 300 });
+  assert.deepEqual(TheaterPlayer.computeSignRect(pillarbox, { xPct: 90, yPct: 95, wPct: 50, hPct: 50 }), { left: 580, top: 570, width: 45, height: 30 });
+});
+
+test('active signs render together, validate colors, and disappear in mini mode', async () => {
+  const base = { startMs: 0, endMs: 20000, xPct: 10, yPct: 20, wPct: 30, hPct: 20 };
+  const env = createMockDomEnv({ subResponse: { cues: [], signs: [
+    { ...base, translated: '<b>One</b>', fgHex: 'red;display:none', bgHex: '#abcdef', solidPlate: true, fontStyle: 'serif' },
+    { ...base, translated: 'Two', fgHex: '#123', bgHex: '#abc', solidPlate: false, fontStyle: 'unknown' },
+    { ...base, translated: 'Three', bgHex: 'red;display:none', fontStyle: 'sans' },
+    { ...base, translated: 'Pending', reviewStatus: 'pending' },
+    { ...base, translated: 'Rejected', reviewStatus: 'rejected' },
+    { ...base, translated: '' },
+  ] } });
+  try {
+    const createElement = global.document.createElement;
+    global.document.createElement = () => {
+      const element = createElement();
+      Object.defineProperties(element, {
+        clientHeight: { value: 20 },
+        clientWidth: { value: 100 },
+        scrollHeight: { get() { return this.style.fontFamily === 'serif' && parseFloat(this.style.fontSize) > 12 ? 40 : 20; } },
+        scrollWidth: { value: 100 },
+      });
+      return element;
+    };
+    await env.controller.openVideo({ videoId: 'signs' });
+    Object.assign(env.video, { videoWidth: 1920, videoHeight: 1080, paused: true });
+    Object.assign(env.getNode('#tpStage'), { clientWidth: 800, clientHeight: 600 });
+    env.tick();
+    const layer = env.getNode('#tpSignOverlay');
+    assert.deepEqual(layer.children.map((el) => el.children[0].textContent), ['<b>One</b>', 'Two', 'Three']);
+    assert.equal(layer.children[0].className, 'tp-sign has-solid-plate');
+    assert.equal(layer.children[1].className, 'tp-sign');
+    assert.equal(layer.children[0].style.color, '#ffffff');
+    assert.equal(layer.children[0].style.backgroundColor, '#abcdef');
+    assert.equal(layer.children[1].style.backgroundColor, '#aabbcce6');
+    assert.equal(layer.children[2].style.backgroundColor, '#111827e6');
+    assert.equal(layer.children[0].style.fontFamily, 'serif');
+    assert.ok(parseFloat(layer.children[0].style.fontSize) <= 12);
+    assert.equal(layer.children[1].style.fontFamily, 'sans-serif');
+    assert.equal(layer.children[2].style.fontFamily, 'sans-serif');
+    assert.equal(layer.children[0].style.top, '165px');
+    env.container.classList.add('tp-mini');
+    env.tick();
+    assert.equal(layer.children.length, 0);
   } finally { env.cleanup(); }
 });
