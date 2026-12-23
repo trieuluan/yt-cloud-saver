@@ -2001,6 +2001,7 @@ select:focus {
 }
 
 .inline-toggle input {
+  width: auto;
   margin: 0;
   accent-color: #2dd4bf;
 }
