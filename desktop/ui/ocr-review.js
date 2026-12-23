@@ -358,7 +358,7 @@ if (typeof document !== 'undefined') {
     return full.startsWith('00:') ? full.slice(3) : full;
   };
   const fmtCount = (n) => String(Math.max(0, Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
-  const escape = (val) => (typeof escapeHtml === 'function' ? escapeHtml(val) : String(val ?? ''));
+  const escape = (val) => (typeof escapeHtml === 'function' ? escapeHtml(val) : String(val ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char])));
 
   const evidenceUrl = (file) => {
     if (!evidenceCache.has(file)) {
@@ -806,7 +806,7 @@ if (typeof document !== 'undefined') {
           const isSelected = k === currentKey;
           const meta = cue.ocrReview?.suggestion?.evidence;
           const ev = OcrReview.evidenceStats(meta);
-          const prevCue = cat === 'duplicate' ? bundle.cues[item.index - 1] : null;
+          const prevCue = cat === 'duplicate' && !['merge', 'keep_first', 'keep_second'].includes(cue.ocrReview?.decision) ? bundle.cues[item.index - 1] : null;
           const imageCue = ev.images[0] ? cue : prevCue;
           const img = OcrReview.evidenceStats(imageCue?.ocrReview?.suggestion?.evidence).images[0];
           const thumbHtml = img
@@ -1036,8 +1036,15 @@ if (typeof document !== 'undefined') {
     const hasDiff = OcrReview.differs(cue);
     const st = staged[OcrReview.key(item)];
     const done = itemStatus(item) === 'decided';
+    const action = st?.action || ({ accepted: 'replace', kept: 'keep' }[cue.ocrReview?.decision] || cue.ocrReview?.decision);
+    const saved = done && !st;
+    const prior = saved ? [...(bundle.ocrReviewHistory || [])].reverse().find((entry) => entry.cueIndexAfter === item.index && entry.startMsAfter === cue.startMs && entry.originalAfter === cue.original && typeof entry.originalBefore === 'string') : null;
     const suggestionText = cue.ocrReview?.suggestion?.keep || '';
     const diff = hasDiff ? OcrReview.charDiffHtml(cue.original, suggestionText, escape) : null;
+    const referenceOriginal = saved ? prior?.originalBefore : cue.original;
+    const referenceTranslated = saved ? prior?.translatedBefore : cue.translated;
+    const referenceDiff = referenceOriginal != null && suggestionText ? OcrReview.charDiffHtml(referenceOriginal, suggestionText, escape) : null;
+    const referenceHtml = `<div class="ref-context-group">${referenceOriginal != null ? `<div class="text-box is-compact"><div class="box-label"><span>Text gốc trước khi sửa</span><span>OCR</span></div><div class="zh-line">${referenceDiff ? referenceDiff.beforeHtml : escape(referenceOriginal)}</div>${referenceTranslated ? `<div class="vi-line">${escape(referenceTranslated)}</div>` : ''}</div>` : ''}${cat === 'noise' || suggestionText ? `<div class="text-box is-compact"><div class="box-label"><span>${cat === 'noise' ? 'Đề xuất hệ thống' : 'Đề xuất sửa theo frame'} (${action === 'replace' ? 'đang áp dụng' : 'đã bỏ qua'})</span><span>${cat === 'noise' ? 'Nhiễu' : cat === 'trim' ? 'Giữ lại' : 'Khớp ảnh đáy'}</span></div><div class="zh-line">${cat === 'noise' ? 'Xoá cue khỏi file sub' : referenceDiff ? referenceDiff.afterHtml : escape(suggestionText)}</div>${cue.ocrReview?.suggestion?.reason ? `<div class="vi-line">${escape(cue.ocrReview.suggestion.reason)}</div>` : ''}</div>` : ''}</div>`;
 
     const [trimPrefix, trimKeep, trimSuffix] = OcrReview.originalParts(cue);
     const trimExtra = [trimPrefix, trimSuffix].filter(Boolean).join('…');
@@ -1062,7 +1069,7 @@ if (typeof document !== 'undefined') {
             <div class="zh-line"><span class="diff-del">${escape(cue.original)}</span></div>
             <div class="vi-line">${escape(cue.translated || '')}</div>
           </div>
-          <div class="text-box suggested">
+          <div class="text-box suggested is-noise-suggest">
             <div class="box-label"><strong>Đề xuất xử lý</strong><span>Nhiễu</span></div>
             <div class="zh-line" style="color:var(--sub-rose-tx);">Xoá cue khỏi file sub</div>
             <div class="vi-line">${escape(cue.ocrReview?.suggestion?.reason || 'Không thuộc lời thoại')}</div>
@@ -1109,7 +1116,7 @@ if (typeof document !== 'undefined') {
             ${badgeHtml(cue)}
             <span class="mono-time">${time(cue.startMs)} – ${time(cue.endMs)}</span>
           </div>
-          <span class="sub-badge ${done ? 'sub-badge-done' : 'sub-badge-pending'}">${done ? '✓ Đã sửa' : 'Chờ xử lý'}</span>
+          <span class="sub-badge ${done ? saved ? 'sub-badge-saved' : action === 'delete' ? 'sub-badge-noise' : 'sub-badge-done' : 'sub-badge-pending'}">${done ? (saved ? '✓ Đã lưu vào file' : `${action === 'delete' ? '✕' : '✓'} ${action === 'manual' ? 'Đã sửa tay' : action === 'delete' ? 'Đã chọn xoá' : action === 'keep' ? 'Đã giữ gốc' : 'Đã thay đề xuất'} · Chưa lưu`) : 'Chờ xử lý'}</span>
         </div>
 
         <div class="single-detail-grid">
@@ -1117,24 +1124,29 @@ if (typeof document !== 'undefined') {
             ${renderFrameCard(cue, false)}
           </div>
           <div class="detail-inspect-col">
-            ${compareHtml}
+            ${done ? `<div class="decided-result-card ${action === 'manual' ? 'is-manual' : action === 'delete' ? 'is-delete' : action === 'keep' ? 'is-keep' : ''}">
+              <div class="decided-title">${action === 'delete' ? '✕' : action === 'manual' ? '✎' : '✓'} Kết quả đã chọn${action === 'keep' ? ' (Giữ nguyên chữ gốc)' : ''}</div>
+              <div class="decided-zh" title="${escape(action === 'delete' ? 'Sẽ xoá cue này khỏi file sub' : st?.original || cue.original)}">${action === 'delete' ? 'Sẽ xoá cue này khỏi file sub' : escape(st?.original || cue.original)}</div>
+              <div class="decided-vi" title="${escape(action === 'delete' ? 'Cue này sẽ bị loại bỏ khi bấm Lưu file sub.' : st?.translated || cue.translated || '')}">${action === 'delete' ? 'Cue này sẽ bị loại bỏ khi bấm Lưu file sub.' : escape(st?.translated || cue.translated || '')}</div>
+            </div>${referenceHtml}` : compareHtml}
           </div>
         </div>
       </div>
 
       <div class="action-footer">
         <div class="action-group">
+          ${done ? `<button type="button" class="sub-btn sub-btn-primary" data-edit ${OcrReview.isProtected(cue) ? 'disabled' : ''}>✎ ${action === 'manual' || action === 'replace' ? 'Sửa tiếp' : 'Sửa tay'}</button>` : ''}
           ${cat === 'noise' || cat === 'trim'
             ? cat === 'trim'
-              ? `<button type="button" class="sub-btn sub-btn-primary" data-stage="replace">✓ Bỏ <code>${escape(shortTrimExtra)}</code></button>`
-              : `<button type="button" class="sub-btn sub-btn-primary" data-stage="delete">✓ Thay theo đề xuất</button>`
+              ? `<button type="button" class="sub-btn ${done ? '' : 'sub-btn-primary'}" data-stage="replace" ${action === 'replace' && done ? 'disabled' : ''}>✓ Bỏ <code>${escape(shortTrimExtra)}</code></button>`
+              : `<button type="button" class="sub-btn ${action === 'delete' && done ? '' : 'sub-btn-danger'}" data-stage="delete" ${action === 'delete' && done ? 'disabled' : ''}>${action === 'delete' && done ? '✓ Đã chọn xoá' : '✕ Xoá cue này'}</button>`
             : hasDiff
-              ? `<button type="button" class="sub-btn sub-btn-primary" data-stage="replace">✓ Thay theo đề xuất</button>`
+              ? `<button type="button" class="sub-btn ${done ? '' : 'sub-btn-primary'}" data-stage="replace" ${action === 'replace' && done ? 'disabled' : ''}>${action === 'replace' && done ? '✓ Đã thay theo đề xuất' : done ? 'Thay theo đề xuất' : '✓ Thay theo đề xuất'}</button>`
               : ''}
-          <button type="button" class="sub-btn" data-stage="keep">Giữ gốc</button>
-          <button type="button" class="sub-btn" data-edit ${OcrReview.isProtected(cue) ? 'disabled' : ''}>✎ Sửa tay</button>
+          <button type="button" class="sub-btn" data-stage="keep" ${done && action === 'keep' ? 'disabled' : ''}>${done && action === 'keep' ? '✓ Đang giữ gốc' : 'Giữ gốc'}</button>
+          ${done ? '' : `<button type="button" class="sub-btn" data-edit ${OcrReview.isProtected(cue) ? 'disabled' : ''}>✎ Sửa tay</button>`}
         </div>
-        <button type="button" class="sub-btn sub-btn-ghost" data-stage="deferred">Bỏ qua ›</button>
+        ${done ? '' : '<button type="button" class="sub-btn sub-btn-ghost" data-stage="deferred">Bỏ qua ›</button>'}
       </div>
     `;
   };
@@ -1142,9 +1154,25 @@ if (typeof document !== 'undefined') {
   const renderState3 = (items, item) => {
     const pos = items.findIndex((it) => OcrReview.key(it) === OcrReview.key(item));
     const cue = item.cue;
-    const prevCue = bundle.cues[item.index - 1] || cue;
+    const st = staged[OcrReview.key(item)];
+    const done = itemStatus(item) === 'decided';
+    const action = st?.action || cue.ocrReview?.decision;
+    const merged = ['merge', 'keep_first', 'keep_second'].includes(action);
+    const savedPair = ['merge', 'keep_first', 'keep_second'].includes(cue.ocrReview?.decision);
+    const prevCue = savedPair ? cue : bundle.cues[item.index - 1] || cue;
+    const retained = action === 'keep_first' ? prevCue : cue;
+    const retainedEdit = staged[`ocr:${item.index - 1}`];
+    const usesPreviousEdit = st && ['keep_first', 'merge'].includes(action) && ['manual', 'replace'].includes(retainedEdit?.action);
+    const resultOriginal = usesPreviousEdit ? retainedEdit.original : st?.original;
+    const resultTranslated = usesPreviousEdit ? retainedEdit.translated : st?.translated;
+    const targetCue = action === 'keep_first' || action === 'merge' && st?.keepIndex === item.index - 1 ? prevCue : cue;
     const idx1 = Math.max(1, item.index);
     const idx2 = item.index + 1;
+    if (savedPair) return `
+      ${renderDetailTopbar(`Mục ${pos + 1}/${items.length} · <span class="cue-id">#${pad3(idx2)}</span>`, bundle.title || fileName, '‹ Danh sách', `<button type="button" class="sub-btn sub-btn-sm" data-prev ${pos <= 0 || busy ? 'disabled' : ''}>‹ Trước</button><button type="button" class="sub-btn sub-btn-sm" data-next ${pos >= items.length - 1 || busy ? 'disabled' : ''}>Sau ›</button>`)}
+      <div class="detail-body"><div class="cue-meta-bar"><div class="cue-meta-left">${badgeHtml(cue)} <span class="mono-time">${time(cue.startMs)} – ${time(cue.endMs)}</span></div><span class="sub-badge sub-badge-done">${st ? '✓ Đã sửa tay · Chưa lưu' : '✓ Đã lưu vào file'}</span></div>
+      <div class="single-detail-grid"><div class="detail-stage-col">${renderFrameCard(cue, false)}</div><div class="detail-inspect-col"><div class="decided-result-card ${st?.action === 'manual' ? 'is-manual' : 'is-merge'}"><div class="decided-title">✓ Kết quả đã chọn</div><div class="decided-zh" title="${escape(st?.original || cue.original)}">${escape(st?.original || cue.original)}</div><div class="decided-vi" title="${escape(st?.translated || cue.translated || '')}">${escape(st?.translated || cue.translated || '')}</div></div></div></div></div>
+      <div class="action-footer"><div class="action-group"><button type="button" class="sub-btn sub-btn-primary" data-edit ${OcrReview.isProtected(cue) ? 'disabled' : ''}>✎ ${st?.action === 'manual' ? 'Sửa tiếp' : 'Sửa tay'}</button></div></div>`;
     const minStart = Math.min(prevCue.startMs, cue.startMs);
     const maxEnd = Math.max(prevCue.endMs, cue.endMs);
     const totalMs = Math.max(1, maxEnd - minStart);
@@ -1210,26 +1238,28 @@ if (typeof document !== 'undefined') {
             <div class="tl-seg-a" style="left:${leftA.toFixed(1)}%;width:${Math.min(100 - leftA, widthA).toFixed(1)}%;">#${pad3(idx1)} (${(durA / 1000).toFixed(2)}s)</div>
             <div class="tl-seg-b" style="left:${leftB.toFixed(1)}%;width:${Math.min(100 - leftB, widthB).toFixed(1)}%;">#${pad3(idx2)} (${(durB / 1000).toFixed(2)}s)</div>
           </div>
-          <span class="sub-badge sub-badge-pending">Chồng lấn ${(overlapMs / 1000).toFixed(2)}s · Tổng ${(totalMs / 1000).toFixed(2)}s</span>
+          <span class="sub-badge ${done ? 'sub-badge-done' : 'sub-badge-pending'}">${done ? (st ? `✓ ${action === 'manual' ? 'Đã sửa tay' : action === 'merge' ? 'Đã gộp 2 cue' : `Đã giữ #${pad3(action === 'keep_first' ? idx1 : idx2)}`} · Chưa lưu` : '✓ Đã lưu vào file') : `Chồng lấn ${(overlapMs / 1000).toFixed(2)}s · Tổng ${(totalMs / 1000).toFixed(2)}s`}</span>
         </div>
 
+        ${done ? `<div class="decided-result-card ${action === 'manual' ? 'is-manual' : 'is-merge'}"><div class="decided-title">✓ Kết quả đã chọn${merged ? ` · ${action === 'merge' ? 'Gộp 2 cue' : 'Giữ một cue'} (${time(st && action === 'merge' ? st.startMs : st ? retained.startMs : cue.startMs)} – ${time(st && action === 'merge' ? st.endMs : st ? retained.endMs : cue.endMs)})` : ''}</div><div class="decided-zh" title="${escape(resultOriginal || targetCue.original)}">${escape(resultOriginal || targetCue.original)}</div><div class="decided-vi" title="${escape(resultTranslated?.trim() ? resultTranslated : targetCue.translated || '')}">${escape(resultTranslated?.trim() ? resultTranslated : targetCue.translated || '')}</div>${merged && st && history.length ? '<div class="decided-subnote">Hoàn tác ở góc trên trả lại thao tác gần nhất trong phiên.</div>' : ''}</div>` : ''}
         <div class="duplicate-pair-grid">
           ${pairCues.map(renderDupCol).join('')}
         </div>
 
-        <div class="overlap-banner">
+        ${done ? '' : `<div class="overlap-banner">
           <span>Gợi ý: Gộp thành 1 cue <strong>${time(minStart)} – ${time(maxEnd)}</strong> giữ lời đầy đủ của <strong>#${pad3(recIdx)}</strong>.</span>
-        </div>
+        </div>`}
       </div>
 
       <div class="action-footer">
         <div class="action-group">
-          <button type="button" class="sub-btn sub-btn-amber" data-stage="merge">⊕ Gộp 2 cue</button>
-          <button type="button" class="sub-btn" data-stage="keep_first">Giữ #${pad3(idx1)}</button>
-          <button type="button" class="sub-btn" data-stage="keep_second">Giữ #${pad3(idx2)}</button>
-          <button type="button" class="sub-btn" data-edit>✎ Sửa tay</button>
+          ${done && !merged ? `<button type="button" class="sub-btn sub-btn-primary" data-edit ${OcrReview.isProtected(cue) ? 'disabled' : ''}>✎ Sửa tiếp</button>` : ''}
+          <button type="button" class="sub-btn ${done ? '' : 'sub-btn-amber'}" data-stage="merge" ${action === 'merge' || st?.action === 'manual' ? 'disabled' : ''} ${st?.action === 'manual' ? 'title="Hoàn tác sửa tay trước khi gộp"' : ''}>${action === 'merge' ? '✓ Đã gộp 2 cue' : '⊕ Gộp 2 cue'}</button>
+          <button type="button" class="sub-btn" data-stage="keep_first" ${action === 'keep_first' || st?.action === 'manual' ? 'disabled' : ''} ${st?.action === 'manual' ? 'title="Hoàn tác sửa tay trước khi chọn"' : ''}>${action === 'keep_first' ? '✓ Đang giữ' : 'Giữ'} #${pad3(idx1)}</button>
+          <button type="button" class="sub-btn" data-stage="keep_second" ${action === 'keep_second' || st?.action === 'manual' ? 'disabled' : ''} ${st?.action === 'manual' ? 'title="Hoàn tác sửa tay trước khi chọn"' : ''}>${action === 'keep_second' ? '✓ Đang giữ' : 'Giữ'} #${pad3(idx2)}</button>
+          ${!done ? `<button type="button" class="sub-btn" data-edit ${OcrReview.isProtected(cue) ? 'disabled' : ''}>✎ Sửa tay</button>` : ''}
         </div>
-        <button type="button" class="sub-btn sub-btn-ghost" data-stage="deferred">Bỏ qua ›</button>
+        ${done ? '' : '<button type="button" class="sub-btn sub-btn-ghost" data-stage="deferred">Bỏ qua ›</button>'}
       </div>
     `;
   };
@@ -1238,7 +1268,7 @@ if (typeof document !== 'undefined') {
     const pos = items.findIndex((it) => OcrReview.key(it) === OcrReview.key(item));
     const cue = item.cue;
     const st = staged[OcrReview.key(item)];
-    const currentOrig = st?.original ?? (OcrReview.differs(cue) ? cue.ocrReview.suggestion.keep : cue.original);
+    const currentOrig = st?.original ?? (itemStatus(item) === 'decided' ? cue.original : OcrReview.differs(cue) ? cue.ocrReview.suggestion.keep : cue.original);
     const currentVi = st?.translated ?? cue.translated ?? '';
     const diff = OcrReview.differs(cue) ? OcrReview.charDiffHtml(cue.original, cue.ocrReview.suggestion.keep, escape) : null;
     const charLen = [...currentOrig].length;
@@ -2661,6 +2691,27 @@ if (typeof document !== 'undefined') {
     if (button.dataset.stage) {
       const action = button.dataset.stage;
       const cue = item.cue;
+      const key = OcrReview.key(item);
+      const previous = staged[key];
+      const pairAction = ['merge', 'keep_first', 'keep_second'].includes(action);
+      if (pairAction && ['merge', 'keep_first', 'keep_second'].includes(cue.ocrReview?.decision)) return;
+      const previousCue = bundle.cues[item.index - 1];
+      const previousCueChange = staged[`ocr:${item.index - 1}`];
+      const chosen = pairAction && previousCue ? (action === 'keep_first' ? previousCue : action === 'keep_second' ? cue : cue.original.length >= previousCue.original.length ? cue : previousCue) : cue;
+      const priorEdit = action === 'merge' && ['manual', 'replace'].includes(previousCueChange?.action) ? previousCueChange : null;
+      const resultOriginal = priorEdit?.original?.trim() || chosen.original;
+      const resultTranslated = priorEdit?.translated?.trim() || chosen.translated;
+      const losing = previous?.action === 'manual' && ['delete', 'replace', 'keep'].includes(action)
+        ? { original: previous.original, translated: previous.translated }
+        : (!previous || ['keep', 'deferred'].includes(previous.action)) && cue.ocrReview?.decision === 'manual' && (['delete', 'replace'].includes(action) || (pairAction && (resultOriginal !== cue.original || resultTranslated !== cue.translated))) ? cue
+        : pairAction && previousCue?.ocrReview?.decision === 'manual' && (!previousCueChange || ['keep', 'deferred'].includes(previousCueChange.action)) && chosen !== previousCue && (chosen.original !== previousCue.original || chosen.translated !== previousCue.translated) ? previousCue : null;
+      if (losing && !(pairAction && previous?.action === 'manual')) {
+        const replacement = action === 'delete' ? 'Xoá cue khỏi file sub' : action === 'replace' ? cue.ocrReview.suggestion.keep : resultOriginal;
+        const replacementVi = action === 'delete' ? '' : action === 'replace' ? cue.translated : resultTranslated;
+        const losingIndex = losing === previousCue ? item.index : item.index + 1;
+        const choice = await reviewDialog(`Ghi đè bản sửa tay ở #${losingIndex}?`, `<div class="confirm-stat-row overwrite-row is-losing"><div class="confirm-stat-text"><span class="confirm-stat-label">Bản sửa tay hiện tại (sẽ mất)</span><span>${escape(losing.original)}</span><span class="confirm-stat-desc">${escape(losing.translated || '')}</span></div></div><div class="confirm-stat-row overwrite-row is-apply ${action === 'delete' ? 'is-danger' : ''}"><div class="confirm-stat-text"><span class="confirm-stat-label">Thay bằng${action === 'keep' ? ' (Giữ gốc)' : ''}</span><span>${escape(replacement)}</span><span class="confirm-stat-desc">${escape(replacementVi || '')}</span></div></div><div class="confirm-safety-note"><strong>Chưa ghi file:</strong> bấm Lưu file sub mới ghi xuống ổ đĩa. Hoàn tác được trước khi lưu.</div>`, `<button type="button" class="sub-btn" data-choice="cancel">Hủy</button><button type="button" class="sub-btn ${action === 'delete' ? 'sub-btn-danger' : 'sub-btn-primary'}" data-choice="confirm">${action === 'delete' ? '✕ Xoá cue này' : action === 'keep' ? 'Giữ gốc' : 'Xác nhận'}</button>`, true);
+        if (choice !== 'confirm' || busy || currentKey !== key || findItem(allItems(), key)?.cue !== cue || staged[key] !== previous || staged[`ocr:${item.index - 1}`] !== previousCueChange) return;
+      }
       if (action === 'replace') {
         stageAction(item, { action: 'replace', cueIndex: item.index, expectedStartMs: cue.startMs, expectedOriginal: cue.original, original: cue.ocrReview.suggestion.keep, translated: cue.translated });
       } else if (action === 'delete' && OcrReview.categoryOf(cue) === 'noise') {

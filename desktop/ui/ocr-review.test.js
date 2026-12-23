@@ -320,7 +320,7 @@ async function interactionCheck() {
     }
   };
   const window = {};
-  vm.runInNewContext(fs.readFileSync(require.resolve('./ocr-review.js'), 'utf8'), { window, document, invoke, SubtitleStatus: require('./subtitle-status.js'), escapeHtml: (value) => String(value), console });
+  vm.runInNewContext(fs.readFileSync(require.resolve('./ocr-review.js'), 'utf8'), { window, document, invoke, SubtitleStatus: require('./subtitle-status.js'), console });
 
   deferLoad = true;
   const loading = window.openOcrReview('fixture.json');
@@ -1109,5 +1109,152 @@ async function interactionCheck() {
   await click({}, ['data-commit-save']);
   assert.equal(committed.length, 0);
   assert.equal(cleanupRequested, true);
+
+  fixture.cues = [{ original: 'gốc', translated: 'dịch gốc', startMs: 0, endMs: 1000, ocrReview: { suggestion: { kind: 'uncertain', locked: false, keep: 'đề xuất' } } }];
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  await click({}, ['data-edit']);
+  listeners.submit[0]({ target: { matches: () => true, elements: { text: { value: 'sửa tay' }, translated: { value: 'dịch tay' } } }, preventDefault() {} });
+  await click({}, ['data-go-list']);
+  await click({ openItem: 'ocr:0' });
+  assert.match(panel.innerHTML, /Kết quả đã chọn[\s\S]*sửa tay[\s\S]*dịch tay/);
+  assert.doesNotMatch(panel.innerHTML, /data-stage="deferred"/);
+  dialogChoice = 'cancel';
+  await click({ stage: 'keep' });
+  assert.match(lastDialog.innerHTML, /sửa tay[\s\S]*gốc[\s\S]*dịch gốc/);
+  assert.match(panel.innerHTML, /Kết quả đã chọn[\s\S]*sửa tay/);
+  dialogChoice = 'confirm';
+  await click({ stage: 'keep' });
+  await click({}, ['data-go-list']);
+  await click({ openItem: 'ocr:0' });
+  assert.match(panel.innerHTML, /Kết quả đã chọn[\s\S]*gốc/);
+  await click({}, ['data-edit']);
+  assert.match(panel.innerHTML, /<textarea[^>]*>gốc<\/textarea>/);
+
+  dialogChoice = 'discard';
+  fixture.cues = [{ original: 'noise', translated: 'bản gốc', startMs: 0, endMs: 1000, ocrReview: { suggestion: { kind: 'noise', locked: false } } }];
+  await window.openOcrReview('fixture.json');
+  dialogChoice = 'cancel';
+  await click({ openItem: 'ocr:0' });
+  assert.match(panel.innerHTML, /Xoá cue này/);
+  await click({ stage: 'deferred' });
+  await click({}, ['data-go-list']);
+  await click({ openItem: 'ocr:0' });
+  assert.match(panel.innerHTML, /data-stage="deferred"/);
+  assert.doesNotMatch(panel.innerHTML, /Kết quả đã chọn/);
+  await click({}, ['data-edit']);
+  listeners.submit[0]({ target: { matches: () => true, elements: { text: { value: 'chữ tay' }, translated: { value: 'dịch tay' } } }, preventDefault() {} });
+  await click({}, ['data-go-list']);
+  await click({ openItem: 'ocr:0' });
+  await click({ stage: 'delete' });
+  assert.match(lastDialog.innerHTML, /chữ tay[\s\S]*Xoá cue/);
+  assert.match(panel.innerHTML, /Kết quả đã chọn[\s\S]*chữ tay/);
+  dialogChoice = 'confirm';
+  await click({ stage: 'delete' });
+  await click({}, ['data-go-list']);
+  await click({ openItem: 'ocr:0' });
+  assert.match(panel.innerHTML, /Sẽ xoá cue này/);
+  await click({}, ['data-edit']);
+  assert.match(panel.innerHTML, /<textarea[^>]*>noise<\/textarea>/);
+
+  const openFixture = async (cues, extra = {}) => {
+    fixture.cues = cues;
+    Object.assign(fixture, extra);
+    dialogChoice = 'discard';
+    await window.openOcrReview('fixture.json');
+    dialogChoice = 'cancel';
+    await click({ openItem: `ocr:${cues.length - 1}` });
+  };
+  const first = { original: 'first longer', translated: 'dịch đầu', startMs: 100, endMs: 1000 };
+  const second = { original: 'second', translated: 'dịch sau', startMs: 900, endMs: 2000, ocrReview: { suggestion: { kind: 'duplicate' } } };
+  await openFixture([first, second]);
+  assert.ok(panel.innerHTML.indexOf('data-stage="merge"') < panel.innerHTML.indexOf('data-edit'));
+  await click({ stage: 'keep_first' });
+  await click({}, ['data-go-list']);
+  await click({ openItem: 'ocr:1' });
+  assert.match(panel.innerHTML, /Kết quả đã chọn[\s\S]*first longer[\s\S]*dịch đầu/);
+  assert.match(panel.innerHTML, /Đã giữ #001 · Chưa lưu/);
+  assert.match(panel.innerHTML, /✓ Đang giữ #001/);
+
+  for (const decision of ['merge', 'keep_first', 'keep_second']) {
+    await openFixture([{ original: 'không liên quan', startMs: 0, endMs: 99 }, { ...second, ocrReview: { ...second.ocrReview, decision } }]);
+    assert.doesNotMatch(panel.innerHTML, /không liên quan|data-stage="(?:merge|keep_first|keep_second)"/);
+    assert.match(panel.innerHTML, /Đã lưu vào file[\s\S]*Kết quả đã chọn[\s\S]*second/);
+    await click({}, ['data-edit']);
+    assert.match(panel.innerHTML, /<textarea[^>]*>second<\/textarea>/);
+  }
+
+  await openFixture([first, second]);
+  await click({ stage: 'merge' });
+  await click({}, ['data-go-list']);
+  await click({ openItem: 'ocr:1' });
+  assert.match(panel.innerHTML, /Đã gộp 2 cue · Chưa lưu/);
+  assert.match(panel.innerHTML, /00:00:00\.100 – 00:00:02\.000[\s\S]*first longer[\s\S]*dịch đầu/);
+  assert.match(panel.innerHTML, /✓ Đã gộp 2 cue/);
+
+  await openFixture([first, second]);
+  await click({}, ['data-edit']);
+  listeners.submit[0]({ target: { matches: () => true, elements: { text: { value: 'thủ công' }, translated: { value: 'dịch tay' } } }, preventDefault() {} });
+  await click({}, ['data-go-list']);
+  await click({ openItem: 'ocr:1' });
+  assert.match(panel.innerHTML, /Đã sửa tay · Chưa lưu/);
+  assert.match(panel.innerHTML, /data-edit[^>]*>✎ Sửa tiếp/);
+  for (const action of ['merge', 'keep_first', 'keep_second']) assert.match(panel.innerHTML, new RegExp(`data-stage="${action}"[^>]*disabled[^>]*title=`));
+
+  const savedManual = { original: 'đã lưu <&', translated: 'dịch', startMs: 100, endMs: 1000, ocrReview: { decision: 'manual', suggestion: { kind: 'noise' } } };
+  await openFixture([savedManual], { ocrReviewHistory: [{ cueIndexAfter: 0, startMsAfter: 55, originalAfter: 'khác', originalBefore: 'sai cue' }] });
+  assert.doesNotMatch(panel.innerHTML, /sai cue|Text gốc trước khi sửa/);
+  assert.match(panel.innerHTML, /đã lưu &lt;&amp;/);
+  const oldDialog = lastDialog;
+  await click({ stage: 'keep' });
+  assert.equal(lastDialog, oldDialog);
+  await click({}, ['data-go-list']);
+  await click({ openItem: 'ocr:0' });
+  for (const cancellation of ['escape', 'backdrop']) {
+    dialogChoice = null;
+    const pendingDialog = click({ stage: 'delete' });
+    assert.match(lastDialog.innerHTML, /đã lưu &lt;&amp;/);
+    if (cancellation === 'escape') lastDialog.close(); else lastDialog.backdrop();
+    await pendingDialog;
+    assert.match(panel.innerHTML, /đã lưu &lt;&amp;/);
+  }
+  dialogChoice = 'confirm';
+  await click({ stage: 'delete' });
+  delete fixture.ocrReviewHistory;
+
+  const mismatch = { original: 'gốc', translated: 'dịch', startMs: 100, endMs: 1000, ocrReview: { suggestion: { kind: 'uncertain', locked: false, keep: 'mới' } } };
+  await openFixture([mismatch]);
+  await click({ stage: 'replace' });
+  await click({}, ['data-go-list']);
+  await click({ openItem: 'ocr:0' });
+  const beforeKeepDialog = lastDialog;
+  await click({ stage: 'keep' });
+  assert.equal(lastDialog, beforeKeepDialog);
+
+  await openFixture([{ ...mismatch, ocrReview: { ...mismatch.ocrReview, decision: 'manual' } }]);
+  await click({ stage: 'keep' });
+  await click({}, ['data-go-list']);
+  await click({ openItem: 'ocr:0' });
+  dialogChoice = 'cancel';
+  await click({ stage: 'replace' });
+  assert.match(lastDialog.innerHTML, /gốc[\s\S]*mới[\s\S]*dịch/);
+  assert.match(panel.innerHTML, /Đã giữ gốc/);
+
+  await openFixture([{ ...first, ocrReview: { decision: 'manual', suggestion: { kind: 'uncertain', keep: 'x' } } }, { ...second, original: 'second much longer than first' }]);
+  dialogChoice = 'cancel';
+  await click({ stage: 'merge' });
+  assert.match(lastDialog.innerHTML, /Ghi đè bản sửa tay ở #1\?/);
+  assert.match(lastDialog.innerHTML, /first longer[\s\S]*second much longer than first[\s\S]*dịch sau/);
+
+  await openFixture([{ ...mismatch, ocrReview: { ...mismatch.ocrReview, decision: 'manual' } }], { ocrReviewHistory: [{ cueIndexAfter: 0, startMsAfter: 100, originalAfter: 'gốc', originalBefore: 'lịch sử đúng', translatedBefore: 'dịch cũ' }] });
+  assert.match(panel.innerHTML, /Text gốc trước khi sửa[\s\S]*lịch sử đúng[\s\S]*dịch cũ/);
+  delete fixture.ocrReviewHistory;
+
+  await openFixture([{ ...cue, startMs: 0, endMs: 1000, translated: 'dịch trim' }]);
+  await click({ stage: 'replace' });
+  await click({}, ['data-go-list']);
+  await click({ openItem: 'ocr:0' });
+  assert.match(panel.innerHTML, /Kết quả đã chọn[\s\S]*这是对话内容[\s\S]*dịch trim/);
+  assert.match(panel.innerHTML, /✓ Bỏ <code>/);
 }
 interactionCheck().catch((error) => { console.error(error); process.exitCode = 1; });
