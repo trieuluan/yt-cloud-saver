@@ -56,7 +56,7 @@ fn qa_isolated() -> bool {
 fn qa_command_allowed(cmd: &str) -> bool {
     matches!(cmd,
         "get_dashboard_state" | "get_library_meta" | "get_ocr_review" |
-        "get_queue_decisions" | "get_queue_snapshot" | "get_ocr_evidence_image" |
+        "get_queue_decisions" | "get_queue_snapshot" | "get_ocr_evidence_image" | "recover_ocr_frame" |
         "list_subtitle_backups" | "get_backup_storage_stats" | "check_local_downloads" | "get_cloud_library" |
         "download_cloud_video" | "cancel_cloud_download" | "retranslate_subtitle_cache" |
         "get_translation_job_detail" | "export_subtitle_srt")
@@ -95,6 +95,38 @@ fn qa_isolation_is_disabled_in_release() {
 #[cfg(all(test, debug_assertions))]
 mod qa_isolation_tests {
     use super::*;
+    #[test]
+    fn local_frame_source_stays_local_and_respects_qa_root() {
+        let root = std::env::temp_dir().join(format!("ytcs-frame-source-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("downloads")).unwrap();
+        let video = root.join("downloads/video.mp4");
+        std::fs::write(&video, b"fixture").unwrap();
+        assert_eq!(local_frame_video_path(None, &root.join("downloads"), Some("remote:video.mp4"), Some(&root)), Some(video.clone()));
+        assert_eq!(local_frame_video_path(Some(video.to_str().unwrap()), &root.join("downloads"), None, Some(&root)), Some(video));
+        assert!(local_frame_video_path(None, &root.join("downloads"), Some("remote:missing.mp4"), Some(&root)).is_none());
+        let outside = root.with_extension("outside");
+        std::fs::write(&outside, b"fixture").unwrap();
+        assert!(local_frame_video_path(outside.to_str(), &root.join("downloads"), None, Some(&root)).is_none());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn local_frame_source_handles_symlinked_qa_root_without_escape() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("ytcs-frame-link-{}", uuid::Uuid::new_v4()));
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("downloads")).unwrap();
+        let video = root.join("downloads/video.mp4");
+        std::fs::write(&video, b"fixture").unwrap();
+        let alias = base.join("alias");
+        symlink(&root, &alias).unwrap();
+        let aliased_video = alias.join("downloads/video.mp4");
+        assert_eq!(local_frame_video_path(aliased_video.to_str(), &alias.join("downloads"), None, Some(&alias)), Some(aliased_video));
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("video.mp4"), b"fixture").unwrap();
+        symlink(&outside, root.join("escape")).unwrap();
+        assert!(local_frame_video_path(alias.join("escape/video.mp4").to_str(), &alias.join("downloads"), None, Some(&alias)).is_none());
+    }
     #[test]
     fn qa_allowlist_blocks_other_commands() {
         for command in ["download_cloud_video", "cancel_cloud_download", "retranslate_subtitle_cache", "export_subtitle_srt"] {
@@ -969,6 +1001,40 @@ async fn get_ocr_evidence_image(
 }
 
 #[tauri::command]
+async fn recover_ocr_frame(
+    state: State<'_, AppState>, file_name: String, video_id: String, source: String, index: usize,
+) -> Result<String, String> {
+    let at_ms = translate::ocr_frame_time(&state.data_dir, &file_name, &video_id, &source, index)?;
+    let meta = state.library_meta.snapshot().await;
+    let local = meta.videos.get(&video_id).and_then(|entry| entry.local_source_path.as_deref());
+    let downloads = if qa_isolated() { qa_downloads_dir(&state.data_dir)? } else {
+        download::resolve_dest_dir(None, &load_config(&state.data_dir).download_dir)
+    };
+    let qa_root = qa_isolated().then_some(state.data_dir.as_path());
+    let mut path = local_frame_video_path(local, &downloads, None, qa_root);
+    if path.is_none() {
+        for job in state.jobs.list().await.into_iter().filter(|job| job.video_id.as_deref() == Some(&video_id)) {
+            path = local_frame_video_path(job.local_source_path.as_deref(), &downloads, None, qa_root);
+            if path.is_some() { break; }
+        }
+    }
+    if path.is_none() {
+        let saved = state.jobs.get_saved_file(&video_id).await;
+        path = local_frame_video_path(None, &downloads, saved.as_ref().map(|file| file.remote_path.as_str()), qa_root);
+    }
+    let path = path.ok_or("Không tìm thấy video gốc trên máy; không tự tải video")?;
+    let ffmpeg = tools::find_binary("ffmpeg", &state.bin_dir).ok_or("Không tìm thấy ffmpeg trên máy")?;
+    ocr::evidence::recover_frame(&ffmpeg, &path, at_ms).await
+}
+
+fn local_frame_video_path(local: Option<&str>, downloads: &std::path::Path, remote: Option<&str>, qa_root: Option<&std::path::Path>) -> Option<PathBuf> {
+    let valid = |path: &PathBuf| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+        && qa_root.is_none_or(|root| root.canonicalize().is_ok_and(|root| path.canonicalize().is_ok_and(|resolved| resolved.starts_with(root))));
+    local.map(PathBuf::from).filter(&valid).or_else(|| remote.and_then(download::local_file_name)
+        .map(|name| downloads.join(name)).filter(valid))
+}
+
+#[tauri::command]
 async fn set_ocr_review_decision(
     state: State<'_, AppState>, file_name: String, cue_index: usize, expected_start_ms: u64,
     expected_original: String, expected_token: String, decision: Option<translate::OcrDecision>,
@@ -999,9 +1065,16 @@ async fn commit_ocr_review_changes(
     file_name: String,
     expected_token: String,
     changes: Vec<translate::StagedOcrChange>,
+    cleanup_evidence: Option<bool>,
 ) -> Result<translate::CommitOcrReviewResult, String> {
     let max = load_config(&state.data_dir).max_subtitle_backups;
-    translate::commit_ocr_review_changes(&state.data_dir, &file_name, &expected_token, changes, max)
+    let result = translate::commit_ocr_review_changes(&state.data_dir, &file_name, &expected_token, changes, max)?;
+    if cleanup_evidence == Some(true) {
+        if let Err(error) = state.jobs.cleanup_reviewed_evidence_if_idle(&file_name).await {
+            eprintln!("Không thể dọn ảnh OCR: {error}");
+        }
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1588,6 +1661,7 @@ pub fn run() {
             get_queue_snapshot,
             set_queue_decision,
             get_ocr_evidence_image,
+            recover_ocr_frame,
             set_ocr_review_decision,
             apply_ocr_text,
             delete_subtitle_cache,

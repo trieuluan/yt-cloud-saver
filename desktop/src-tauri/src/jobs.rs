@@ -3532,6 +3532,20 @@ impl JobManager {
             .collect()
     }
 
+    pub(crate) async fn cleanup_reviewed_evidence_if_idle(&self, file_name: &str) -> Result<bool, String> {
+        let bundle = crate::translate::get_cached_ocr_review(&self.data_dir, file_name)?;
+        let state = self.inner.lock().await;
+        let jobs: Vec<_> = state.jobs.iter().filter(|job| job.video_id.as_deref() == Some(&bundle.video_id)
+            || (job.video_id.is_none() && extract_youtube_video_id(&job.url).as_deref() == Some(&bundle.video_id))).collect();
+        if jobs.iter().any(|job| is_active(&job.status) || state.running_jobs.contains(&job.id))
+            || jobs.iter().max_by_key(|job| &job.updated_at).is_some_and(|job| matches!(job.status.as_str(), "error" | "cancelled")) {
+            return Ok(false);
+        }
+        let in_flight = self.in_flight_translations.lock().map_err(|error| error.to_string())?;
+        if in_flight.keys().any(|key| key.starts_with(&format!("{}::", bundle.video_id))) { return Ok(false); }
+        crate::translate::cleanup_reviewed_evidence(&self.data_dir, file_name, &bundle.video_id)
+    }
+
     pub fn new(data_dir: PathBuf, bin_dir: PathBuf) -> Arc<Self> {
         let jobs = Self::load_history(&data_dir);
         let cache = Self::load_saved_cache(&data_dir);
@@ -5922,6 +5936,64 @@ mod library_tests {
             upload_to_cloud: true,
             remux_to_mp4: false,
         }
+    }
+
+    #[tokio::test]
+    async fn evidence_cleanup_waits_for_running_failed_and_stopped_jobs() {
+        let dir = std::env::temp_dir().join(format!("ytcs-ocr-job-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("subtitles")).unwrap();
+        fs::write(dir.join("subtitles/abc_vi.json"), br#"{"videoId":"abc","targetLang":"vi","source":"hardsub-ocr","cues":[]}"#).unwrap();
+        let root = crate::ocr::evidence::evidence_root(&dir, "abc");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("frame.jpg"), b"fixture").unwrap();
+        let manager = JobManager::new(dir.clone(), dir.clone());
+        let mut fixture = job("abc", "fixture");
+        for status in ["queued", "error", "cancelled"] {
+            fixture.status = status.into();
+            manager.inner.lock().await.jobs = vec![fixture.clone()];
+            assert!(!manager.cleanup_reviewed_evidence_if_idle("abc_vi.json").await.unwrap());
+            assert!(root.exists());
+        }
+        fixture.status = "done".into();
+        manager.inner.lock().await.jobs = vec![fixture.clone()];
+        manager.inner.lock().await.running_jobs.insert(fixture.id.clone());
+        assert!(!manager.cleanup_reviewed_evidence_if_idle("abc_vi.json").await.unwrap());
+        manager.inner.lock().await.running_jobs.remove(&fixture.id);
+        let (events_tx, _) = tokio::sync::broadcast::channel(1);
+        let (_, outcome_rx) = tokio::sync::watch::channel(None);
+        manager.in_flight_translations.lock().unwrap().insert("abc::vi".into(), InFlightTranslation {
+            events_tx, outcome_rx, subscribers: 1, cancel_tx: None, run_id: None,
+        });
+        assert!(!manager.cleanup_reviewed_evidence_if_idle("abc_vi.json").await.unwrap());
+        manager.in_flight_translations.lock().unwrap().remove("abc::vi");
+        assert!(manager.cleanup_reviewed_evidence_if_idle("abc_vi.json").await.unwrap());
+        assert!(!root.exists());
+    }
+
+    #[tokio::test]
+    async fn manual_review_save_cleans_only_after_cues_and_signs_resolved() {
+        let dir = std::env::temp_dir().join(format!("ytcs-ocr-save-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("subtitles")).unwrap();
+        let path = dir.join("subtitles/abc_vi.json");
+        let document = serde_json::json!({"videoId":"abc","targetLang":"vi","source":"hardsub-ocr",
+            "cues":[{"startMs":0,"endMs":1000,"original":"text!","translated":"x",
+                "ocrReview":{"suggestion":{"kind":"trim","keep":"text","locked":false,"stableFrames":2,"reason":"noise"}}}],
+            "signs":[{"startMs":1000,"endMs":2000,"original":"sign","translated":"","xPct":0,"yPct":0,"wPct":10,"hPct":10,"fgHex":"#fff","bgHex":"#000","solidPlate":true,"fontStyle":"normal","reviewStatus":"pending"}]});
+        let raw = serde_json::to_vec(&document).unwrap();
+        fs::write(&path, &raw).unwrap();
+        let root = crate::ocr::evidence::evidence_root(&dir, "abc");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("frame.jpg"), b"fixture").unwrap();
+        let manager = JobManager::new(dir.clone(), dir.clone());
+        let first: crate::translate::StagedOcrChange = serde_json::from_value(serde_json::json!({"action":"keep","cueIndex":0,"expectedStartMs":0,"expectedOriginal":"text!"})).unwrap();
+        let saved = crate::translate::commit_ocr_review_changes(&dir, "abc_vi.json", &crate::translate::cache_token(&raw), vec![first], 2).unwrap();
+        assert!(!manager.cleanup_reviewed_evidence_if_idle("abc_vi.json").await.unwrap());
+        assert!(root.exists());
+        let second: crate::translate::StagedOcrChange = serde_json::from_value(serde_json::json!({"action":"reject_sign","cueIndex":0,"expectedStartMs":1000,"expectedOriginal":"sign"})).unwrap();
+        crate::translate::commit_ocr_review_changes(&dir, "abc_vi.json", &saved.token, vec![second], 2).unwrap();
+        assert!(root.exists());
+        assert!(manager.cleanup_reviewed_evidence_if_idle("abc_vi.json").await.unwrap());
+        assert!(!root.exists());
     }
 
     fn sub(video_id: &str, title: &str) -> SubtitleSummary {

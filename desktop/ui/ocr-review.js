@@ -479,6 +479,29 @@ if (typeof document !== 'undefined') {
           if (img.isConnected) img.style.display = 'none';
         });
     }
+    for (const img of panel.querySelectorAll('[data-frame-source]')) {
+      const source = img.dataset.frameSource;
+      const index = Number(img.dataset.frameIndex);
+      const cacheKey = `frame:${source}:${index}`;
+      const recover = () => {
+        if (!evidenceCache.has(cacheKey)) {
+          evidenceCache.set(cacheKey, invoke('recover_ocr_frame', { fileName, videoId: bundle.videoId, source, index }).catch((error) => {
+            evidenceCache.delete(cacheKey);
+            throw error;
+          }));
+        }
+        return evidenceCache.get(cacheKey);
+      };
+      const image = img.dataset.frameFile ? evidenceUrl(img.dataset.frameFile).catch(recover) : recover();
+      image.then((url) => {
+        if (img.isConnected) { img.src = url; img.parentElement.querySelector('[data-frame-status]')?.remove(); }
+      }).catch((error) => {
+        if (!img.isConnected) return;
+        img.style.display = 'none';
+        const status = img.parentElement.querySelector('[data-frame-status]');
+        if (status) status.textContent = String(error?.message || error || 'Không thể trích frame');
+      });
+    }
   };
 
   const renderFrameCard = (cue, compact = false) => {
@@ -486,22 +509,23 @@ if (typeof document !== 'undefined') {
     const stats = OcrReview.evidenceStats(metadata);
     const img = stats.images[0];
     const diff = OcrReview.differs(cue) ? OcrReview.charDiffHtml(cue.original, cue.ocrReview.suggestion.keep, escape) : null;
-    const atMs = img ? Number(img.atMs) || cue.startMs : cue.startMs;
+    const atMs = img ? Number(img.atMs) || cue.startMs : Math.round((Number(cue.startMs) + Number(cue.endMs)) / 2);
     const secLabel = shortTime(atMs).replace(/\.\d+$/, '');
     const hardsubText = OcrReview.differs(cue) ? cue.ocrReview.suggestion.keep : cue.original;
     return `
       <div class="frame-card">
         <div class="frame-viewport${compact ? ' compact' : ''}">
-          ${img ? `<img data-evidence="${escape(img.file)}" alt="Frame OCR">` : ''}
+          <img data-frame-source="ocr" data-frame-index="${bundle.cues.indexOf(cue)}" data-frame-file="${escape(img?.file || '')}" alt="Frame OCR">
+          <span class="frame-chip" data-frame-status role="status">Đang tìm frame trên máy…</span>
           <div class="frame-osd">
             <span class="frame-chip">Frame @ ${time(atMs)}</span>
-            ${img ? `<button type="button" class="frame-chip" data-zoom="${escape(img.file)}" data-at="${atMs}">⤢ Phóng lớn</button>` : '<span class="frame-chip">Không có ảnh</span>'}
+            ${img ? `<button type="button" class="frame-chip" data-zoom="${escape(img.file)}" data-at="${atMs}">⤢ Phóng lớn</button>` : ''}
           </div>
           <div class="hardsub-box">${escape(hardsubText)}</div>
         </div>
         ${compact ? '' : `
           <div class="frame-caption-bar">
-            <span>${img ? `Ảnh frame trích từ video gốc tại giây ${secLabel}` : 'Không có ảnh frame trích xuất; đối chiếu text gốc'}</span>
+            <span>${img ? `Ảnh frame trích từ video gốc tại giây ${secLabel}` : 'Frame từ video gốc trên máy'}</span>
             <span>${diff ? `Khác ${diff.changedChars} ký tự so với OCR` : 'Kiểm tra thủ công'}</span>
           </div>
         `}
@@ -747,7 +771,8 @@ if (typeof document !== 'undefined') {
 
         <div class="frame-card">
           <div class="frame-viewport" style="height:220px;padding:0;display:block;">
-            ${s.evidenceFile ? `<img data-evidence="${escape(s.evidenceFile)}" alt="Frame Chữ cảnh" style="object-fit:contain;background:#0e1014;">` : ''}
+            <img data-frame-source="sign" data-frame-index="${item.index}" data-frame-file="${escape(s.evidenceFile || '')}" alt="Frame Chữ cảnh" style="object-fit:contain;background:#0e1014;">
+            <span class="frame-chip" data-frame-status role="status">Đang tìm frame trên máy…</span>
             <div class="frame-osd">
               <span class="frame-chip">Frame @ ${time(Math.round((s.startMs + s.endMs) / 2))} · (${Number(s.xPct || 0).toFixed(1)}%, ${Number(s.yPct || 0).toFixed(1)}%)</span>
               <button type="button" class="frame-chip${signOverlayPreview ? ' active' : ''}" data-toggle-sign-sim>${signOverlayPreview ? '👁 Đang xem thẻ dịch đè thử' : '👁 Xem thử thẻ dịch đè lên khung'}</button>
@@ -757,7 +782,7 @@ if (typeof document !== 'undefined') {
               : `<div class="sign-bbox-live" style="left:${Number(s.xPct || 10).toFixed(1)}%;top:${Number(s.yPct || 10).toFixed(1)}%;width:${Number(s.wPct || 15).toFixed(1)}%;height:${Number(s.hPct || 8).toFixed(1)}%;"><span class="sign-bbox-label">#S${pad3(item.index + 1)} · conf ${Number(s.confidence || 0).toFixed(2)}</span></div>`}
           </div>
           <div class="frame-caption-bar">
-            <span>${s.evidenceFile ? 'Ảnh bằng chứng lưu kèm ứng viên chữ cảnh' : 'Không có ảnh khung hình trích xuất'}</span>
+            <span>${s.evidenceFile ? 'Ảnh bằng chứng lưu kèm ứng viên chữ cảnh' : 'Frame từ video gốc trên máy'}</span>
             <span>Không đụng luồng cue hardsub đáy</span>
           </div>
         </div>
@@ -925,8 +950,7 @@ if (typeof document !== 'undefined') {
     const recIsSecond = cue.original.length >= prevCue.original.length;
     const recIdx = recIsSecond ? idx2 : idx1;
     const diff = OcrReview.charDiffHtml(prevCue.original, cue.original, escape);
-    const frameCues = [[prevCue, idx1], [cue, idx2]].filter(([frameCue], index) =>
-      (index || prevCue !== cue) && OcrReview.evidenceStats(frameCue.ocrReview?.suggestion?.evidence).images[0]);
+    const frameCues = [[prevCue, idx1], [cue, idx2]].filter((_, index) => index || prevCue !== cue);
 
     return `
       <div class="app-topbar">
@@ -1339,7 +1363,9 @@ if (typeof document !== 'undefined') {
           <div class="empty-desc">
             ${stats.pending > 0
               ? `Còn <strong>${fmtCount(stats.pending)} mục</strong> có đề xuất sửa đang chờ trong danh sách. Chọn ít nhất 1 mục trước khi ghi vào file sub.`
-              : 'Hãy duyệt và chọn ít nhất 1 mục thay đổi trước khi ghi vào file sub.'}
+              : allSigns().some((item) => signStatusOf(item) === 'pending')
+                ? 'Còn chữ cảnh chờ duyệt trong danh sách.'
+                : 'Không có thay đổi mới. Bấm Ghi vào file sub để hoàn tất.'}
           </div>
           <button type="button" class="sub-btn sub-btn-primary" data-go-list${isSaving ? ' disabled' : ''}>${stats.pending > 0 ? `‹ Quay lại duyệt (${fmtCount(stats.pending)} mục chờ)` : '‹ Quay lại danh sách'}</button>
         </div>
@@ -1376,7 +1402,7 @@ if (typeof document !== 'undefined') {
     } else if (isError) {
       primaryBtnHtml = '<button type="button" class="sub-btn sub-btn-primary" data-commit-save>↻ Thử ghi lại</button>';
     } else if (isEmpty) {
-      primaryBtnHtml = '<button type="button" class="sub-btn sub-btn-primary" disabled data-commit-save>Ghi vào file sub</button>';
+      primaryBtnHtml = `<button type="button" class="sub-btn sub-btn-primary" ${stats.pending > 0 || allSigns().some((item) => signStatusOf(item) === 'pending') ? 'disabled' : ''} data-commit-save>Ghi vào file sub</button>`;
     } else {
       primaryBtnHtml = `<button type="button" class="sub-btn sub-btn-primary" data-commit-save>✓ Ghi ${fmtCount(changedCount)} thay đổi vào file sub</button>`;
     }
@@ -1852,9 +1878,9 @@ if (typeof document !== 'undefined') {
     }
   };
 
-  const commitSave = async () => {
+  const commitSave = async (cleanupEvidence = false) => {
     const changes = Object.values(staged).filter((c) => c.action !== 'deferred');
-    if (!changes.length || busy) return;
+    if (busy) return;
     const conflict = changes.find((change) => ['merge', 'keep_first', 'keep_second'].includes(change.action) && changes.some((other) => {
       if (other === change || other.cueIndex !== change.cueIndex - 1) return false;
       const keepsPrevious = change.action === 'keep_first' || (change.action === 'merge' && change.keepIndex === other.cueIndex);
@@ -1891,6 +1917,7 @@ if (typeof document !== 'undefined') {
         fileName,
         expectedToken: token,
         changes,
+        cleanupEvidence,
       });
       token = result.token;
       staged = {};
@@ -2231,7 +2258,7 @@ if (typeof document !== 'undefined') {
     if (button.hasAttribute('data-undo')) return undo();
     if (button.hasAttribute('data-go-preview')) { viewState = 'preview'; message = ''; saveError = ''; render(); return; }
     if (button.hasAttribute('data-go-list')) { viewState = 'list'; message = ''; saveError = ''; render(); return; }
-    if (button.hasAttribute('data-commit-save')) return commitSave();
+    if (button.hasAttribute('data-commit-save')) return commitSave(true);
     if (button.dataset.openItem) {
       currentKey = button.dataset.openItem;
       viewState = 'detail';

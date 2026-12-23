@@ -219,12 +219,14 @@ async function interactionCheck() {
   const classList = { add() {}, remove() {}, toggle() {}, contains: () => true };
   const node = { classList, focus() {}, setAttribute() {}, removeAttribute() {}, firstChild: { textContent: '' }, querySelector: () => node, querySelectorAll: () => [], scrollHeight: 10, clientHeight: 10, dataset: {} };
   let detailBody = { ...node, scrollTop: 0 };
+  let frameImages = [];
   let html = '';
   const panel = {
     ...node,
     get innerHTML() { return html; },
     set innerHTML(value) { html = value; detailBody = { ...node, scrollTop: 0 }; },
     querySelector: (selector) => selector === '.detail-body' ? detailBody : node,
+    querySelectorAll: (selector) => selector === '[data-frame-source]' ? frameImages : [],
     addEventListener: (name, handler) => { (listeners[name] ||= []).push(handler); },
   };
   const document = {
@@ -254,7 +256,16 @@ async function interactionCheck() {
   let exportCalls = 0;
   let deferredCommit = null;
   let committed = null;
+  let cleanupRequested = false;
+  const recovered = [];
+  let frameError = null;
   const invoke = async (command, args) => {
+    if (command === 'get_ocr_evidence_image') throw new Error('missing image');
+    if (command === 'recover_ocr_frame') {
+      recovered.push(args);
+      if (frameError) throw new Error(frameError);
+      return 'data:image/jpeg;base64,fixture';
+    }
     if (command === 'get_queue_snapshot') {
       if (args.fileName === 'clean.json') {
         return { bundle: { title: 'Clean Video', videoId: 'CwO-1ztHrm0', source: 'hardsub-ocr', cues: [{ original: 'line 1', translated: 'dòng 1' }], signs: [] }, decisions: [], token: 'clean-token', unresolved: 0 };
@@ -291,6 +302,7 @@ async function interactionCheck() {
     if (command === 'commit_ocr_review_changes') {
       assert.equal(args.expectedToken, 'fixture-token');
       committed = args.changes;
+      cleanupRequested = args.cleanupEvidence;
       if (commitMode === 'deferred') {
         return new Promise((resolve, reject) => {
           deferredCommit = { resolve, reject };
@@ -345,15 +357,45 @@ async function interactionCheck() {
     else assert.match(panel.innerHTML, /2 cue<br>trùng/);
     await click({ openItem: 'ocr:1' });
     for (const file of expected) {
-      assert.ok(panel.innerHTML.includes(`data-evidence="${file}"`));
+      assert.ok(panel.innerHTML.includes(`data-frame-file="${file}"`));
       assert.ok(panel.innerHTML.includes(`data-zoom="${file}"`));
     }
     if (expected.length === 2) {
       assert.match(panel.innerHTML, /Frame cue #001/);
       assert.match(panel.innerHTML, /Frame cue #002/);
     }
-    if (!expected.length) assert.match(panel.innerHTML, /Không có ảnh frame trích xuất; đối chiếu text gốc/);
+    if (!expected.length) assert.match(panel.innerHTML, /Đang tìm frame trên máy/);
+    assert.match(panel.innerHTML, /data-frame-source="ocr" data-frame-index="0"/);
+    assert.match(panel.innerHTML, /data-frame-source="ocr" data-frame-index="1"/);
   }
+  fixture.cues = [previous, duplicate];
+  await window.openOcrReview('fixture.json');
+  assert.equal(recovered.length, 0, 'list must not recover frames');
+  let frameStatus = { textContent: '', remove() { this.removed = true; } };
+  let frameImage = { dataset: { frameSource: 'ocr', frameIndex: '1', frameFile: '' }, isConnected: true, style: {}, parentElement: { querySelector: () => frameStatus } };
+  frameImages = [frameImage];
+  await click({ openItem: 'ocr:1' });
+  await new Promise(setImmediate);
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].source, 'ocr');
+  assert.equal(recovered[0].index, 1);
+  assert.equal(frameImage.src, 'data:image/jpeg;base64,fixture');
+  assert.equal(frameStatus.removed, true);
+  await click({ openItem: 'ocr:1' });
+  await new Promise(setImmediate);
+  assert.equal(recovered.length, 1, 'frame cache must survive rerender');
+  frameImages = [];
+  frameError = 'Không tìm thấy video gốc trên máy; không tự tải video';
+  await window.openOcrReview('fixture.json');
+  frameStatus = { textContent: '', remove() {} };
+  frameImage = { dataset: { frameSource: 'sign', frameIndex: '0', frameFile: 'gone.jpg' }, isConnected: true, style: {}, parentElement: { querySelector: () => frameStatus } };
+  frameImages = [frameImage];
+  await click({ openItem: 'ocr:1' });
+  await new Promise(setImmediate);
+  assert.match(frameStatus.textContent, /Không tìm thấy video gốc trên máy/);
+  assert.equal(frameImage.style.display, 'none');
+  frameImages = [];
+  frameError = null;
   fixture.cues = originalCues;
   fixture.complete = false;
   await window.openOcrReview('fixture.json', { initialState: 'history' });
@@ -832,7 +874,22 @@ async function interactionCheck() {
   assert.match(panel.innerHTML, /静音模式。/);
   assert.doesNotMatch(panel.innerHTML, /I'm yours/);
   assert.match(panel.innerHTML, /Ẩn chữ trang trí trên áo \(1\)/);
+  await click({ openItem: 'sign:0' });
+  assert.match(panel.innerHTML, /data-frame-source="sign" data-frame-index="0" data-frame-file=""/);
+  await click({}, ['data-go-list']);
   await click({ signApprove: '0' });
   assert.match(panel.innerHTML, /Đã đánh dấu Duyệt #S001/);
+  fixture.signs = [];
+  fixture.cues = [{ ...cue, startMs: 0, endMs: 1000, ocrReview: { ...cue.ocrReview, decision: 'kept' } }];
+  dialogChoice = 'discard';
+  await window.openOcrReview('fixture.json');
+  dialogChoice = 'cancel';
+  await click({}, ['data-go-preview']);
+  assert.match(panel.innerHTML, /Không có thay đổi mới/);
+  assert.doesNotMatch(panel.innerHTML, /<button[^>]*disabled[^>]*data-commit-save/);
+  committed = null;
+  await click({}, ['data-commit-save']);
+  assert.equal(committed.length, 0);
+  assert.equal(cleanupRequested, true);
 }
 interactionCheck().catch((error) => { console.error(error); process.exitCode = 1; });

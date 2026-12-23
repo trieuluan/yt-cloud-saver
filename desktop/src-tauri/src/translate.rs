@@ -955,9 +955,6 @@ pub fn get_queue_snapshot(data_dir: &Path, file_name: &str) -> Result<Value, Str
             }
         }
     }
-    let evidence_changed =
-        crate::ocr::evidence::sync_evidence_document(data_dir, &bundle.video_id, &mut document);
-    changed = changed || evidence_changed;
     let bytes = if changed {
         serde_json::to_vec(&document).map_err(|error| error.to_string())?
     } else {
@@ -971,6 +968,7 @@ pub fn get_queue_snapshot(data_dir: &Path, file_name: &str) -> Result<Value, Str
     if changed {
         atomic_cache_write(&path, &bytes)?;
     }
+    crate::ocr::evidence::sync_evidence_document(data_dir, &bundle.video_id, &mut document);
     Ok(
         json!({"bundle": document, "decisions": decisions, "unresolved": unresolved, "token": cache_token(&bytes)}),
     )
@@ -1121,7 +1119,7 @@ pub fn get_ocr_evidence_image(
     if bundle.video_id != video_id {
         return Err("Evidence video id does not match cache".to_string());
     }
-    let registered = bundle.cues.iter().any(|cue| {
+    let registered = bundle.signs.iter().any(|sign| sign.evidence_file.as_deref() == Some(evidence_file)) || bundle.cues.iter().any(|cue| {
         cue.ocr_review
             .as_ref()
             .and_then(|review| review.suggestion.evidence.as_ref())
@@ -1137,6 +1135,65 @@ pub fn get_ocr_evidence_image(
         return Err("Evidence image is not registered for this cue".to_string());
     }
     crate::ocr::evidence::read_image_as_data_uri(data_dir, video_id, evidence_file)
+}
+
+pub fn ocr_frame_time(data_dir: &Path, file_name: &str, video_id: &str, source: &str, index: usize) -> Result<u64, String> {
+    crate::subtitle_backup::validate_sub_name(file_name)?;
+    if !crate::ocr::evidence::valid_video_id(video_id) { return Err("Invalid video id".into()); }
+    let bundle = get_cached_ocr_review(data_dir, file_name)?;
+    if bundle.video_id != video_id { return Err("Evidence video id does not match cache".into()); }
+    let (start, end) = match source {
+        "ocr" => bundle.cues.get(index).map(|cue| (cue.start_ms, cue.end_ms)),
+        "sign" => bundle.signs.get(index).map(|sign| (sign.start_ms, sign.end_ms)),
+        _ => return Err("Invalid evidence source".into()),
+    }.ok_or("Evidence item not found")?;
+    Ok(start.saturating_add(end.saturating_sub(start) / 2))
+}
+
+fn has_pending_ocr_review(bundle: &SubtitleBundle) -> bool {
+    use crate::ocr::suggestion::SuggestionKind;
+    bundle.partial || bundle.signs.iter().any(|sign| sign.review_status == crate::ocr::SignReviewStatus::Pending)
+        || bundle.cues.iter().any(|cue| {
+            if !cue.user_edited && (matches!(cue.state, CueState::Failed | CueState::Stale | CueState::Tentative)
+                || (bundle.schema_version >= 2 && cue.state == CueState::Pending)) { return true; }
+            let Some(review) = &cue.ocr_review else { return false };
+            if review.decision.is_some() { return false; }
+            let keep = review.suggestion.keep.as_deref().unwrap_or("");
+            let differs = !keep.is_empty() && keep.split_whitespace().collect::<Vec<_>>() != cue.original.split_whitespace().collect::<Vec<_>>();
+            match review.suggestion.kind {
+                SuggestionKind::Duplicate => true,
+                SuggestionKind::Background => keep.is_empty(),
+                SuggestionKind::Trim | SuggestionKind::Uncertain => differs,
+                _ => false,
+            }
+        })
+}
+
+pub(crate) fn cleanup_reviewed_evidence(data_dir: &Path, file_name: &str, expected_video_id: &str) -> Result<bool, String> {
+    let _guard = QUEUE_DECISIONS_LOCK.lock().map_err(|error| error.to_string())?;
+    crate::subtitle_backup::validate_sub_name(file_name)?;
+    let current = get_cached_ocr_review(data_dir, file_name)?;
+    if current.video_id != expected_video_id { return Ok(false); }
+    if !crate::ocr::evidence::valid_video_id(&current.video_id) { return Err("Invalid video id".into()); }
+    let raw_path = raw_cache_path(data_dir, &current.video_id);
+    if raw_path.exists() {
+        let raw: RawCuesCache = serde_json::from_slice(&fs::read(raw_path).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+        if raw.partial { return Ok(false); }
+    }
+    for entry in fs::read_dir(data_dir.join("subtitles")).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".json") || name.ends_with("_raw.json") { continue; }
+        let raw = fs::read(entry.path()).map_err(|error| error.to_string())?;
+        let document: Value = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
+        if document.get("videoId").and_then(Value::as_str) != Some(&current.video_id) { continue; }
+        let other: SubtitleBundle = serde_json::from_value(document).map_err(|error| error.to_string())?;
+        if has_pending_ocr_review(&other) { return Ok(false); }
+    }
+    if has_pending_ocr_review(&current) { return Ok(false); }
+    crate::ocr::evidence::delete_ocr_evidence(data_dir, &current.video_id)?;
+    Ok(true)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2892,7 +2949,6 @@ fn save_cached_subtitles(data_dir: &Path, bundle: &mut SubtitleBundle) -> Result
 }
 
 fn save_cached_subtitles_locked(data_dir: &Path, bundle: &mut SubtitleBundle) -> Result<(), String> {
-    crate::ocr::evidence::enforce_budget_for_cues(data_dir, &bundle.video_id, &mut bundle.cues);
     let path = cache_path(data_dir, &bundle.video_id, &bundle.target_lang);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -3764,9 +3820,8 @@ where
         .as_ref()
         .map(|r| r.completed_chunks.min(session.segments.len()))
         .unwrap_or(0);
-    if (config.ocr_suggestions || (config.ocr_translate_signs && config.ocr_scene_text)) && start_seg_idx == 0 {
-        let _ = crate::ocr::evidence::delete_ocr_evidence(data_dir, &session.video_id);
-    }
+    reset_ocr_evidence_for_scan(data_dir, &session.video_id, existing_raw.is_some(),
+        config.ocr_suggestions || (config.ocr_translate_signs && config.ocr_scene_text));
     let mut speaker_tracker = crate::diarize::SpeakerTracker::new();
     let yamnet_session: std::sync::Arc<std::sync::Mutex<Option<ort::session::Session>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -4271,7 +4326,6 @@ where
         "hardsub-ocr".to_string()
     };
 
-    crate::ocr::evidence::enforce_budget_for_cues_and_signs(data_dir, video_id, &mut translated_all, &mut signs_all);
     Ok(Some(ExtractedRawBundle {
         source: final_src,
         ocr_engine: Some(engine_name),
@@ -4280,6 +4334,10 @@ where
         signs: signs_all,
         memory,
     }))
+}
+
+fn reset_ocr_evidence_for_scan(data_dir: &Path, video_id: &str, resume: bool, enabled: bool) {
+    if enabled && !resume { let _ = crate::ocr::evidence::delete_ocr_evidence(data_dir, video_id); }
 }
 
 fn monotonic_progress(last: &mut u8, next: u8) -> u8 {
@@ -9521,6 +9579,109 @@ mod subtitle_backup_integration_tests {
 mod version_label_tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn partial_save_preserves_unreferenced_and_sign_evidence() {
+        let dir = fixture_dir("evidence-partial");
+        let root = crate::ocr::evidence::evidence_root(&dir, "abc");
+        fs::create_dir_all(&root).unwrap();
+        for index in 0..401 {
+            fs::write(root.join(format!("frame-{index}.jpg")), b"fixture").unwrap();
+        }
+        fs::File::create(root.join("large.jpg")).unwrap().set_len(41 * 1024 * 1024).unwrap();
+        let mut bundle: SubtitleBundle = serde_json::from_str(
+            r##"{"videoId":"abc","targetLang":"vi","source":"hardsub-ocr","partial":true,"cues":[],"signs":[{"startMs":0,"endMs":1000,"original":"sign","translated":"","xPct":0,"yPct":0,"wPct":10,"hPct":10,"fgHex":"#fff","bgHex":"#000","solidPlate":true,"fontStyle":"normal","reviewStatus":"pending","evidenceFile":"frame-0.jpg"}]}"##,
+        ).unwrap();
+        save_cached_subtitles(&dir, &mut bundle).unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 402);
+        assert_eq!(bundle.signs[0].evidence_file.as_deref(), Some("frame-0.jpg"));
+        bundle.partial = false;
+        save_cached_subtitles(&dir, &mut bundle).unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 402);
+    }
+
+    #[test]
+    fn cleanup_waits_for_manual_save_and_all_pending_items() {
+        let dir = fixture_dir("review-cleanup");
+        let file = "abc_vi.json";
+        let path = dir.join("subtitles").join(file);
+        let root = crate::ocr::evidence::evidence_root(&dir, "abc");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("sign.jpg"), b"fixture").unwrap();
+        let mut doc = json!({"videoId":"abc", "targetLang":"vi", "source":"hardsub-ocr", "partial":true,
+            "cues":[{"startMs":0,"endMs":1000,"original":"text!","translated":"x",
+                "ocrReview":{"suggestion":{"kind":"trim","keep":"text","locked":false,"stableFrames":2,"reason":"noise"}}}],
+            "signs":[{"startMs":0,"endMs":1000,"original":"sign","translated":"","xPct":0,"yPct":0,"wPct":10,"hPct":10,"fgHex":"#fff","bgHex":"#000","solidPlate":true,"fontStyle":"normal","reviewStatus":"pending","evidenceFile":"sign.jpg"}]});
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(!cleanup_reviewed_evidence(&dir, file, "abc").unwrap());
+        doc["partial"] = json!(false);
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(!cleanup_reviewed_evidence(&dir, file, "abc").unwrap());
+        doc["cues"][0]["ocrReview"]["decision"] = json!("kept");
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(!cleanup_reviewed_evidence(&dir, file, "abc").unwrap());
+        doc["signs"][0]["reviewStatus"] = json!("approved");
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(root.join("sign.jpg").is_file());
+        let raw_path = raw_cache_path(&dir, "abc");
+        fs::write(&raw_path, br#"{"source":"hardsub-ocr","partial":true,"cues":[]}"#).unwrap();
+        assert!(!cleanup_reviewed_evidence(&dir, file, "abc").unwrap());
+        fs::remove_file(raw_path).unwrap();
+        doc["partial"] = json!(true);
+        fs::write(dir.join("subtitles/older-version.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(!cleanup_reviewed_evidence(&dir, file, "abc").unwrap());
+        fs::remove_file(dir.join("subtitles/older-version.json")).unwrap();
+        assert!(!cleanup_reviewed_evidence(&dir, file, "different-video").unwrap());
+        assert!(root.exists());
+        assert!(cleanup_reviewed_evidence(&dir, file, "abc").unwrap());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn evidence_delete_and_new_scan_preserve_resume() {
+        let dir = fixture_dir("review-reset");
+        let root = crate::ocr::evidence::evidence_root(&dir, "abc");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("frame.jpg"), b"fixture").unwrap();
+        reset_ocr_evidence_for_scan(&dir, "abc", true, true);
+        assert!(root.join("frame.jpg").is_file());
+        reset_ocr_evidence_for_scan(&dir, "abc", false, true);
+        assert!(!root.exists());
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("frame.jpg"), b"fixture").unwrap();
+        write_bundle(&dir, "abc_vi.json", false, 1);
+        delete_cached_subtitle(&dir, "abc_vi.json", false).unwrap();
+        assert!(!root.exists());
+    }
+
+    #[tokio::test]
+    async fn missing_evidence_snapshot_does_not_rewrite_subtitle() {
+        let dir = fixture_dir("missing-evidence-token");
+        let path = dir.join("subtitles/abc_vi.json");
+        let identity = uuid::Uuid::new_v4().to_string();
+        let doc = json!({"videoId":"abc", "targetLang":"vi", "source":"hardsub-ocr", "signs":[{
+            "queueIdentity":uuid::Uuid::new_v4().to_string(),"startMs":2000,"endMs":3000,"original":"sign","translated":"",
+            "xPct":0,"yPct":0,"wPct":10,"hPct":10,"fgHex":"#fff","bgHex":"#000","solidPlate":true,"fontStyle":"normal"}], "cues":[{
+            "queueIdentity": identity, "startMs":0,"endMs":1000,"original":"text!","translated":"x",
+            "ocrReview":{"suggestion":{"kind":"trim","keep":"text","locked":false,"stableFrames":2,"reason":"noise",
+            "evidence":{"videoId":"abc","source":"ocr","startMs":0,"endMs":1000,"images":[{"file":"gone.jpg","atMs":100}],"referencedImages":1}}}}]});
+        let raw = serde_json::to_vec(&doc).unwrap();
+        fs::write(&path, &raw).unwrap();
+        let snapshot = get_queue_snapshot(&dir, "abc_vi.json").unwrap();
+        assert_eq!(snapshot["bundle"]["cues"][0]["ocrReview"]["suggestion"]["evidence"]["images"], json!([]));
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert_eq!(snapshot["token"], cache_token(&raw));
+        assert_eq!(ocr_frame_time(&dir, "abc_vi.json", "abc", "ocr", 0).unwrap(), 500);
+        assert_eq!(ocr_frame_time(&dir, "abc_vi.json", "abc", "sign", 0).unwrap(), 2500);
+        assert!(ocr_frame_time(&dir, "../abc_vi.json", "abc", "ocr", 0).is_err());
+        assert!(ocr_frame_time(&dir, "abc_vi.json", "../abc", "ocr", 0).is_err());
+        let video = dir.join("fixture.mp4");
+        assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64:d=1", "-c:v", "mpeg4", "-y"]).arg(&video).status().await.unwrap().success());
+        let time = ocr_frame_time(&dir, "abc_vi.json", "abc", "ocr", 0).unwrap();
+        assert!(crate::ocr::evidence::recover_frame(Path::new("ffmpeg"), &video, time).await.unwrap().starts_with("data:image/jpeg;base64,"));
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert_eq!(get_queue_snapshot(&dir, "abc_vi.json").unwrap()["token"], cache_token(&raw));
+    }
 
     fn fixture_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ytcs-version-{name}-{}", std::process::id()));

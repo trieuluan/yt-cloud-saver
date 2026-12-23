@@ -12,7 +12,7 @@ const MAX_EVIDENCE_BYTES: u64 = 40 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 1_500_000;
 const FULL_FRAME_STEP_MS: u64 = 250;
 
-fn valid_video_id(video_id: &str) -> bool {
+pub(crate) fn valid_video_id(video_id: &str) -> bool {
     !video_id.is_empty()
         && video_id.len() <= 64
         && video_id
@@ -476,6 +476,22 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+pub async fn recover_frame(ffmpeg: &Path, video_path: &Path, at_ms: u64) -> Result<String, String> {
+    static FRAME_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = FRAME_LIMIT.acquire().await.map_err(|error| error.to_string())?;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(20), Command::new(ffmpeg)
+        .kill_on_drop(true)
+        .args(["-v", "error", "-protocol_whitelist", "file,pipe", "-ss", &format!("{:.3}", at_ms as f64 / 1000.0), "-i"])
+        .arg(video_path)
+        .args(["-frames:v", "1", "-vf", "scale=640:640:force_original_aspect_ratio=decrease:force_divisible_by=2", "-q:v", "6", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"])
+        .output()).await.map_err(|_| "Trích khung hình quá thời gian".to_string())?
+        .map_err(|error| format!("Không chạy được ffmpeg: {error}"))?;
+    if !output.status.success() || detect_mime(&output.stdout) != Some("image/jpeg") || output.stdout.len() as u64 > MAX_IMAGE_BYTES {
+        return Err("Không thể trích khung hình từ video trên máy".into());
+    }
+    Ok(format!("data:image/jpeg;base64,{}", base64_encode(&output.stdout)))
+}
+
 pub fn read_image_as_data_uri(
     data_dir: &Path,
     video_id: &str,
@@ -513,6 +529,33 @@ pub fn read_image_as_data_uri(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recover_frame_from_local_fixture() {
+        let dir = temp_dir("recover-frame");
+        let video = dir.join("video.mp4");
+        let status = Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64:d=1", "-c:v", "mpeg4", "-y"]).arg(&video).status().await.unwrap();
+        assert!(status.success());
+        let frame = recover_frame(Path::new("ffmpeg"), &video, 500).await.unwrap();
+        assert!(frame.starts_with("data:image/jpeg;base64,/9j/"));
+        assert!(recover_frame(Path::new("ffmpeg"), &dir.join("missing.mp4"), 0).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recovered_frames_limit_concurrent_processes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("recover-limit");
+        let script = dir.join("ffmpeg-fixture.sh");
+        let program = format!("#!/bin/sh\nmkdir '{0}/active-'$$\nls -d '{0}'/active-* | wc -l >> '{0}/peak'\nsleep 0.15\nrmdir '{0}/active-'$$\nprintf '\\377\\330\\377'\n", dir.display());
+        fs::write(&script, program).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let tasks = (0..6).map(|_| recover_frame(&script, Path::new("fixture"), 0));
+        for result in futures_util::future::join_all(tasks).await { assert!(result.is_ok()); }
+        let counts: Vec<usize> = fs::read_to_string(dir.join("peak")).unwrap().lines().map(|line| line.trim().parse().unwrap()).collect();
+        assert_eq!(counts.len(), 6);
+        assert!(counts.iter().all(|count| *count <= 2));
+    }
     use crate::ocr::suggestion::{Suggestion, SuggestionKind};
     use crate::ocr::OcrTextBox;
     use crate::translate::OcrReview;
