@@ -316,6 +316,7 @@ if (typeof document !== 'undefined') {
   let previewFilter = 'all', previewSearch = '', saveError = '', backups = [], backupLimit = null, pendingBackupAction = null;
   let hideDecorativeSigns = true, signOverlayPreview = false;
   let onlyPending = false, visibleKeys = [];
+  let bulkMenuOpen = false;
   let historyFilter = 'all', historySearch = '', historyJumpInput = '', historyJumpKey = null, historyShowUnchanged = false, historyExpandInitialized = false, historyExpandAll = false, historyRenderCap = 50;
   const historyExpandedKeys = new Set();
   const formatBytes = (bytes) => {
@@ -423,7 +424,7 @@ if (typeof document !== 'undefined') {
     if (activeFilter === 'pending') return items.filter(isPending);
     if (activeFilter === 'decided') return items.filter((it) => itemStatus(it) === 'decided');
     if (activeFilter === 'mismatch' || activeFilter === 'duplicate' || activeFilter === 'noise') {
-      return items.filter((it) => OcrReview.categoryOf(it.cue) === activeFilter || (activeFilter === 'noise' && OcrReview.categoryOf(it.cue) === 'trim'));
+      return items.filter((it) => OcrReview.categoryOf(it.cue) === activeFilter || (activeFilter === 'mismatch' && OcrReview.categoryOf(it.cue) === 'trim'));
     }
     return items;
   };
@@ -452,6 +453,11 @@ if (typeof document !== 'undefined') {
   };
 
   const batchCandidates = (items, kind) => {
+    if (kind === 'replace') {
+      const pending = filterItems(items, 'mismatch').filter(isPending);
+      const candidates = items.filter((item) => isPending(item) && OcrReview.categoryOf(item.cue) !== 'duplicate' && OcrReview.differs(item.cue));
+      return { candidates, excluded: pending.filter((item) => !candidates.includes(item)).length };
+    }
     const changes = Object.values(staged).filter((change) => change.action !== 'deferred');
     const occupied = new Set();
     if (kind === 'duplicate') {
@@ -498,9 +504,9 @@ if (typeof document !== 'undefined') {
     let pending = 0, mismatch = 0, duplicate = 0, noise = 0, decided = 0;
     for (const item of items) {
       const cat = OcrReview.categoryOf(item.cue);
-      if (cat === 'mismatch') mismatch += 1;
+      if (cat === 'mismatch' || cat === 'trim') mismatch += 1;
       else if (cat === 'duplicate') duplicate += 1;
-      else if (cat === 'noise' || cat === 'trim') noise += 1;
+      else if (cat === 'noise') noise += 1;
       if (itemStatus(item) === 'decided') decided += 1;
       else pending += 1;
     }
@@ -509,7 +515,6 @@ if (typeof document !== 'undefined') {
     const mergeCount = stagedList.filter((c) => c.action === 'merge' || c.action === 'keep_first' || c.action === 'keep_second').length;
     const deleteCount = stagedList.filter((c) => c.action === 'delete').length;
     const manualCount = stagedList.filter((c) => c.action === 'manual').length;
-    const safeBulkCandidates = items.filter((it) => isPending(it) && OcrReview.categoryOf(it.cue) !== 'duplicate' && OcrReview.differs(it.cue));
     return {
       total: items.length,
       pending,
@@ -522,7 +527,6 @@ if (typeof document !== 'undefined') {
       mergeCount,
       deleteCount,
       manualCount,
-      safeBulkCandidates,
     };
   };
 
@@ -724,14 +728,20 @@ if (typeof document !== 'undefined') {
     const isSignTab = filter === 'sign';
     const visible = visibleItems(items, signs);
     visibleKeys = visible.map(OcrReview.key);
-    const batch = !isSignTab && ['duplicate', 'noise'].includes(filter) ? batchCandidates(items, filter) : null;
+    const batches = Object.fromEntries(['replace', 'noise', 'duplicate'].map((kind) => [kind, batchCandidates(items, kind)]));
+    const batch = !isSignTab && ['duplicate', 'noise'].includes(filter) ? batches[filter] : null;
     const batchKeys = new Set(batch?.candidates.map(OcrReview.key));
     const grouped = ['duplicate', 'noise', 'mismatch', 'sign'].includes(filter);
     const pool = grouped ? activeItems(items, signs) : [];
     const pendingCount = pool.filter(pendingItem).length;
     const pendingEmpty = `<div class="review-filter-empty" role="status"><strong>Không còn mục chưa xử lý trong bộ lọc này.</strong>${pool.length ? '<span>Bấm “Tất cả” để xem lại các mục đã xử lý.</span>' : ''}</div>`;
-    const batchLabel = filter === 'duplicate' ? 'Gộp tất cả cue trùng' : 'Xoá tất cả nhiễu';
-    const batchTip = batch ? `${busy ? 'Đang xử lý. ' : !batch.candidates.length ? 'Không có mục đủ điều kiện. ' : ''}${batchLabel} đang chờ trong tab này; ${filter === 'noise' ? 'bỏ qua đề xuất giữ chữ, từ 4 chữ Hán và mục không phải nhiễu' : 'bỏ qua các cặp chồng lấn hoặc xung đột'} (${batch.excluded} mục). Thay đổi chưa được lưu.` : '';
+    const menuItem = (kind, title, description) => `<button type="button" class="bulk-menu-item${kind === 'noise' ? ' is-danger' : ''}" role="menuitem" data-bulk-category="${kind}" ${busy || !batches[kind].candidates.length ? 'disabled' : ''}><span class="bulk-menu-item-main"><span class="bulk-menu-item-title">${title}</span><span class="bulk-menu-item-desc">${description}</span></span><span class="bulk-menu-count">${batches[kind].candidates.length}</span></button>`;
+    const bulkButton = filter === 'pending' ? `<div class="bulk-menu-anchor"><button type="button" class="sub-btn sub-btn-sm bulk-menu-trigger" data-toggle-bulk-menu aria-haspopup="menu" aria-expanded="false">Xử lý hàng loạt <span class="caret">▾</span></button><div class="bulk-popover" role="menu" aria-label="Tuỳ chọn xử lý hàng loạt" hidden>${menuItem('replace', 'Sửa chữ theo đề xuất', 'bỏ ký tự thừa, sửa chữ OCR đọc sai')}${menuItem('noise', 'Xoá cue nhiễu', 'chữ nền, logo, không phải thoại')}${menuItem('duplicate', 'Gộp cue trùng', 'hai cue cùng một câu')}<div class="bulk-menu-foot">Mục cần xem tay sẽ được giữ lại</div></div></div>` : ['mismatch', 'duplicate', 'noise'].includes(filter) ? (() => {
+      const kind = filter === 'mismatch' ? 'replace' : filter;
+      const count = batches[kind].candidates.length;
+      const label = kind === 'replace' ? `Sửa chữ (${count})` : kind === 'duplicate' ? `Gộp cue trùng (${count} cặp)` : `Xoá nhiễu (${count} cue)`;
+      return `<button type="button" class="sub-btn sub-btn-sm" data-bulk-category="${kind}" ${busy || !count ? 'disabled' : ''}>${label}</button>`;
+    })() : '';
     const pct = stats.total ? Math.round((stats.decided / stats.total) * 100) : 0;
     const renderSignRow = (item) => {
       const k = OcrReview.key(item);
@@ -853,7 +863,7 @@ if (typeof document !== 'undefined') {
             </div>
           `;
         }).join('')
-      : onlyPending && grouped ? pendingEmpty : `<div class="ocr-review-empty">${stats.total ? 'Không có mục nào trong bộ lọc này.' : 'Không có mục nào cần duyệt trong file phụ đề này.'}</div>`;
+      : onlyPending && grouped ? pendingEmpty : `<div class="ocr-review-empty">${filter === 'mismatch' ? 'Không có mục sửa chữ trong bộ lọc này.' : filter === 'noise' ? 'Không có cue nhiễu trong bộ lọc này.' : stats.total ? 'Không có mục nào trong bộ lọc này.' : 'Không có mục nào cần duyệt trong file phụ đề này.'}</div>`;
 
     const listSourceHtml = typeof SubtitleSource !== 'undefined'
       ? SubtitleSource.renderSourcePill({ source: bundle?.source || 'hardsub-ocr', ocrEngine: bundle?.ocrEngine, inline: true })
@@ -880,7 +890,7 @@ if (typeof document !== 'undefined') {
       <div class="filter-strip">
         <div class="filter-chips">
           <button type="button" class="chip${filter === 'pending' ? ' active' : ''}" data-filter="pending">Chờ duyệt <span>${stats.pending}</span></button>
-          <button type="button" class="chip${filter === 'mismatch' ? ' active' : ''}" data-filter="mismatch">Chữ sai frame <span>${stats.mismatch}</span></button>
+          <button type="button" class="chip${filter === 'mismatch' ? ' active' : ''}" data-filter="mismatch">Sửa chữ <span>${stats.mismatch}</span></button>
           <button type="button" class="chip${filter === 'duplicate' ? ' active' : ''}" data-filter="duplicate">Cue trùng <span>${stats.duplicate}</span></button>
           <button type="button" class="chip${filter === 'noise' ? ' active' : ''}" data-filter="noise">Nhiễu <span>${stats.noise}</span></button>
           ${signs.length ? `<span class="chip-sep" aria-hidden="true"></span><button type="button" class="chip chip-sign${filter === 'sign' ? ' active' : ''}" data-filter="sign"><span class="chip-dot"></span>Chữ cảnh <span>${signPendingCount} chờ / ${signs.length}</span></button>` : ''}
@@ -913,9 +923,7 @@ if (typeof document !== 'undefined') {
       <div class="action-footer review-list-footer">
         <span class="file-meta">Thay đổi được giữ tạm cho tới khi bấm Lưu file sub</span>
         <div class="action-group">
-          ${isSignTab ? '' : `<button type="button" class="sub-btn sub-btn-sm" data-bulk-apply title="${busy ? 'Đang xử lý. ' : !stats.safeBulkCandidates.length ? 'Không có đề xuất sửa chữ đang chờ. ' : ''}Áp dụng đề xuất sửa chữ cho tất cả mục đang chờ, không phụ thuộc tab; cue trùng và nhiễu có nút riêng. Thay đổi chưa được lưu." ${stats.safeBulkCandidates.length === 0 || busy ? 'disabled' : ''}>Áp dụng tất cả sửa chữ (${stats.safeBulkCandidates.length})</button>
-          ${batch ? `<span title="${escape(batchTip)}"><button type="button" class="sub-btn sub-btn-sm" data-bulk-category="${filter}" title="${escape(batchTip)}" ${!batch.candidates.length || busy ? 'disabled' : ''}>${batchLabel} (${batch.candidates.length})</button></span>` : ''}
-          <span class="footer-sep" aria-hidden="true"></span>`}
+          ${bulkButton ? `${bulkButton}<span class="footer-sep" aria-hidden="true"></span>` : ''}
           <button type="button" class="sub-btn sub-btn-sm" data-undo ${!history.length || busy ? 'disabled' : ''}>↶ Hoàn tác</button>
           <button type="button" class="sub-btn sub-btn-sm sub-btn-success" data-go-preview>Xem trước kết quả (${stats.stagedCount})</button>
         </div>
@@ -1915,6 +1923,7 @@ if (typeof document !== 'undefined') {
 
   const render = () => {
     if (!fileName) return;
+    bulkMenuOpen = false;
     if (!bundle) {
       renderedViewState = null;
       panel.innerHTML = `
@@ -1999,33 +2008,22 @@ if (typeof document !== 'undefined') {
     render();
   };
 
-  const stageBulkSafe = () => {
-    const items = allItems();
-    const stats = computeStats(items);
-    if (!stats.safeBulkCandidates.length) return;
-    const keys = [];
-    const prev = {};
-    for (const item of stats.safeBulkCandidates) {
-      const k = OcrReview.key(item);
-      keys.push(k);
-      prev[k] = staged[k] ? { ...staged[k] } : null;
-      staged[k] = { action: 'replace', cueIndex: item.index, expectedStartMs: item.cue.startMs, expectedOriginal: item.cue.original, original: item.cue.ocrReview.suggestion.keep, translated: item.cue.translated };
-    }
-    history.push({ keys, prev, viewState, currentKey });
-    saveError = '';
-    message = `Đã áp dụng tạm ${keys.length} đề xuất.`;
-    render();
-  };
-
   const stageBatchCategory = async (kind) => {
-    if (busy || filter !== kind) return;
+    if (busy || !['replace', 'noise', 'duplicate'].includes(kind)) return;
     const { candidates, excluded } = batchCandidates(allItems(), kind);
     if (!candidates.length) return;
-    const label = kind === 'duplicate' ? 'gộp cue trùng' : 'xóa nhiễu';
-    const choice = await reviewDialog('Xác nhận thao tác hàng loạt',
-      `Sẽ ${label} ${candidates.length} mục đang chờ. Bỏ qua ${excluded} mục không đủ điều kiện hoặc xung đột. Thay đổi chưa ghi file, bấm Lưu file sub mới ghi.`,
-      '<button type="button" class="sub-btn" data-choice="cancel">Hủy</button><button type="button" class="sub-btn sub-btn-primary" data-choice="confirm">Xác nhận</button>');
-    if (choice !== 'confirm' || busy || filter !== kind) return;
+    const count = candidates.length;
+    const configs = {
+      replace: { title: `Sửa ${count} cue theo đề xuất?`, label: 'Sửa chữ theo đề xuất', description: 'Bỏ ký tự thừa và sửa chữ OCR đọc sai theo đề xuất.', unit: 'cue', action: `Sửa ${count} cue`, reason: 'Không có đề xuất sửa chữ khác nội dung gốc.' },
+      noise: { title: `Xoá ${count} cue nhiễu?`, label: 'Xoá cue nhiễu', description: 'Đánh dấu xoá các cue chữ nền, logo, không phải lời thoại.', unit: 'cue', action: `Xoá ${count} cue`, reason: 'Cần xem tay: có nhiều chữ Hán, có thể là lời thoại, hoặc xung đột với thao tác đã chọn.' },
+      duplicate: { title: `Gộp ${count} cặp cue trùng?`, label: 'Gộp cặp cue trùng', description: 'Gộp hai cue cùng một câu thành một cue, ưu tiên câu đầy đủ hơn.', unit: 'cặp', action: `Gộp ${count} cặp`, reason: 'Thiếu cue trước, chồng lấn với cặp khác hoặc xung đột với thao tác đã chọn.' },
+    };
+    const config = configs[kind];
+    const danger = kind === 'noise';
+    const summary = `<div class="confirm-summary-list"><div class="confirm-stat-row is-apply${danger ? ' is-danger' : ''}"><div class="confirm-stat-text"><span class="confirm-stat-label">${config.label}</span><span class="confirm-stat-desc">${config.description}</span></div><span class="confirm-stat-badge">${count} ${config.unit}</span></div>${excluded ? `<div class="confirm-stat-row is-skip"><div class="confirm-stat-text"><span class="confirm-stat-label">Giữ lại (bỏ qua)</span><span class="confirm-stat-desc">${config.reason}</span></div><span class="confirm-stat-badge">${excluded} mục</span></div>` : '<div class="confirm-all-clear">✓ Không có mục nào bị bỏ qua — tất cả mục đang chờ đều đủ điều kiện.</div>'}</div><div class="confirm-safety-note"><strong>Chưa ghi file:</strong> bấm <strong>Lưu file sub</strong> mới ghi xuống ổ đĩa. <strong>Hoàn tác được trước khi lưu.</strong></div>`;
+    const choice = await reviewDialog(`<span class="confirm-kind-dot${danger ? ' is-danger' : ''}" aria-hidden="true"></span>${config.title}`, summary,
+      `<button type="button" class="sub-btn" data-choice="cancel">Hủy</button><button type="button" class="sub-btn ${danger ? 'sub-btn-danger' : 'sub-btn-primary'}" data-choice="confirm">${config.action}</button>`, true);
+    if (choice !== 'confirm' || busy) return;
     const current = batchCandidates(allItems(), kind);
     if (current.candidates.length !== candidates.length || current.candidates.some((item, i) => item.index !== candidates[i].index)) {
       message = 'Danh sách đã thay đổi. Vui lòng xác nhận lại.';
@@ -2039,7 +2037,8 @@ if (typeof document !== 'undefined') {
       keys.push(k);
       prev[k] = staged[k] ? { ...staged[k] } : null;
       const base = { cueIndex: index, expectedStartMs: cue.startMs, expectedOriginal: cue.original };
-      if (kind === 'noise') staged[k] = { action: 'delete', ...base };
+      if (kind === 'replace') staged[k] = { action: 'replace', ...base, original: cue.ocrReview.suggestion.keep, translated: cue.translated };
+      else if (kind === 'noise') staged[k] = { action: 'delete', ...base };
       else {
         const previous = bundle.cues[index - 1];
         const recIsSecond = cue.original.length >= previous.original.length;
@@ -2049,7 +2048,7 @@ if (typeof document !== 'undefined') {
     }
     history.push({ keys, prev, viewState, currentKey });
     saveError = '';
-    message = `Đã ${label} tạm ${keys.length} mục; bỏ qua ${current.excluded} mục không đủ điều kiện hoặc xung đột. Chưa lưu vào file sub.`;
+    message = `Đã xử lý tạm ${keys.length} mục; bỏ qua ${current.excluded} mục không đủ điều kiện hoặc xung đột. Chưa lưu vào file sub.`;
     render();
   };
 
@@ -2068,12 +2067,13 @@ if (typeof document !== 'undefined') {
   };
 
   let reviewDialogOpen = false;
-  const reviewDialog = async (title, text, actions) => {
+  const reviewDialog = async (title, text, actions, bulk = false) => {
     if (reviewDialogOpen) return 'cancel';
     reviewDialogOpen = true;
     const dialog = document.createElement('dialog');
-    dialog.className = 'subtitle-delete-dialog';
-    dialog.innerHTML = `<div class="subtitle-delete-head"><h2 class="subtitle-delete-title">${title}</h2><button type="button" class="subtitle-delete-close" data-choice="cancel" aria-label="Đóng">✕</button></div><div class="subtitle-delete-body"><div class="subtitle-delete-info">${text}</div></div><div class="subtitle-delete-actions">${actions}</div>`;
+    dialog.className = `subtitle-delete-dialog${bulk ? ' review-confirm-dialog' : ''}`;
+    if (bulk) dialog.setAttribute('aria-labelledby', 'ocr-bulk-confirm-title');
+    dialog.innerHTML = `<div class="subtitle-delete-head"><h2 class="subtitle-delete-title"${bulk ? ' id="ocr-bulk-confirm-title"' : ''}>${title}</h2><button type="button" class="subtitle-delete-close" data-choice="cancel" aria-label="Đóng">✕</button></div><div class="subtitle-delete-body">${bulk ? text : `<div class="subtitle-delete-info">${text}</div>`}</div><div class="subtitle-delete-actions">${actions}</div>`;
     document.body.appendChild(dialog);
     try {
       dialog.addEventListener('click', (event) => {
@@ -2084,7 +2084,7 @@ if (typeof document !== 'undefined') {
       return await new Promise((resolve) => {
         dialog.addEventListener('close', () => resolve(dialog.returnValue || 'cancel'), { once: true });
         dialog.showModal();
-        dialog.querySelector('[data-choice="cancel"]')?.focus();
+        dialog.querySelector(bulk ? '.subtitle-delete-actions [data-choice="cancel"]' : '[data-choice="cancel"]')?.focus();
       });
     } finally {
       dialog.remove();
@@ -2381,6 +2381,13 @@ if (typeof document !== 'undefined') {
   panel.addEventListener('click', async (event) => {
     const button = event.target.closest('button');
     if (!button || busy) return;
+    if (button.disabled) return;
+    if (button.hasAttribute('data-toggle-bulk-menu')) {
+      bulkMenuOpen = !bulkMenuOpen;
+      button.setAttribute('aria-expanded', String(bulkMenuOpen));
+      panel.querySelector('.bulk-popover').hidden = !bulkMenuOpen;
+      return;
+    }
     if (button.hasAttribute('data-close')) return window.closeOcrReview();
     if (!bundle) return;
 
@@ -2478,8 +2485,13 @@ if (typeof document !== 'undefined') {
       render();
       return;
     }
-    if (button.dataset.bulkCategory) return stageBatchCategory(button.dataset.bulkCategory);
-    if (button.hasAttribute('data-bulk-apply')) return stageBulkSafe();
+    if (button.dataset.bulkCategory) {
+      bulkMenuOpen = false;
+      const menu = panel.querySelector('.bulk-popover');
+      if (menu) menu.hidden = true;
+      panel.querySelector('[data-toggle-bulk-menu]')?.setAttribute('aria-expanded', 'false');
+      return stageBatchCategory(button.dataset.bulkCategory);
+    }
     if (button.hasAttribute('data-undo')) return undo();
     if (button.hasAttribute('data-go-preview')) { viewState = 'preview'; message = ''; saveError = ''; render(); return; }
     if (button.hasAttribute('data-go-list')) { viewState = 'list'; message = ''; saveError = ''; render(); return; }
@@ -2698,8 +2710,33 @@ if (typeof document !== 'undefined') {
   });
 
   document.addEventListener('click', (event) => {
+    if (bulkMenuOpen && !event.target.closest('.bulk-menu-anchor')) {
+      bulkMenuOpen = false;
+      const menu = panel.querySelector('.bulk-popover');
+      if (menu) menu.hidden = true;
+      panel.querySelector('[data-toggle-bulk-menu]')?.setAttribute('aria-expanded', 'false');
+    }
     if (event.target.closest('[data-review-zoom-close]') || event.target.id === 'ocrZoomOverlay') closeZoom();
   });
+  document.addEventListener('keydown', (event) => {
+    if (!bulkMenuOpen) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      bulkMenuOpen = false;
+      panel.querySelector('.bulk-popover').hidden = true;
+      const trigger = panel.querySelector('[data-toggle-bulk-menu]');
+      trigger?.setAttribute('aria-expanded', 'false');
+      trigger?.focus();
+    } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      event.preventDefault();
+      const options = [...panel.querySelectorAll('.bulk-popover [role="menuitem"]:not(:disabled)')];
+      if (!options.length) return;
+      const index = options.indexOf(document.activeElement);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 : event.key === 'ArrowDown' ? (index + 1) % options.length : (index < 0 ? options.length - 1 : (index - 1 + options.length) % options.length);
+      options[next].focus();
+    }
+  }, true);
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') closeZoom();
   });

@@ -213,6 +213,7 @@ async function interactionCheck() {
   const vm = require('node:vm');
   const fs = require('node:fs');
   const listeners = {};
+  const documentListeners = {};
   const backupCalls = [];
   let dialogChoice = 'cancel';
   let lastDialog;
@@ -230,16 +231,17 @@ async function interactionCheck() {
     addEventListener: (name, handler) => { (listeners[name] ||= []).push(handler); },
   };
   const document = {
-    activeElement: node, getElementById: (id) => id === 'ocrReviewPanel' ? panel : node, querySelector: () => node, addEventListener() {},
+    activeElement: node, getElementById: (id) => id === 'ocrReviewPanel' ? panel : node, querySelector: () => node, addEventListener: (name, handler) => { (documentListeners[name] ||= []).push(handler); },
     body: { appendChild() {} },
     createElement: () => {
       const handlers = {};
       return lastDialog = {
-        innerHTML: '', returnValue: '', addEventListener: (name, fn) => { handlers[name] = fn; },
+        innerHTML: '', returnValue: '', setAttribute() {}, addEventListener: (name, fn) => { handlers[name] = fn; },
         querySelector: () => node, remove() {},
         close(value = '') { this.returnValue = value; handlers.close(); },
         showModal() { if (dialogChoice !== null) this.close(dialogChoice); },
         choose(value) { handlers.click({ target: { closest: () => ({ dataset: { choice: value } }) } }); },
+        backdrop() { handlers.click({ target: this }); },
       };
     },
   };
@@ -336,6 +338,7 @@ async function interactionCheck() {
       closest: () => ({
         dataset,
         disabled: false,
+        setAttribute() {},
         hasAttribute: (name) => attributes.includes(name),
       }),
     },
@@ -427,7 +430,7 @@ async function interactionCheck() {
   // 0 changes state: open preview before staging anything
   await window.openOcrReview('fixture.json');
   assert.match(panel.innerHTML, /Duyệt &amp; Sửa Sub/);
-  assert.match(panel.innerHTML, /Áp dụng tất cả sửa chữ \(2\)/);
+  assert.match(panel.innerHTML, /Sửa chữ theo đề xuất[\s\S]*?bulk-menu-count">2/);
   assert.match(panel.innerHTML, /Thừa ký tự/);
 
   await click({}, ['data-go-preview']);
@@ -554,7 +557,15 @@ async function interactionCheck() {
     { original: '你这个媳妇什么样子自己清楚、—', ocrReview: { suggestion: { kind: 'trim', keep: '你这个媳妇什么样子自己清楚', stableFrames: 2, locked: false } } },
   ];
   await window.openOcrReview('fixture.json');
-  await click({}, ['data-bulk-apply']);
+  await selectCategory('mismatch');
+  assert.match(panel.innerHTML, /Sửa chữ <span>2<\/span>/);
+  assert.match(panel.innerHTML, /data-open-item="ocr:0"/);
+  await selectCategory('noise');
+  assert.match(panel.innerHTML, /Nhiễu <span>0<\/span>/);
+  assert.doesNotMatch(panel.innerHTML, /data-open-item="ocr:0"/);
+  dialogChoice = 'confirm';
+  await click({ bulkCategory: 'replace' }, ['data-bulk-category']);
+  dialogChoice = 'cancel';
   await click({}, ['data-go-preview']);
   assert.match(panel.innerHTML, /2 cue/);
   assert.match(panel.innerHTML, /这是你身为晚辈的礼/);
@@ -566,19 +577,72 @@ async function interactionCheck() {
   assert.equal(committed[0].original, '这是你身为晚辈的礼');
   assert.equal(committed[1].original, '你这个媳妇什么样子自己清楚');
 
+  // Menu and each tab stage exactly the same candidates, independent of the segment.
+  fixture.cues = [
+    { ...cue, startMs: 0, endMs: 1000 },
+    { ...backgroundCue, original: 'logo', startMs: 1000, endMs: 2000 },
+    { ...backgroundCue, original: '一二三四', startMs: 2000, endMs: 3000 },
+    { original: 'long dialogue', startMs: 3000, endMs: 4000 },
+    { original: 'short', startMs: 3900, endMs: 5000, ocrReview: { suggestion: { kind: 'duplicate' } } },
+  ];
+  for (const [kind, tab] of [['replace', 'mismatch'], ['noise', 'noise'], ['duplicate', 'duplicate']]) {
+    const results = [];
+    for (const source of ['pending', tab]) {
+      await window.openOcrReview('fixture.json');
+      await selectCategory(source);
+      if (source !== 'pending') await click({ pendingView: 'all' });
+      dialogChoice = 'confirm';
+      await click({ bulkCategory: kind }, ['data-bulk-category']);
+      dialogChoice = 'cancel';
+      await click({}, ['data-go-preview']);
+      committed = null;
+      await click({}, ['data-commit-save']);
+      results.push(Array.from(committed, (change) => [change.action, change.cueIndex]));
+    }
+    assert.deepEqual(results[0], results[1], `${kind}: menu and tab candidates`);
+  }
+
+  // Every cancellation path leaves pending changes and history untouched.
+  for (const cancellation of ['cancel', 'escape', 'backdrop']) {
+    await window.openOcrReview('fixture.json');
+    const before = panel.innerHTML;
+    dialogChoice = null;
+    const pendingDialog = click({ bulkCategory: 'replace' }, ['data-bulk-category']);
+    if (cancellation === 'cancel') lastDialog.choose('cancel');
+    else if (cancellation === 'escape') lastDialog.close();
+    else lastDialog.backdrop();
+    await pendingDialog;
+    assert.equal(panel.innerHTML, before, `${cancellation}: no changes`);
+    dialogChoice = 'cancel';
+  }
+  fixture.cues = [{ ...backgroundCue, original: 'logo' }];
+  await window.openOcrReview('fixture.json');
+  dialogChoice = null;
+  const zeroSkipped = click({ bulkCategory: 'noise' }, ['data-bulk-category']);
+  assert.match(lastDialog.innerHTML, /Không có mục nào bị bỏ qua/);
+  assert.match(lastDialog.innerHTML, /Xoá 1 cue/);
+  lastDialog.choose('cancel');
+  await zeroSkipped;
+  dialogChoice = 'cancel';
+  await click({}, ['data-toggle-bulk-menu']);
+  let prevented = false, stopped = false;
+  documentListeners.keydown[0]({ key: 'Escape', preventDefault() { prevented = true; }, stopImmediatePropagation() { stopped = true; } });
+  assert.equal(prevented && stopped, true, 'menu Escape must not reach review close');
+  assert.match(panel.innerHTML, /Duyệt &amp; Sửa Sub/);
+
   // Bulk controls count actionable suggestions and disable empty actions.
   fixture.cues = [{ original: 'ordinary text' }];
   await window.openOcrReview('fixture.json');
-  assert.match(panel.innerHTML, /<button[^>]*disabled[^>]*>Áp dụng tất cả sửa chữ \(0\)<\/button>/);
-  assert.match(panel.innerHTML, /class="action-footer review-list-footer"[\s\S]*?data-bulk-apply[\s\S]*?class="footer-sep"[\s\S]*?data-undo/);
+  for (const category of ['replace', 'noise', 'duplicate']) assert.match(panel.innerHTML, new RegExp(`data-bulk-category="${category}" disabled`));
+  assert.match(panel.innerHTML, /class="action-footer review-list-footer"[\s\S]*?data-toggle-bulk-menu[\s\S]*?class="footer-sep"[\s\S]*?data-undo/);
   assert.doesNotMatch(panel.innerHTML.match(/<div class="filter-strip">[\s\S]*?<\/div>\s*<\/div>/)[0], /data-bulk-/);
-  for (const [category, label] of [['duplicate', 'Gộp tất cả cue trùng'], ['noise', 'Xoá tất cả nhiễu']]) {
+  for (const [category, label] of [['mismatch', 'Sửa chữ'], ['duplicate', 'Gộp cue trùng'], ['noise', 'Xoá nhiễu']]) {
     await selectCategory(category);
-    assert.match(panel.innerHTML, new RegExp(`<button[^>]*disabled[^>]*>${label} \\(0\\)</button>`));
-    assert.match(panel.innerHTML, /class="action-footer review-list-footer"[\s\S]*?data-bulk-apply[\s\S]*?data-bulk-category=[\s\S]*?class="footer-sep"[\s\S]*?data-undo/);
+    assert.match(panel.innerHTML, new RegExp(`<button[^>]*disabled[^>]*>${label} \\(0(?: cặp| cue)?\\)</button>`));
+    assert.match(panel.innerHTML, /class="action-footer review-list-footer"[\s\S]*?data-bulk-category=[\s\S]*?class="footer-sep"[\s\S]*?data-undo/);
   }
   await selectCategory('decided');
-  assert.match(panel.innerHTML, /class="action-footer review-list-footer"[\s\S]*?data-bulk-apply[\s\S]*?class="footer-sep"[\s\S]*?data-undo/);
+  assert.doesNotMatch(panel.innerHTML, /data-bulk-category|data-toggle-bulk-menu/);
   assert.doesNotMatch(panel.innerHTML, /Thay tất cả đề xuất/);
 
   fixture.cues = [previous, duplicate, { ...duplicate, original: 'giữa', startMs: 3000 }, { ...duplicate, original: 'cuối', startMs: 4000 }];
@@ -630,7 +694,7 @@ async function interactionCheck() {
   await window.openOcrReview('fixture.json');
   await selectCategory('noise');
   assert.match(panel.innerHTML, /title="Bỏ qua khi xoá tất cả[^\"]*">Cần xem tay/);
-  assert.match(panel.innerHTML, /Xoá tất cả nhiễu \(1\)/);
+  assert.match(panel.innerHTML, /Xoá nhiễu \(1 cue\)/);
 
   // A duplicate bulk action stages a merge, not a text replacement.
   fixture.cues = [
@@ -639,7 +703,7 @@ async function interactionCheck() {
   ];
   await window.openOcrReview('fixture.json');
   await selectCategory('duplicate');
-  assert.match(panel.innerHTML, /Gộp tất cả cue trùng \(1\)/);
+  assert.match(panel.innerHTML, /Gộp cue trùng \(1 cặp\)/);
   await bulkCategory('duplicate');
   await click({}, ['data-go-preview']);
   committed = null;
@@ -687,7 +751,7 @@ async function interactionCheck() {
   await click({ stage: 'delete' });
   await click({}, ['data-go-list']);
   await bulkCategory('duplicate');
-  assert.match(panel.innerHTML, /(?:bỏ qua[^<]*1|1[^<]*bỏ qua)/i);
+  assert.match(panel.innerHTML, /Xung đột/);
   await click({}, ['data-go-preview']);
   committed = null;
   await click({}, ['data-commit-save']);
@@ -702,11 +766,11 @@ async function interactionCheck() {
   ];
   await window.openOcrReview('fixture.json');
   await selectCategory('noise');
-  assert.match(panel.innerHTML, /Xoá tất cả nhiễu \(2\)/);
+  assert.match(panel.innerHTML, /Xoá nhiễu \(2 cue\)/);
   await bulkCategory('noise');
   // One undo reverts the whole batch, not only its last cue.
   await click({}, ['data-undo']);
-  assert.match(panel.innerHTML, /Xoá tất cả nhiễu \(2\)/);
+  assert.match(panel.innerHTML, /Xoá nhiễu \(2 cue\)/);
   await click({}, ['data-go-preview']);
   assert.match(panel.innerHTML, /Chưa có thay đổi/);
   await click({}, ['data-go-list']);
