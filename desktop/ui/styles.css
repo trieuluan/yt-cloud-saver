@@ -11156,6 +11156,12 @@ body.tp-cinema-active .sidebar .drive-status.connected {
   background: linear-gradient(90deg, rgba(255,255,255,0.04), rgba(255,255,255,0.08), rgba(255,255,255,0.04));
   border: 1px solid rgba(255, 255, 255, 0.05);
 }
+.ocr-loading-status { display: flex; align-items: center; gap: 10px; color: var(--sub-text-2); font-weight: 600; }
+.ocr-loading-status .spinner { margin: 0; }
+.ocr-loading-skeleton { display: flex; flex-direction: column; gap: 10px; }
+.ocr-loading-skeleton .sk-row { height: 54px; }
+.ocr-loading-skeleton .ocr-loading-heading { height: 30px; width: 42%; margin-bottom: 4px; }
+@media (prefers-reduced-motion: reduce) { .ocr-loading-status .spinner { animation: none; } }
 
 .jump-latest-pill {
   position: absolute;

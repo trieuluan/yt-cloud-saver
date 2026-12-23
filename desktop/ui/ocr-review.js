@@ -1838,7 +1838,19 @@ if (typeof document !== 'undefined') {
     if (!fileName) return;
     if (!bundle) {
       renderedViewState = null;
-      panel.innerHTML = `<div class="detail-body"><div class="ocr-review-empty" role="status">${escape(message || 'Đang tải dữ liệu…')}</div><button type="button" class="sub-btn" data-close>‹ Thư viện</button></div>`;
+      panel.innerHTML = `
+        <div class="app-topbar"><div class="topbar-left">
+          <button type="button" class="back-btn" data-close>‹ Thư viện</button>
+          <div class="title-stack"><div class="app-h1">Duyệt &amp; Sửa Sub</div></div>
+        </div></div>
+        <div class="detail-body">
+          ${message ? `<div class="state-banner error" role="status"><div class="state-banner-body"><div class="state-banner-title">Không thể tải dữ liệu</div><div class="state-banner-desc">${escape(message)}</div></div></div>` : `
+            <div class="ocr-loading-status" role="status"><span class="spinner" aria-hidden="true"></span><span>Đang tải dữ liệu…</span></div>
+            <div class="ocr-loading-skeleton" aria-hidden="true">
+              <div class="sk-row ocr-loading-heading"></div>
+              <div class="sk-row"></div><div class="sk-row"></div><div class="sk-row"></div><div class="sk-row"></div>
+            </div>`}
+        </div>`;
       return;
     }
     if (viewState === 'history') {

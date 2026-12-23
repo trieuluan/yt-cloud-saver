@@ -259,6 +259,8 @@ async function interactionCheck() {
   let cleanupRequested = false;
   const recovered = [];
   let frameError = null;
+  let rejectLoad;
+  let deferLoad = false;
   const invoke = async (command, args) => {
     if (command === 'get_ocr_evidence_image') throw new Error('missing image');
     if (command === 'recover_ocr_frame') {
@@ -267,6 +269,7 @@ async function interactionCheck() {
       return 'data:image/jpeg;base64,fixture';
     }
     if (command === 'get_queue_snapshot') {
+      if (deferLoad) return new Promise((resolve, reject) => { rejectLoad = reject; });
       if (args.fileName === 'clean.json') {
         return { bundle: { title: 'Clean Video', videoId: 'CwO-1ztHrm0', source: 'hardsub-ocr', cues: [{ original: 'line 1', translated: 'dòng 1' }], signs: [] }, decisions: [], token: 'clean-token', unresolved: 0 };
       }
@@ -313,6 +316,19 @@ async function interactionCheck() {
   };
   const window = {};
   vm.runInNewContext(fs.readFileSync(require.resolve('./ocr-review.js'), 'utf8'), { window, document, invoke, SubtitleStatus: require('./subtitle-status.js'), escapeHtml: (value) => String(value), console });
+
+  deferLoad = true;
+  const loading = window.openOcrReview('fixture.json');
+  assert.match(panel.innerHTML, /role="status"[^>]*>.*spinner/s);
+  assert.match(panel.innerHTML, /sk-row/);
+  assert.match(panel.innerHTML, /data-close/);
+  rejectLoad(new Error('fixture offline'));
+  await loading;
+  assert.match(panel.innerHTML, /Không thể tải dữ liệu/);
+  assert.match(panel.innerHTML, /fixture offline/);
+  assert.match(panel.innerHTML, /data-close/);
+  assert.doesNotMatch(panel.innerHTML, /spinner|sk-row/);
+  deferLoad = false;
 
   const click = (dataset, attributes = []) => listeners.click[1]({
     target: {
