@@ -2542,6 +2542,7 @@ async fn translate_cue_batches<F: Fn(TranslateEvent)>(
             let end = range.end.min(all.len());
             &all[start..end]
         });
+        let _batch_guard = register_active_batch(video_id, &latest_cfg.target_lang, active_run_id, batch);
         translate_batch_exact(
             latest_cfg,
             batch,
@@ -3884,6 +3885,7 @@ where
         let src_label = if any_gap_fill { "hardsub-ocr+whisper" } else { "hardsub-ocr" };
         for batch in pending_raw.chunks_mut(TRANSLATE_BATCH_SIZE) {
             let prev_context = build_prev_context(&translated_all, &memory);
+            let _batch_guard = register_active_batch(video_id, &config.target_lang, active_run_id, batch);
             match translate_batch_exact(config, batch, &prev_context, title_opt, &mut memory, None).await {
                 Ok(()) => {
                     for cue in batch.iter_mut() {
@@ -4172,6 +4174,7 @@ where
                 let end = (start + batch.len()).min(all.len());
                 &all[start.min(all.len())..end]
             });
+            let _batch_guard = register_active_batch(video_id, &latest_cfg.target_lang, active_run_id, batch);
             if let Err(tr_err) = translate_batch_exact(
                 &latest_cfg,
                 batch,
@@ -6168,6 +6171,7 @@ where
             format!("Translating batch {}/{total_batches} ({pct}%)", b_idx + 1),
         ));
         let prev_context = build_prev_context(&translated_all, &memory);
+        let _batch_guard = register_active_batch(video_id, &latest_cfg.target_lang, active_run_id, chunk);
         translate_batch_exact(
             &latest_cfg,
             chunk,
@@ -7182,6 +7186,67 @@ pub struct TranslationDetailContext {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone)]
+struct ActiveTranslateBatch {
+    seq: u64,
+    run_id: Option<String>,
+    cues: Vec<(u64, String)>,
+}
+
+static ACTIVE_BATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static ACTIVE_TRANSLATE_BATCHES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, ActiveTranslateBatch>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn active_batch_key(video_id: &str, target_lang: &str) -> String {
+    let lang_norm = lang_key(target_lang)
+        .map(str::to_string)
+        .unwrap_or_else(|| target_lang.trim().to_lowercase());
+    format!("{video_id}::{lang_norm}")
+}
+
+struct ActiveBatchGuard {
+    key: String,
+    seq: u64,
+}
+
+impl Drop for ActiveBatchGuard {
+    fn drop(&mut self) {
+        let mut map = ACTIVE_TRANSLATE_BATCHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.get(&self.key).is_some_and(|b| b.seq == self.seq) {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn register_active_batch(
+    video_id: &str,
+    target_lang: &str,
+    run_id: Option<&str>,
+    batch: &[SubtitleCue],
+) -> ActiveBatchGuard {
+    let key = active_batch_key(video_id, target_lang);
+    let seq = ACTIVE_BATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let cues = batch
+        .iter()
+        .map(|c| (c.start_ms, c.original.clone()))
+        .collect();
+    let mut map = ACTIVE_TRANSLATE_BATCHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.insert(
+        key.clone(),
+        ActiveTranslateBatch {
+            seq,
+            run_id: run_id.map(str::to_owned),
+            cues,
+        },
+    );
+    ActiveBatchGuard { key, seq }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobCueRow {
@@ -7191,6 +7256,8 @@ pub struct JobCueRow {
     pub original: String,
     pub translated: String,
     pub state: CueState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub translating: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
 }
@@ -7226,6 +7293,9 @@ pub struct TranslationDetailMeta {
     pub bundle_partial: bool,
     pub raw_cue_count: usize,
     pub translated_cue_count: usize,
+    pub translating_cue_count: usize,
+    pub active_batch_start_idx: Option<usize>,
+    pub active_batch_end_idx: Option<usize>,
     pub failed_cue_count: usize,
     pub sign_count: usize,
     pub subtitle_decision: Option<String>,
@@ -7344,6 +7414,7 @@ fn cue_from_bundle_row(idx: usize, cue: &SubtitleCue) -> JobCueRow {
         original: cue.original.clone(),
         translated: cue.translated.clone(),
         state: cue.state,
+        translating: false,
         speaker: cue.speaker.clone(),
     }
 }
@@ -7382,6 +7453,9 @@ pub fn read_translation_detail_snapshot(
         bundle_partial: false,
         raw_cue_count: 0,
         translated_cue_count: 0,
+        translating_cue_count: 0,
+        active_batch_start_idx: None,
+        active_batch_end_idx: None,
         failed_cue_count: 0,
         sign_count: 0,
         subtitle_decision: ctx.subtitle_decision.clone(),
@@ -7410,12 +7484,35 @@ pub fn read_translation_detail_snapshot(
     let raw_stat = stat_cursor(&raw_path);
     let bundle_stat = stat_cursor(&bundle_path);
 
+    let is_terminal = matches!(ctx.status.as_str(), "done" | "error" | "cancelled");
+    let active_batch: Option<ActiveTranslateBatch> = if is_terminal {
+        None
+    } else {
+        let key = active_batch_key(video_id, &ctx.target_lang);
+        ACTIVE_TRANSLATE_BATCHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .filter(|b| run_id_matches(b.run_id.as_deref(), ctx))
+            .cloned()
+    };
+
+    let (req_bundle_base, req_batch_seq) = match req.bundle_cursor.as_deref() {
+        Some(c) => match c.rsplit_once("@b") {
+            Some((base, seq_str)) => (Some(base), seq_str.parse::<u64>().ok()),
+            None => (Some(c), None),
+        },
+        None => (None, None),
+    };
+    let expected_batch_seq = active_batch.as_ref().map(|b| b.seq);
+
     let raw_match = cursor_matches_stat(req.raw_cursor.as_deref(), raw_stat.as_deref(), true);
-    let bundle_match = cursor_matches_stat(
-        req.bundle_cursor.as_deref(),
-        bundle_stat.as_deref(),
-        ctx.status != "done",
-    );
+    let bundle_match = req_batch_seq == expected_batch_seq
+        && cursor_matches_stat(
+            req_bundle_base,
+            bundle_stat.as_deref(),
+            ctx.status != "done",
+        );
 
     if raw_match && bundle_match {
         return Ok(TranslationDetailResponse {
@@ -7439,7 +7536,7 @@ pub fn read_translation_detail_snapshot(
         },
     };
 
-    let (bundle_cursor, bundle_opt) = match bundle_stat {
+    let (bundle_base_cursor, bundle_opt) = match bundle_stat {
         None => ("none".to_string(), None),
         Some(stat) => match load_cached_subtitles(data_dir, video_id, &ctx.target_lang) {
             Some(bundle) if is_bundle_cache_eligible(&bundle_path, &bundle, ctx) => {
@@ -7448,8 +7545,12 @@ pub fn read_translation_detail_snapshot(
             _ => (format!("stale:{stat}"), None),
         },
     };
+    let bundle_cursor = match &active_batch {
+        Some(b) => format!("{bundle_base_cursor}@b{}", b.seq),
+        None => bundle_base_cursor,
+    };
 
-    let cues: Vec<JobCueRow> = match (&raw_opt, &bundle_opt) {
+    let mut cues: Vec<JobCueRow> = match (&raw_opt, &bundle_opt) {
         (Some(raw), Some(bundle)) => {
             let mut by_key: HashMap<(u64, String), &SubtitleCue> = HashMap::new();
             let mut by_start: HashMap<u64, &SubtitleCue> = HashMap::new();
@@ -7478,6 +7579,7 @@ pub fn read_translation_detail_snapshot(
                             original: r.original.clone(),
                             translated: tr.translated.clone(),
                             state: tr.state,
+                            translating: false,
                             speaker: tr.speaker.clone().or_else(|| r.speaker.clone()),
                         }
                     } else {
@@ -7488,6 +7590,7 @@ pub fn read_translation_detail_snapshot(
                             original: r.original.clone(),
                             translated: String::new(),
                             state: CueState::Pending,
+                            translating: false,
                             speaker: r.speaker.clone(),
                         }
                     }
@@ -7511,11 +7614,25 @@ pub fn read_translation_detail_snapshot(
                 original: c.original.clone(),
                 translated: String::new(),
                 state: CueState::Pending,
+                translating: false,
                 speaker: c.speaker.clone(),
             })
             .collect(),
         (None, None) => Vec::new(),
     };
+
+    if let Some(ref batch) = active_batch {
+        let active_set: std::collections::HashSet<(u64, &str)> = batch
+            .cues
+            .iter()
+            .map(|(ms, orig)| (*ms, orig.as_str()))
+            .collect();
+        for cue in &mut cues {
+            if cue.state == CueState::Pending && active_set.contains(&(cue.start_ms, cue.original.as_str())) {
+                cue.translating = true;
+            }
+        }
+    }
 
     let signs: Vec<JobSignRow> = match (&raw_opt, &bundle_opt) {
         (Some(raw), Some(bundle)) => {
@@ -7558,6 +7675,18 @@ pub fn read_translation_detail_snapshot(
         .iter()
         .filter(|c| matches!(c.state, CueState::Final | CueState::Passthrough))
         .count();
+    let mut translating_cue_count = 0usize;
+    let mut active_batch_start_idx: Option<usize> = None;
+    let mut active_batch_end_idx: Option<usize> = None;
+    for cue in &cues {
+        if cue.translating {
+            translating_cue_count += 1;
+            if active_batch_start_idx.is_none() {
+                active_batch_start_idx = Some(cue.idx);
+            }
+            active_batch_end_idx = Some(cue.idx);
+        }
+    }
     let failed_cue_count = cues.iter().filter(|c| c.state == CueState::Failed).count();
     let scanned_ms = raw_opt
         .as_ref()
@@ -7595,6 +7724,9 @@ pub fn read_translation_detail_snapshot(
         bundle_partial: bundle_opt.as_ref().is_some_and(|b| b.partial),
         raw_cue_count: cues.len(),
         translated_cue_count,
+        translating_cue_count,
+        active_batch_start_idx,
+        active_batch_end_idx,
         failed_cue_count,
         sign_count: signs.len(),
         subtitle_decision: ctx.subtitle_decision.clone(),
@@ -10144,5 +10276,133 @@ mod version_label_tests {
         assert_eq!(parsed.total_duration_ms, None);
         assert_eq!(parsed.run_id, None);
         assert_eq!(parsed.cues.len(), 1);
+    }
+
+    #[test]
+    fn active_batch_guard_tracks_translating_cues_and_clears_on_drop() {
+        let dir = std::env::temp_dir().join(format!("ytcs-active-batch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let vid = "vid_active_batch";
+        let c1 = SubtitleCue {
+            start_ms: 1000,
+            end_ms: 2000,
+            original: "Line 1".into(),
+            translated: String::new(),
+            state: CueState::Pending,
+            user_edited: false,
+            id: String::new(),
+            version: 0,
+            speaker: None,
+            ocr_review: None,
+        };
+        let c2 = SubtitleCue {
+            start_ms: 3000,
+            end_ms: 4000,
+            original: "Line 2".into(),
+            translated: String::new(),
+            state: CueState::Pending,
+            user_edited: false,
+            id: String::new(),
+            version: 0,
+            speaker: None,
+            ocr_review: None,
+        };
+        save_raw_cache_full(
+            &dir,
+            vid,
+            "hardsub-ocr",
+            None,
+            None,
+            &[],
+            &[c1.clone(), c2.clone()],
+            true,
+            1,
+            2,
+            None,
+            Some(4000),
+            Some(8000),
+            Some("run-a"),
+        )
+        .unwrap();
+
+        let ctx_a = TranslationDetailContext {
+            job_id: "job_a".into(),
+            kind: "translate".into(),
+            status: "downloading".into(),
+            video_id: Some(vid.into()),
+            target_lang: "Vietnamese".into(),
+            subtitle_decision: None,
+            translation_run_id: Some("run-a".into()),
+            resume_from_run_id: None,
+            ocr_mode: None,
+            created_at: "2026-12-23T00:00:00Z".into(),
+        };
+
+        {
+            let _guard = register_active_batch(vid, "Vietnamese", Some("run-a"), &[c2.clone()]);
+            let snap1 = read_translation_detail_snapshot(
+                &dir,
+                &ctx_a,
+                &TranslationDetailRequest {
+                    job_id: "job_a".into(),
+                    raw_cursor: None,
+                    bundle_cursor: None,
+                },
+            )
+            .unwrap();
+            assert!(!snap1.unchanged);
+            assert!(snap1.bundle_cursor.contains("@b"));
+            assert_eq!(snap1.meta.translating_cue_count, 1);
+            assert_eq!(snap1.meta.active_batch_start_idx, Some(2));
+            assert_eq!(snap1.meta.active_batch_end_idx, Some(2));
+            assert!(!snap1.cues[0].translating);
+            assert!(snap1.cues[1].translating);
+
+            // Same cursors while same batch is active -> unchanged: true.
+            let snap2 = read_translation_detail_snapshot(
+                &dir,
+                &ctx_a,
+                &TranslationDetailRequest {
+                    job_id: "job_a".into(),
+                    raw_cursor: Some(snap1.raw_cursor.clone()),
+                    bundle_cursor: Some(snap1.bundle_cursor.clone()),
+                },
+            )
+            .unwrap();
+            assert!(snap2.unchanged);
+
+            // Terminal status must NOT show translating cues.
+            let mut done_ctx = ctx_a.clone();
+            done_ctx.status = "done".into();
+            let snap_done = read_translation_detail_snapshot(
+                &dir,
+                &done_ctx,
+                &TranslationDetailRequest {
+                    job_id: "job_a".into(),
+                    raw_cursor: None,
+                    bundle_cursor: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(snap_done.meta.translating_cue_count, 0);
+            assert!(snap_done.cues.iter().all(|c| !c.translating));
+        }
+
+        // Guard dropped -> batch cleared and bundle_cursor returns to "none".
+        let snap_after = read_translation_detail_snapshot(
+            &dir,
+            &ctx_a,
+            &TranslationDetailRequest {
+                job_id: "job_a".into(),
+                raw_cursor: None,
+                bundle_cursor: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(snap_after.bundle_cursor, "none");
+        assert_eq!(snap_after.meta.translating_cue_count, 0);
+        assert!(snap_after.cues.iter().all(|c| !c.translating));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

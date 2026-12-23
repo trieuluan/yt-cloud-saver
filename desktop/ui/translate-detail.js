@@ -15,7 +15,40 @@ const TranslateDetail = (() => {
     checkCircle: '<svg class="dp-banner-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.8"/><path d="m5.5 8.1 1.7 1.7 3.3-3.6"/></svg>',
     chevronRight: '<svg class="ui-ico" style="width:12px;height:12px" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>',
     arrowDown: '<svg class="ui-ico" style="width:13px;height:13px" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3.2v9.4m0 0L4.4 9M8 12.6l3.6-3.6"/></svg>',
+    arrowUp: '<svg class="ui-ico" style="width:12px;height:12px" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3m0 0L4.5 6.5M8 3l3.5 3.5"/></svg>',
     retry: '<svg class="ui-ico" style="width:12px;height:12px" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5.2A5.3 5.3 0 0 0 3.6 4.4M3 2.5v2.5h2.5"/><path d="M3 10.8a5.3 5.3 0 0 0 9.4.8"/></svg>',
+  };
+
+  const cueIdentityKey = (cue) => `${Number(cue?.startMs) || 0}:${String(cue?.original || '')}`;
+
+  const computeFrontierTarget = (items = []) => {
+    if (!Array.isArray(items) || !items.length) return { mode: 'bottom', index: 0 };
+    const trIdx = items.findIndex((c) => Boolean(c?.translating));
+    if (trIdx >= 0) {
+      return { mode: 'translating', index: Math.max(0, trIdx - 1) };
+    }
+    let lastDone = -1;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const s = items[i]?.state;
+      if (s === 'final' || s === 'passthrough') {
+        lastDone = i;
+        break;
+      }
+    }
+    let pendIdx = -1;
+    if (lastDone >= 0) {
+      for (let i = lastDone + 1; i < items.length; i += 1) {
+        if (items[i]?.state === 'pending') {
+          pendIdx = i;
+          break;
+        }
+      }
+    }
+    if (pendIdx < 0) pendIdx = items.findIndex((c) => c?.state === 'pending');
+    if (pendIdx >= 0) {
+      return { mode: 'pending', index: Math.max(0, pendIdx - 1) };
+    }
+    return { mode: 'bottom', index: items.length - 1 };
   };
 
   const escapeHtml = (str) => String(str ?? '').replace(/[&<>"']/g, (c) => ({
@@ -68,6 +101,10 @@ const TranslateDetail = (() => {
     search: '',
     autoScroll: true,
     newCueCount: 0,
+    errorCursor: 0,
+    focusedErrorIdx: null,
+    hasLoadedSnapshot: false,
+    justTranslatedUntil: new Map(),
     pollInFlight: false,
     finalSyncDone: false,
     pendingFinalSync: false,
@@ -90,12 +127,36 @@ const TranslateDetail = (() => {
     const prevRawCount = st.cues.length;
     const prevTrCount = st.meta?.translatedCueCount
       ?? st.cues.filter((c) => c.state === 'final' || c.state === 'passthrough').length;
+    const prevStates = new Map();
+    if (st.hasLoadedSnapshot) {
+      for (const c of st.cues) {
+        prevStates.set(cueIdentityKey(c), c.state);
+      }
+    }
 
     st.rawCursor = resp.rawCursor || 'none';
     st.bundleCursor = resp.bundleCursor || 'none';
     st.meta = resp.meta || st.meta;
     st.cues = Array.isArray(resp.cues) ? resp.cues : [];
     st.signs = Array.isArray(resp.signs) ? resp.signs : [];
+
+    const nowMs = Date.now();
+    if (st.justTranslatedUntil instanceof Map) {
+      for (const [k, exp] of st.justTranslatedUntil.entries()) {
+        if (exp <= nowMs) st.justTranslatedUntil.delete(k);
+      }
+      if (st.hasLoadedSnapshot) {
+        for (const c of st.cues) {
+          if (c.state === 'final' || c.state === 'passthrough') {
+            const prev = prevStates.get(cueIdentityKey(c));
+            if (prev === 'pending' || prev === undefined && prevRawCount > 0) {
+              st.justTranslatedUntil.set(cueIdentityKey(c), nowMs + 1400);
+            }
+          }
+        }
+      }
+    }
+    st.hasLoadedSnapshot = true;
 
     if (!st.autoScroll && st.activeTab === 'cues') {
       const nextTrCount = st.meta?.translatedCueCount
@@ -320,6 +381,10 @@ const TranslateDetail = (() => {
 
     const lastTrCue = [...st.cues].reverse().find((c) => c.state === 'final' || c.state === 'passthrough');
     const trPct = rawCount > 0 ? Math.min(100, Math.round((trCount / rawCount) * 100)) : (status === 'done' ? 100 : 0);
+    const translatingCount = Number(meta.translatingCueCount ?? st.cues.filter((c) => c.translating).length) || 0;
+    const batchStart = meta.activeBatchStartIdx;
+    const batchEnd = meta.activeBatchEndIdx;
+    const waitingCount = Math.max(0, pendingCount - translatingCount);
     let trLane;
     if (status === 'done') {
       const reviewPending = st.matchedSub
@@ -353,12 +418,17 @@ const TranslateDetail = (() => {
         fill: isCloud ? 'fill-cloud' : 'fill-translate',
       };
     } else {
+      const batchRange = translatingCount > 0 && batchStart && batchEnd
+        ? (batchStart === batchEnd ? `lô #${batchStart}` : `lô #${batchStart}–#${batchEnd}`)
+        : '';
       trLane = {
         label: `Dịch ${formatNum(trCount)} / ${formatNum(rawCount)} cue`,
-        val: lastTrCue ? `tới ${formatTime(lastTrCue.endMs)}` : 'Đang chờ',
+        val: batchRange || (lastTrCue ? `tới ${formatTime(lastTrCue.endMs)}` : 'Đang chờ'),
         pct: trPct,
         laneCls: '',
-        sub: `${formatNum(trCount)} đã dịch · ${formatNum(pendingCount)} đang chờ dịch`,
+        sub: translatingCount > 0
+          ? `${formatNum(trCount)} xong · ${formatNum(translatingCount)} đang gửi AI · ${formatNum(waitingCount)} chờ tới lượt`
+          : `${formatNum(trCount)} đã dịch · ${formatNum(pendingCount)} chờ tới lượt`,
         fill: status === 'cancelled' ? 'fill-cancel' : isCloud ? 'fill-cloud' : 'fill-translate',
       };
     }
@@ -435,7 +505,11 @@ const TranslateDetail = (() => {
     else if (status === 'error' || failedTrack) footLeft = 'Đã dừng do lỗi — dữ liệu đã quét được giữ lại';
     else if (status === 'cancelled') footLeft = 'Bản nháp đã lưu tạm cho lần chạy lại';
     else if (rawCount === 0) footLeft = 'Chưa có câu thoại — sẽ tự hiện ngay khi quét xong đoạn đầu';
-    else if (!st.autoScroll) footLeft = 'Đã tạm dừng tự cuộn — bấm nút nổi để về cue mới nhất';
+    else if (!st.autoScroll) {
+      footLeft = translatingCount > 0
+        ? 'Đã tạm dừng tự cuộn — bấm nút nổi để về cue đang dịch'
+        : 'Đã tạm dừng tự cuộn — bấm nút nổi để về cue mới nhất';
+    }
     else if (isWhisperOnly) footLeft = 'Dữ liệu câu thoại được cập nhật khi xong mỗi phần âm thanh';
 
     const langPair = (typeof TranslateQueue !== 'undefined' && job.quality)
@@ -515,8 +589,10 @@ const TranslateDetail = (() => {
     const updateJumpPill = () => {
       if (!jumpBtnEl) return;
       if (state.activeTab === 'cues' && !state.autoScroll && state.cues.length > 0) {
+        const hasTranslating = Number(state.meta?.translatingCueCount || 0) > 0 || state.cues.some((c) => c.translating);
+        const baseLabel = hasTranslating ? 'Về cue đang dịch' : 'Về cue mới nhất';
         const suffix = state.newCueCount > 0 ? ` · +${state.newCueCount} cue mới` : '';
-        jumpBtnEl.innerHTML = `${ICONS.arrowDown}<span>Về cue mới nhất${escapeHtml(suffix)}</span>`;
+        jumpBtnEl.innerHTML = `${ICONS.arrowDown}<span>${baseLabel}${escapeHtml(suffix)}</span>`;
         jumpBtnEl.classList.remove('hidden');
       } else {
         jumpBtnEl.classList.add('hidden');
@@ -534,16 +610,39 @@ const TranslateDetail = (() => {
       v.first = first;
       v.last = last;
 
+      const nowMs = Date.now();
+      const batchStart = state.meta?.activeBatchStartIdx;
+      const batchEnd = state.meta?.activeBatchEndIdx;
+
       const rowsHtml = v.items.slice(first, last).map((c) => {
-        const rowCls = c.state === 'failed' ? 'is-failed' : '';
+        const isDone = c.state === 'final' || c.state === 'passthrough';
+        const isFailed = c.state === 'failed';
+        const isTranslating = !isDone && !isFailed && Boolean(c.translating);
+        const isJustTranslated = isDone && (state.justTranslatedUntil?.get(cueIdentityKey(c)) || 0) > nowMs;
+        const isErrorFocus = isFailed && state.focusedErrorIdx === c.idx;
+        const clsList = [];
+        if (isFailed) clsList.push('is-failed');
+        if (isErrorFocus) clsList.push('is-error-focus');
+        if (isTranslating) clsList.push('is-translating');
+        if (isJustTranslated) clsList.push('is-just-translated');
+        const rowCls = clsList.join(' ');
         const { cls: spkCls, label: spkLabel } = formatSpeakerLabel(c.speaker);
-        let viCell = '';
-        if (c.state === 'final' || c.state === 'passthrough') {
-          viCell = `<div class="cue-vi">${escapeHtml(c.translated)}</div>`;
-        } else if (c.state === 'failed') {
-          viCell = '<div class="cue-failed-tag">Lỗi dịch · giữ gốc</div><div class="cue-failed-orig">Bấm Thử lại Dịch để dịch tiếp</div>';
+        let bodyCell = '';
+        if (isDone) {
+          if (isJustTranslated) {
+            bodyCell = `<div class="cue-vi-row"><span class="just-tag">Vừa dịch</span><div class="cue-vi animate-reveal">${escapeHtml(c.translated)}</div></div>`;
+          } else {
+            bodyCell = `<div class="cue-vi">${escapeHtml(c.translated)}</div>`;
+          }
+        } else if (isFailed) {
+          bodyCell = `<span class="cue-failed-tag">${ICONS.alert}<span>Lỗi dịch · tạm giữ chữ gốc</span></span><div class="cue-failed-hint">Bấm Thử lại Dịch ở trên để dịch bù</div>`;
+        } else if (isTranslating) {
+          const rangeText = c.idx === batchStart && batchEnd && batchEnd >= batchStart
+            ? (batchStart === batchEnd ? ` · Lô #${batchStart}` : ` · Lô #${batchStart}–#${batchEnd}`)
+            : '';
+          bodyCell = `<div class="cue-translating-line"><span class="translating-pill"><span class="live-pulse-dot"></span>Đang dịch AI${escapeHtml(rangeText)}</span><span class="shimmer-bar${c.idx % 2 === 0 ? ' short' : ''}"></span></div>`;
         } else {
-          viCell = '<span class="cue-pending-pill">Đang chờ dịch</span>';
+          bodyCell = '<span class="cue-pending-pill">Chờ tới lượt</span>';
         }
         return `
           <div class="cue-row ${rowCls}" data-cue-idx="${c.idx}">
@@ -552,12 +651,22 @@ const TranslateDetail = (() => {
               <span class="cue-ts">${formatTime(c.startMs)}</span>
               ${spkLabel ? `<span class="cue-spk ${spkCls}">${escapeHtml(spkLabel)}</span>` : ''}
             </div>
-            <div class="cue-orig">${escapeHtml(c.original)}</div>
-            <div>${viCell}</div>
+            <div class="cue-content">
+              <div class="cue-orig">${escapeHtml(c.original)}</div>
+              ${bodyCell}
+            </div>
           </div>`;
       }).join('');
 
-      scrollEl.innerHTML = `<div style="height:${v.offsets[first]}px"></div>${rowsHtml}<div style="height:${v.offsets[v.items.length] - v.offsets[last]}px"></div>`;
+      const showEos = last === v.items.length
+        && !state.search.trim()
+        && isTerminalStatus(state.jobSnapshot?.status)
+        && state.cues.length > 0;
+      const eosHtml = showEos
+        ? `<div class="cue-eos-marker">${ICONS.check}<span>Đã hiển thị trọn ${formatNum(v.items.length)} câu thoại · Cuối video (${formatTime(v.items[v.items.length - 1].endMs)})</span></div>`
+        : '';
+
+      scrollEl.innerHTML = `<div style="height:${v.offsets[first]}px"></div>${rowsHtml}${eosHtml}<div style="height:${v.offsets[v.items.length] - v.offsets[last]}px"></div>`;
 
       const anchor = cueOffsetIndex(v.offsets, top);
       let delta = 0;
@@ -579,7 +688,7 @@ const TranslateDetail = (() => {
           cnt += 1;
         }
         if (cnt > 0 && !v.calibrated) {
-          const avg = Math.max(60, Math.round(sum / cnt));
+          const avg = Math.max(66, Math.round(sum / cnt));
           v.calibrated = true;
           for (let i = 0; i < v.items.length; i += 1) {
             if (i < first || i >= last) v.heights[i] = avg;
@@ -597,16 +706,31 @@ const TranslateDetail = (() => {
 
     const scrollToFrontier = () => {
       if (!virtualView || !virtualView.items.length || !scrollEl) return;
-      let targetIdx = virtualView.items.findIndex((c) => c.state === 'failed');
-      if (targetIdx < 0) targetIdx = virtualView.items.findIndex((c) => c.state === 'pending');
-      if (targetIdx < 0) targetIdx = Math.max(0, virtualView.items.length - 6);
-      const showIdx = Math.max(0, targetIdx - 2);
+      const target = computeFrontierTarget(virtualView.items);
+      if (target.mode === 'bottom') {
+        const viewH = scrollEl.clientHeight || 420;
+        const estMaxTop = Math.max(0, (virtualView.offsets[virtualView.items.length] || 0) - viewH);
+        virtualView.skipDeltaOnce = true;
+        scrollEl.scrollTop = estMaxTop;
+        renderVirtualWindow(true);
+        const totalHeight = Math.max(
+          Number(scrollEl.scrollHeight) || 0,
+          virtualView.offsets[virtualView.items.length] || 0,
+        );
+        const exactMaxTop = Math.max(0, totalHeight - viewH);
+        if (Math.abs((scrollEl.scrollTop || 0) - exactMaxTop) > 1) {
+          virtualView.skipDeltaOnce = true;
+          scrollEl.scrollTop = exactMaxTop;
+          renderVirtualWindow(true);
+        }
+        return;
+      }
       virtualView.skipDeltaOnce = true;
-      scrollEl.scrollTop = virtualView.offsets[showIdx] || 0;
+      scrollEl.scrollTop = virtualView.offsets[target.index] || 0;
       renderVirtualWindow(true);
       if (virtualView.calibrated) {
         virtualView.skipDeltaOnce = true;
-        scrollEl.scrollTop = virtualView.offsets[showIdx] || 0;
+        scrollEl.scrollTop = virtualView.offsets[target.index] || 0;
         renderVirtualWindow(true);
       }
     };
@@ -687,6 +811,9 @@ const TranslateDetail = (() => {
 
     const renderTabs = () => {
       if (!tabsBarEl) return;
+      const sortChip = state.activeTab === 'cues'
+        ? `<span class="dp-sort-chip">${ICONS.arrowUp}<span>Sắp xếp: thời gian tăng</span></span>`
+        : '';
       tabsBarEl.innerHTML = `
         <div class="dp-tabs" role="tablist" aria-label="Chi tiết tiến trình">
           <button type="button" class="dp-tab${state.activeTab === 'cues' ? ' active' : ''}" role="tab" aria-selected="${state.activeTab === 'cues'}" data-dp-tab="cues">
@@ -698,6 +825,7 @@ const TranslateDetail = (() => {
             <span class="dp-tab-cnt">${formatNum(state.signs.length)}</span>
           </button>
         </div>
+        ${sortChip}
       `;
     };
 
@@ -716,11 +844,17 @@ const TranslateDetail = (() => {
           </div>
         `;
       } else {
+        const failedCues = state.cues.filter((c) => c.state === 'failed');
+        const nextErr = failedCues.length ? failedCues[state.errorCursor % failedCues.length] : null;
+        const errJumpHtml = nextErr
+          ? `<button type="button" id="dpJumpErrorBtn" class="dp-tool-pill is-error-jump" title="Chuyển tới câu thoại lỗi">${ICONS.alert}<span>${failedCues.length} lỗi · Tới #${nextErr.idx}</span></button>`
+          : '';
         toolbarEl.innerHTML = `
           <div class="dp-search-wrap">
             ${ICONS.search}
             <input class="dp-search-input" id="dpSearchInput" type="search" value="${escapeHtml(state.search)}" placeholder="Tìm chữ gốc, bản dịch, mốc thời gian..." />
           </div>
+          ${errJumpHtml}
           <button type="button" id="dpAutoScrollBtn" class="btn-ghost ${state.autoScroll ? 'is-on' : 'is-paused'}" aria-pressed="${state.autoScroll}">
             <span class="auto-dot"></span>
             <span>${state.autoScroll ? 'Tự cuộn' : 'Tạm dừng'}</span>
@@ -793,7 +927,13 @@ const TranslateDetail = (() => {
       }
 
       colHeadEl.className = 'dp-col-head';
-      colHeadEl.innerHTML = '<span>Thời gian</span><span>Chữ gốc</span><span>Bản dịch</span>';
+      colHeadEl.innerHTML = `
+        <div class="dp-col-head-left"><span>#Cue · Thời gian</span></div>
+        <div class="dp-col-head-right">
+          <span>Chữ gốc &amp; Bản dịch</span>
+          <span class="sub-note">Thứ tự video tăng dần (#1 → #${formatNum(state.cues.length)})</span>
+        </div>
+      `;
       const items = filterCues();
       if (!items.length) {
         virtualView = null;
@@ -873,6 +1013,10 @@ const TranslateDetail = (() => {
         state.search = '';
         state.autoScroll = true;
         state.newCueCount = 0;
+        state.errorCursor = 0;
+        state.focusedErrorIdx = null;
+        state.hasLoadedSnapshot = false;
+        state.justTranslatedUntil = new Map();
         state.pollInFlight = false;
         state.finalSyncDone = false;
         state.pendingFinalSync = nextTerminal;
@@ -964,10 +1108,35 @@ const TranslateDetail = (() => {
     });
 
     toolbarEl?.addEventListener('click', (e) => {
+      if (e.target.closest('#dpJumpErrorBtn')) {
+        const failedCues = state.cues.filter((c) => c.state === 'failed');
+        if (!failedCues.length) return;
+        const posInErr = state.errorCursor % failedCues.length;
+        const targetCue = failedCues[posInErr];
+        state.errorCursor = (posInErr + 1) % failedCues.length;
+        state.focusedErrorIdx = targetCue.idx;
+        state.autoScroll = false;
+        if (state.search.trim()) state.search = '';
+        const vm = buildViewModel(state);
+        renderToolbar(vm);
+        renderTable(vm, true);
+        if (virtualView && virtualView.items.length && scrollEl) {
+          const itemPos = virtualView.items.findIndex((c) => c.idx === targetCue.idx);
+          if (itemPos >= 0) {
+            const showIdx = Math.max(0, itemPos - 1);
+            virtualView.skipDeltaOnce = true;
+            scrollEl.scrollTop = virtualView.offsets[showIdx] || 0;
+            renderVirtualWindow(true);
+          }
+        }
+        updateJumpPill();
+        return;
+      }
       if (e.target.closest('#dpAutoScrollBtn')) {
         state.autoScroll = !state.autoScroll;
         if (state.autoScroll) {
           state.newCueCount = 0;
+          state.focusedErrorIdx = null;
           scrollToFrontier();
         }
         const vm = buildViewModel(state);
@@ -1060,6 +1229,7 @@ const TranslateDetail = (() => {
     canOpenForJob,
     applySnapshot,
     cueOffsetIndex,
+    computeFrontierTarget,
     formatTime,
     createController,
   };

@@ -876,6 +876,37 @@ async function interactionCheck() {
   assert.match(panel.innerHTML, /Ẩn chữ trang trí trên áo \(1\)/);
   await click({ openItem: 'sign:0' });
   assert.match(panel.innerHTML, /data-frame-source="sign" data-frame-index="0" data-frame-file=""/);
+  assert.match(panel.innerHTML, /data-sign-stage/);
+
+  // Contained image rect & sign box clamping across 9:16, 16:9, 4:3, 21:9
+  assert.deepEqual(OcrReview.computeContainedImageRect(580, 220, 360, 640), {
+    left: 228.125,
+    top: 0,
+    width: 123.75,
+    height: 220,
+  });
+  assert.deepEqual(OcrReview.computeContainedImageRect(580, 220, 1920, 1080), {
+    left: 94.44444444444446,
+    top: 0,
+    width: 391.1111111111111,
+    height: 220,
+  });
+  const r43 = OcrReview.computeContainedImageRect(400, 220, 400, 300);
+  assert.ok(Math.abs(r43.left - 160 / 3) < 1e-9);
+  assert.ok(Math.abs(r43.top) < 1e-9);
+  assert.ok(Math.abs(r43.width - 880 / 3) < 1e-9);
+  assert.ok(Math.abs(r43.height - 220) < 1e-9);
+  assert.deepEqual(OcrReview.computeContainedImageRect(500, 220, 2100, 900), {
+    left: 0,
+    top: 2.857142857142861,
+    width: 500,
+    height: 214.28571428571428,
+  });
+  const topEdgeBox = OcrReview.computeSignBoxStyle({ top: 0, height: 220 }, { xPct: 90, yPct: 4, wPct: 25, hPct: 12 });
+  assert.equal(topEdgeBox.widthPct, 10);
+  assert.equal(topEdgeBox.flipLabelBelow, true);
+  const midBox = OcrReview.computeSignBoxStyle({ top: 0, height: 220 }, { xPct: 10, yPct: 66, wPct: 76, hPct: 13.5 });
+  assert.equal(midBox.flipLabelBelow, false);
   await click({}, ['data-go-list']);
   await click({ signApprove: '0' });
   assert.match(panel.innerHTML, /Đã đánh dấu Duyệt #S001/);

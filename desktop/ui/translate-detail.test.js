@@ -138,7 +138,7 @@ test('virtual window & cueOffsetIndex bound DOM rows for 2500 cues and handle Es
   const renderedRows = (scrollEl.innerHTML.match(/class="cue-row /g) || []).length;
   assert.ok(renderedRows > 0 && renderedRows <= 30, `expected bounded DOM rows (<=30), got ${renderedRows}`);
   assert.equal(headEl.innerHTML.includes('Đang dịch lô'), false);
-  assert.equal(scrollEl.innerHTML.includes('Đang chờ dịch'), true);
+  assert.equal(scrollEl.innerHTML.includes('Chờ tới lượt'), true);
 
   // Manual wheel pauses autoScroll and shows jump pill.
   scrollEl.listeners.wheel();
@@ -281,4 +281,154 @@ test('running -> done/error performs one post-terminal fetch (even with in-fligh
     signs: [],
   }, true);
   assert.equal(ctrl.shouldPoll(), false);
+});
+
+test('computeFrontierTarget prioritizes translating batch over old failed cues and scrolls to bottom when complete', () => {
+  assert.deepEqual(
+    TranslateDetail.computeFrontierTarget([
+      { idx: 1, state: 'failed' },
+      { idx: 2, state: 'final' },
+      { idx: 3, state: 'pending', translating: true },
+      { idx: 4, state: 'pending' },
+    ]),
+    { mode: 'translating', index: 1 },
+  );
+  assert.deepEqual(
+    TranslateDetail.computeFrontierTarget([
+      { idx: 1, state: 'failed' },
+      { idx: 2, state: 'final' },
+      { idx: 3, state: 'pending' },
+    ]),
+    { mode: 'pending', index: 1 },
+  );
+  assert.deepEqual(
+    TranslateDetail.computeFrontierTarget([
+      { idx: 1, state: 'final' },
+      { idx: 2, state: 'final' },
+      { idx: 3, state: 'passthrough' },
+    ]),
+    { mode: 'bottom', index: 2 },
+  );
+});
+
+test('error jump button cycles failed cues separately, translating cues reveal cleanly, and 3000 cues stay virtualized', () => {
+  const makeEl = (id = '') => ({
+    id,
+    innerHTML: '',
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 420,
+    classList: {
+      set: new Set(),
+      add(c) { this.set.add(c); },
+      remove(c) { this.set.delete(c); },
+      contains(c) { return this.set.has(c); },
+    },
+    listeners: {},
+    addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    querySelectorAll() { return []; },
+    querySelector() { return { focus() {} }; },
+    firstElementChild: null,
+    lastElementChild: null,
+  });
+
+  const panelEl = makeEl('translateDetailPanel');
+  const scrimEl = makeEl('translateDetailScrim');
+  const headEl = makeEl('dpHead');
+  const tabsBarEl = makeEl('dpTabsBar');
+  const toolbarEl = makeEl('dpToolbar');
+  const colHeadEl = makeEl('dpColHead');
+  const scrollEl = makeEl('dpScroll');
+  const jumpBtnEl = makeEl('jumpLatestBtn');
+  const footEl = makeEl('dpFoot');
+
+  const ctrl = TranslateDetail.createController({
+    panelEl,
+    scrimEl,
+    headEl,
+    tabsBarEl,
+    toolbarEl,
+    colHeadEl,
+    scrollEl,
+    jumpBtnEl,
+    footEl,
+  });
+
+  const cues = Array.from({ length: 3000 }, (_, i) => ({
+    idx: i + 1,
+    startMs: i * 2500,
+    endMs: i * 2500 + 2000,
+    original: `Orig ${i + 1}`,
+    translated: i < 2990 && i !== 18 && i !== 20 ? `Dịch ${i + 1}` : '',
+    state: i === 18 || i === 20 ? 'failed' : i < 2990 ? 'final' : 'pending',
+    translating: i >= 2990 && i < 2993,
+  }));
+
+  ctrl.openJob({
+    id: 'job_3k',
+    kind: 'translate',
+    videoId: 'v3k',
+    quality: 'Vietnamese',
+    status: 'downloading',
+    title: '3k Video',
+  }, { focusClose: false });
+
+  // Initial snapshot must NOT mark already-done cues as just-translated.
+  ctrl.applySnapshot({
+    unchanged: false,
+    rawCursor: '1:1',
+    bundleCursor: '1:2@b1',
+    meta: {
+      jobId: 'job_3k',
+      rawCueCount: 3000,
+      translatedCueCount: 2988,
+      translatingCueCount: 3,
+      activeBatchStartIdx: 2991,
+      activeBatchEndIdx: 2993,
+      failedCueCount: 2,
+    },
+    cues,
+    signs: [],
+  });
+
+  assert.equal(scrollEl.innerHTML.includes('is-just-translated'), false);
+  assert.equal(scrollEl.innerHTML.includes('Đang dịch AI · Lô #2991–#2993'), true);
+  assert.equal(toolbarEl.innerHTML.includes('2 lỗi · Tới #19'), true);
+  const renderedRows = (scrollEl.innerHTML.match(/class="cue-row /g) || []).length;
+  assert.ok(renderedRows > 0 && renderedRows <= 30, `expected bounded DOM rows (<=30), got ${renderedRows}`);
+
+  // Clicking #dpJumpErrorBtn pauses autoScroll and cycles #19 -> #21.
+  toolbarEl.listeners.click({ target: { closest: (sel) => (sel === '#dpJumpErrorBtn' ? {} : null) } });
+  assert.equal(ctrl.state.autoScroll, false);
+  assert.equal(ctrl.state.focusedErrorIdx, 19);
+  assert.equal(toolbarEl.innerHTML.includes('2 lỗi · Tới #21'), true);
+  assert.equal(jumpBtnEl.innerHTML.includes('Về cue đang dịch'), true);
+
+  toolbarEl.listeners.click({ target: { closest: (sel) => (sel === '#dpJumpErrorBtn' ? {} : null) } });
+  assert.equal(ctrl.state.focusedErrorIdx, 21);
+
+  // Batch finishes -> #2991..#2993 transition to just-translated with reveal animation.
+  const nextCues = cues.map((c) => (
+    c.idx >= 2991 && c.idx <= 2993
+      ? { ...c, translated: `Mới ${c.idx}`, state: 'final', translating: false }
+      : c
+  ));
+  ctrl.applySnapshot({
+    unchanged: false,
+    rawCursor: '1:1',
+    bundleCursor: '1:3',
+    meta: {
+      jobId: 'job_3k',
+      rawCueCount: 3000,
+      translatedCueCount: 2991,
+      translatingCueCount: 0,
+      failedCueCount: 2,
+    },
+    cues: nextCues,
+    signs: [],
+  });
+  jumpBtnEl.listeners.click();
+  assert.equal(ctrl.state.autoScroll, true);
+  assert.equal(scrollEl.innerHTML.includes('Vừa dịch'), true);
+  assert.equal(scrollEl.innerHTML.includes('animate-reveal'), true);
 });

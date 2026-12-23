@@ -268,7 +268,44 @@ const OcrReview = (() => {
     const match = entries.find((item) => item.id === targetId || item.mergedFrom?.some((m) => m.id === targetId));
     return match ? match.historyKey : null;
   };
-  return { duplicateLabels, isDuplicate, hanCount, safeTrim, differs, canApply, actionable, problemLabel, categoryOf, evidenceStats, matches, bulk, undoEntries, previousDecision, isOcrSource, jobCaches, hasReview, reviewQueue, signCues, originalParts, isProtected, nextPending, firstPending, snapshotState, decisionChanges, items, key, status, counts, filtered, jumpIndex, charDiffHtml, resolveViewState, summarizeHistory, filterHistoryEntries, findHistoryJumpTarget };
+  const computeContainedImageRect = (containerW, containerH, naturalW, naturalH) => {
+    const cw = Math.max(0, Number(containerW) || 0);
+    const ch = Math.max(0, Number(containerH) || 0);
+    const nw = Number(naturalW) || 0;
+    const nh = Number(naturalH) || 0;
+    if (!cw || !ch) return { left: 0, top: 0, width: 0, height: 0 };
+    if (nw <= 0 || nh <= 0) return { left: 0, top: 0, width: cw, height: ch };
+    const scale = Math.min(cw / nw, ch / nh);
+    const width = nw * scale;
+    const height = nh * scale;
+    return {
+      left: (cw - width) * 0.5,
+      top: (ch - height) * 0.5,
+      width,
+      height,
+    };
+  };
+  const computeSignBoxStyle = (imageRect, sign = {}) => {
+    const pct = (value, fallback) => {
+      const n = Number(value);
+      return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : fallback;
+    };
+    const xPct = pct(sign.xPct, 10);
+    const yPct = pct(sign.yPct, 10);
+    const wPct = Math.min(pct(sign.wPct, 15), 100 - xPct);
+    const hPct = Math.min(pct(sign.hPct, 8), 100 - yPct);
+    const rTop = Number(imageRect?.top) || 0;
+    const rHeight = Number(imageRect?.height) || 0;
+    const boxTop = rTop + (rHeight * yPct) / 100;
+    return {
+      leftPct: xPct,
+      topPct: yPct,
+      widthPct: wPct,
+      heightPct: hPct,
+      flipLabelBelow: boxTop < 22,
+    };
+  };
+  return { duplicateLabels, isDuplicate, hanCount, safeTrim, differs, canApply, actionable, problemLabel, categoryOf, evidenceStats, matches, bulk, undoEntries, previousDecision, isOcrSource, jobCaches, hasReview, reviewQueue, signCues, originalParts, isProtected, nextPending, firstPending, snapshotState, decisionChanges, items, key, status, counts, filtered, jumpIndex, charDiffHtml, resolveViewState, summarizeHistory, filterHistoryEntries, findHistoryJumpTarget, computeContainedImageRect, computeSignBoxStyle };
 })();
 
 if (typeof module !== 'undefined') module.exports = OcrReview;
@@ -469,12 +506,83 @@ if (typeof document !== 'undefined') {
 
   const findItem = (items, keyStr) => items.find((it) => OcrReview.key(it) === keyStr) || items[0] || null;
 
+  const syncSignFrameStages = () => {
+    if (!panel?.querySelectorAll) return;
+    for (const stage of panel.querySelectorAll('[data-sign-stage]')) {
+      const viewport = stage.parentElement;
+      const img = viewport?.querySelector('img');
+      if (!viewport || !img) continue;
+      const cw = viewport.clientWidth || 0;
+      const ch = viewport.clientHeight || 0;
+      const nw = img.naturalWidth || 0;
+      const nh = img.naturalHeight || 0;
+      if (!cw || !ch || !nw || !nh) {
+        stage.classList?.add('is-unmeasured');
+        continue;
+      }
+      const rect = OcrReview.computeContainedImageRect(cw, ch, nw, nh);
+      stage.style.left = `${rect.left}px`;
+      stage.style.top = `${rect.top}px`;
+      stage.style.width = `${rect.width}px`;
+      stage.style.height = `${rect.height}px`;
+      stage.classList?.remove('is-unmeasured');
+
+      const liveBox = stage.querySelector('.sign-bbox-live');
+      if (liveBox) {
+        const label = liveBox.querySelector('.sign-bbox-label');
+        const yPct = parseFloat(liveBox.style.top) || 0;
+        const boxTop = rect.top + (rect.height * yPct) / 100;
+        label?.classList?.toggle('flip-below', boxTop < 22);
+      }
+
+      const simBox = stage.querySelector('.sign-overlay-sim');
+      if (simBox) {
+        const hPct = parseFloat(simBox.style.height) || parseFloat(simBox.style.minHeight) || 8;
+        const boxH = (rect.height * hPct) / 100;
+        let size = Math.max(8, Math.min(24, Math.round(boxH * 0.62), Math.round(rect.width / 28)));
+        simBox.style.fontSize = `${size}px`;
+        while (size > 8 && (simBox.scrollHeight > simBox.clientHeight || simBox.scrollWidth > simBox.clientWidth)) {
+          size = Math.max(8, size - 1);
+          simBox.style.fontSize = `${size}px`;
+        }
+      }
+    }
+  };
+
+  let signResizeObserver = null;
+  let signResizeBound = false;
+  const attachSignObservers = () => {
+    if (typeof ResizeObserver !== 'undefined' && !signResizeObserver && panel) {
+      signResizeObserver = new ResizeObserver(() => syncSignFrameStages());
+      signResizeObserver.observe(panel);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !signResizeBound) {
+      window.addEventListener('resize', syncSignFrameStages);
+      signResizeBound = true;
+    }
+  };
+  const detachSignObservers = () => {
+    if (signResizeObserver) {
+      signResizeObserver.disconnect();
+      signResizeObserver = null;
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function' && signResizeBound) {
+      window.removeEventListener('resize', syncSignFrameStages);
+      signResizeBound = false;
+    }
+  };
+
   const hydrateEvidenceImages = () => {
     for (const img of panel.querySelectorAll('[data-evidence]')) {
       const file = img.dataset.evidence;
       if (!file) continue;
       evidenceUrl(file)
-        .then((url) => { if (img.isConnected) img.src = url; })
+        .then((url) => {
+          if (!img.isConnected) return;
+          img.addEventListener?.('load', syncSignFrameStages, { once: true });
+          img.src = url;
+          if (img.complete) syncSignFrameStages();
+        })
         .catch(() => {
           if (img.isConnected) img.style.display = 'none';
         });
@@ -494,7 +602,13 @@ if (typeof document !== 'undefined') {
       };
       const image = img.dataset.frameFile ? evidenceUrl(img.dataset.frameFile).catch(recover) : recover();
       image.then((url) => {
-        if (img.isConnected) { img.src = url; img.parentElement.querySelector('[data-frame-status]')?.remove(); }
+        if (!img.isConnected) return;
+        if (source === 'sign') {
+          img.addEventListener?.('load', syncSignFrameStages, { once: true });
+        }
+        img.src = url;
+        img.parentElement.querySelector('[data-frame-status]')?.remove();
+        if (source === 'sign' && img.complete) syncSignFrameStages();
       }).catch((error) => {
         if (!img.isConnected) return;
         img.style.display = 'none';
@@ -502,6 +616,7 @@ if (typeof document !== 'undefined') {
         if (status) status.textContent = String(error?.message || error || 'Không thể trích frame');
       });
     }
+    syncSignFrameStages();
   };
 
   const renderFrameCard = (cue, compact = false) => {
@@ -569,8 +684,9 @@ if (typeof document !== 'undefined') {
       const subLineHtml = status === 'approved' && viText
         ? `<strong>Bản dịch:</strong> ${escape(viText)}`
         : escape(s.note || (status === 'approved' ? 'Sẽ dịch AI khi bấm Lưu file sub' : 'Chưa dịch AI · Bấm Duyệt để dịch và hiển thị'));
+      const boxStyle = OcrReview.computeSignBoxStyle({ top: 0, height: 40 }, s);
       const thumbHtml = s.evidenceFile
-        ? `<div class="queue-thumb"><img data-evidence="${escape(s.evidenceFile)}" alt=""><div class="bbox-tag" style="left:${Number(s.xPct || 0).toFixed(1)}%;top:${Number(s.yPct || 0).toFixed(1)}%;width:${Number(s.wPct || 10).toFixed(1)}%;height:${Number(s.hPct || 10).toFixed(1)}%;"></div></div>`
+        ? `<div class="queue-thumb queue-thumb-sign"><img data-evidence="${escape(s.evidenceFile)}" alt=""><div class="sign-frame-stage is-unmeasured" data-sign-stage><div class="bbox-tag" style="left:${boxStyle.leftPct.toFixed(1)}%;top:${boxStyle.topPct.toFixed(1)}%;width:${boxStyle.widthPct.toFixed(1)}%;height:${boxStyle.heightPct.toFixed(1)}%;"></div></div></div>`
         : `<div class="queue-thumb-empty">Chữ<br>cảnh</div>`;
       const confPill = `<span class="swatch-pill"><span class="swatch-dot" style="background:${escape(s.bgHex || '#111827')}"></span>${Number(s.confidence || 0) > 0 ? `conf ${Number(s.confidence).toFixed(2)}` : escape(s.bgHex || '')}</span>`;
       return `
@@ -770,16 +886,20 @@ if (typeof document !== 'undefined') {
         </div>
 
         <div class="frame-card">
-          <div class="frame-viewport" style="height:220px;padding:0;display:block;">
+          <div class="frame-viewport sign-frame-viewport" style="height:220px;padding:0;display:block;">
             <img data-frame-source="sign" data-frame-index="${item.index}" data-frame-file="${escape(s.evidenceFile || '')}" alt="Frame Chữ cảnh" style="object-fit:contain;background:#0e1014;">
             <span class="frame-chip" data-frame-status role="status">Đang tìm frame trên máy…</span>
             <div class="frame-osd">
               <span class="frame-chip">Frame @ ${time(Math.round((s.startMs + s.endMs) / 2))} · (${Number(s.xPct || 0).toFixed(1)}%, ${Number(s.yPct || 0).toFixed(1)}%)</span>
               <button type="button" class="frame-chip${signOverlayPreview ? ' active' : ''}" data-toggle-sign-sim>${signOverlayPreview ? '👁 Đang xem thẻ dịch đè thử' : '👁 Xem thử thẻ dịch đè lên khung'}</button>
             </div>
-            ${signOverlayPreview
-              ? `<div class="sign-overlay-sim" style="left:${Number(s.xPct || 10).toFixed(1)}%;top:${Number(s.yPct || 10).toFixed(1)}%;min-width:${Number(s.wPct || 15).toFixed(1)}%;min-height:${Number(s.hPct || 8).toFixed(1)}%;background:${escape(s.bgHex || '#111827')};color:${escape(s.fgHex || '#FFFFFF')};font-weight:700;font-size:13px;">${escape(overlayText)}</div>`
-              : `<div class="sign-bbox-live" style="left:${Number(s.xPct || 10).toFixed(1)}%;top:${Number(s.yPct || 10).toFixed(1)}%;width:${Number(s.wPct || 15).toFixed(1)}%;height:${Number(s.hPct || 8).toFixed(1)}%;"><span class="sign-bbox-label">#S${pad3(item.index + 1)} · conf ${Number(s.confidence || 0).toFixed(2)}</span></div>`}
+            ${(() => {
+              const b = OcrReview.computeSignBoxStyle({ top: 0, height: 220 }, s);
+              const overlayEl = signOverlayPreview
+                ? `<div class="sign-overlay-sim" style="left:${b.leftPct.toFixed(1)}%;top:${b.topPct.toFixed(1)}%;width:${b.widthPct.toFixed(1)}%;height:${b.heightPct.toFixed(1)}%;background:${escape(s.bgHex || '#111827')};color:${escape(s.fgHex || '#FFFFFF')};font-weight:700;font-size:13px;">${escape(overlayText)}</div>`
+                : `<div class="sign-bbox-live" style="left:${b.leftPct.toFixed(1)}%;top:${b.topPct.toFixed(1)}%;width:${b.widthPct.toFixed(1)}%;height:${b.heightPct.toFixed(1)}%;"><span class="sign-bbox-label${b.flipLabelBelow ? ' flip-below' : ''}">#S${pad3(item.index + 1)} · conf ${Number(s.confidence || 0).toFixed(2)}</span></div>`;
+              return `<div class="sign-frame-stage is-unmeasured" data-sign-stage>${overlayEl}</div>`;
+            })()}
           </div>
           <div class="frame-caption-bar">
             <span>${s.evidenceFile ? 'Ảnh bằng chứng lưu kèm ứng viên chữ cảnh' : 'Frame từ video gốc trên máy'}</span>
@@ -1947,6 +2067,7 @@ if (typeof document !== 'undefined') {
       if (choice !== 'discard') return false;
     }
     closeZoom();
+    detachSignObservers();
     focusActivity(false);
     panel.classList.add('hidden');
     fileName = null;
@@ -1988,6 +2109,7 @@ if (typeof document !== 'undefined') {
     backupLimit = null;
     pendingBackupAction = null;
     focusActivity(true);
+    attachSignObservers();
     panel.classList.remove('hidden');
     render();
     try {
