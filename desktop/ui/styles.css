@@ -2804,6 +2804,12 @@ select:focus {
   object-position: center;
 }
 
+.frame-viewport img.frame-slide-old {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
 .frame-osd {
   position: absolute;
   top: 8px;
@@ -2877,6 +2883,31 @@ button.frame-chip.active {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.frame-slider { cursor: grab; touch-action: pan-y; user-select: none; }
+.frame-slider.is-dragging { cursor: grabbing; }
+.frame-slider img { user-select: none; -webkit-user-drag: none; }
+.frame-drag-neighbor { position: absolute; inset: 0; background: #0a0c10; pointer-events: none; }
+.ocr-review .frame-slider .frame-arrow {
+  position: absolute; top: 50%; z-index: 3; transform: translateY(-50%);
+  width: 36px; height: 36px; padding: 8px; border-radius: 50% !important;
+  background: rgba(9, 11, 15, .72) !important; border: 1px solid rgba(255, 255, 255, .2) !important;
+  color: #fff; opacity: .65; box-shadow: 0 2px 8px rgba(0, 0, 0, .3);
+}
+.frame-arrow[hidden] { display: none !important; }
+.frame-arrow-prev { left: 10px; }
+.frame-arrow-next { right: 10px; }
+.frame-arrow svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.frame-slider:hover .frame-arrow, .frame-slider:focus-within .frame-arrow { opacity: 1; }
+.frame-arrow:focus-visible, .frame-slider:focus-visible { outline: 2px solid var(--accent-2); outline-offset: -2px; }
+.frame-caption-multiple { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); container-type: inline-size; }
+.frame-caption-multiple > span { overflow: visible; text-overflow: clip; }
+.frame-navigation { display: inline-flex; align-items: center; gap: 6px; flex: none; font-variant-numeric: tabular-nums; }
+.frame-dots { display: inline-flex; align-items: center; gap: 4px; }
+.frame-dots i { width: 5px; height: 5px; border-radius: 5px; background: var(--sub-muted); }
+.frame-dots i.active { width: 12px; background: var(--text-1); }
+.frame-caption-extra { justify-self: end; }
+@container (max-width: 420px) { .frame-caption-extra { display: none; } }
 
 /* Single-Frame Workbench (Option A: Left Full Frame, Right Compare/Edit) */
 .single-detail-grid {

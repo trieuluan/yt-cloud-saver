@@ -20,6 +20,7 @@ pub struct OcrVideoSession {
     pub segments: Vec<(f64, f64)>,
     pub duration_ms: Option<u64>,
     pub probe_has_target_hardsub: bool,
+    pub probe_has_han: bool,
 }
 
 /// Builds segment slices `(start_sec, duration_sec)`.
@@ -380,6 +381,40 @@ pub fn merge_roi_frames_into_cues(
     merge_roi_frames_into_cues_for_target(timed_boxes, frame_step_ms, None, false)
 }
 
+fn needs_han_retry(boxes: &[OcrTextBox]) -> bool {
+    boxes.iter().all(|item| crate::ocr::suggestion::han_count(&item.text) == 0)
+        && boxes.iter().any(|item| item.text.chars().any(|ch| ch.is_ascii_alphabetic()))
+}
+
+fn recover_han_dialogue(boxes: Vec<OcrTextBox>, roi: LockedRoiInfo) -> Vec<OcrTextBox> {
+    if roi.height <= 0.0 { return Vec::new(); }
+    boxes.into_iter().filter_map(|mut item| {
+        if item.confidence < 0.6 || crate::ocr::suggestion::han_count(&item.text) < 2
+            || !(0.25..=0.75).contains(&item.center_x())
+            || !(roi.y_top..=roi.y_top + roi.height).contains(&item.center_y()) {
+            return None;
+        }
+        let bottom = ((item.y + item.height - roi.y_top) / roi.height).clamp(0.0, 1.0);
+        item.y = ((item.y - roi.y_top) / roi.height).clamp(0.0, 1.0);
+        item.height = bottom - item.y;
+        (item.height > 0.0).then_some(item)
+    }).collect()
+}
+
+fn retry_han_frames<F>(frames: &mut [(u64, Vec<OcrTextBox>)], sources: &[usize], roi: LockedRoiInfo, mut recognize: F)
+where F: FnMut(usize) -> Option<Vec<OcrTextBox>> {
+    for index in 0..frames.len() {
+        let source = sources[index];
+        if source < index {
+            frames[index].1 = frames[source].1.clone();
+        } else if needs_han_retry(&frames[index].1) {
+            if let Some(boxes) = recognize(index) {
+                frames[index].1.extend(recover_han_dialogue(boxes, roi));
+            }
+        }
+    }
+}
+
 /// Same as `merge_roi_frames_into_cues`, with optional dual-hardsub filtering: when a frame contains
 /// both a distinctive `target_lang` dialogue line and a foreign line (e.g. Vietnamese above Chinese),
 /// drop the foreign line so they are never concatenated together.
@@ -445,9 +480,16 @@ pub fn merge_roi_frames_into_cues_for_target(
                 .unwrap();
             let anchor_y = primary.center_y();
             let anchor_h = primary.height.max(0.05);
+            let character_width = primary.width / crate::ocr::suggestion::han_count(&primary.text).max(1) as f32;
             valid.retain(|b| {
                 std::ptr::eq(*b, primary)
-                    || (!(primary.confidence >= 0.74
+                    || (!(crate::ocr::suggestion::han_count(&primary.text) >= 2
+                        && crate::ocr::suggestion::han_count(&b.text) == 0
+                        && b.text.chars().any(|ch| ch.is_ascii_alphabetic())
+                        && b.text.chars().all(|ch| ch.is_ascii())
+                        && (b.x > primary.x + primary.width + character_width
+                            || primary.x > b.x + b.width + character_width))
+                        && !(primary.confidence >= 0.74
                         && b.height <= primary.height * 0.8
                         && b.width <= primary.width * 0.5
                         && b.y + b.height > primary.y + primary.height + primary.height * 0.3
@@ -502,7 +544,11 @@ pub fn merge_roi_frames_into_cues_for_target(
 
     if frame_lines.len() >= 3 {
         for i in 1..(frame_lines.len() - 1) {
-            if frame_lines[i].1.is_empty()
+            if (frame_lines[i].1.is_empty()
+                || (crate::ocr::suggestion::han_count(&frame_lines[i].1) == 0
+                    && frame_lines[i].1.chars().any(|ch| ch.is_ascii_alphabetic())
+                    && crate::ocr::suggestion::han_count(&frame_lines[i - 1].1) >= 2
+                    && crate::ocr::suggestion::han_count(&frame_lines[i + 1].1) >= 2))
                 && !frame_lines[i - 1].1.is_empty()
                 && !frame_lines[i + 1].1.is_empty()
                 && char_similarity(&frame_lines[i - 1].1, &frame_lines[i + 1].1) >= 0.85
@@ -549,9 +595,11 @@ pub fn merge_roi_frames_into_cues_for_target(
             let na = normalize_ocr_text(&active.best_text);
             let nb = normalize_ocr_text(&text);
             let min_chars = na.chars().count().min(nb.chars().count());
-            let fade_substr = (na.contains(&nb) || nb.contains(&na)) && min_chars >= 2;
+            let same_script = (crate::ocr::suggestion::han_count(&na) > 0)
+                == (crate::ocr::suggestion::han_count(&nb) > 0);
+            let fade_substr = same_script && (na.contains(&nb) || nb.contains(&na)) && min_chars >= 2;
 
-            if ts_ms <= active.end_ms && (sim >= 0.78 || fade_substr) {
+            if ts_ms <= active.end_ms && same_script && (sim >= 0.78 || fade_substr) {
                 active.end_ms = ts_ms + frame_step_ms;
                 active.frame_count += 1;
                 if (fade_substr && nb.chars().count() > na.chars().count())
@@ -609,8 +657,10 @@ pub fn merge_roi_frames_into_cues_for_target(
                 .chars()
                 .count()
                 .min(normalize_ocr_text(&cue.original).chars().count());
-            let same_cue = char_similarity(&prev.original, &cue.original) >= 0.85
-                || (min_len >= 4 && char_bag_overlap(&prev.original, &cue.original) >= 0.72);
+            let same_cue = (crate::ocr::suggestion::han_count(&prev.original) > 0)
+                == (crate::ocr::suggestion::han_count(&cue.original) > 0)
+                && (char_similarity(&prev.original, &cue.original) >= 0.85
+                    || (min_len >= 4 && char_bag_overlap(&prev.original, &cue.original) >= 0.72));
             let mut gap_evidence = false;
             let mut gap_clear = true;
             let mut gap_frames = 0;
@@ -1047,13 +1097,14 @@ where
     let d_dir = data_dir.to_path_buf();
 
     let probe_res = tokio::task::spawn_blocking(
-        move || -> Result<(Option<LockedRoiInfo>, String, bool, bool), String> {
+        move || -> Result<(Option<LockedRoiInfo>, String, bool, bool, bool), String> {
             let mut backend = create_ocr_backend(&d_dir, 0.06)?;
             let engine_name = backend.engine_name().to_string();
             let mut hit_ys: Vec<(f32, f32)> = Vec::new();
             let mut text_counts: HashMap<String, usize> = HashMap::new();
             let mut valid_frames = 0usize;
             let mut foreign_text = false;
+            let mut has_han = false;
             let mut target_text_counts: HashMap<String, usize> = HashMap::new();
             let mut target_valid_frames = 0usize;
 
@@ -1076,6 +1127,7 @@ where
                         let full_h = b.height * band_h;
                         hit_ys.push((full_cy, full_h));
                         foreign_text |= is_foreign_text_for_target(&b.text, &target_lang);
+                        has_han |= crate::ocr::suggestion::han_count(&b.text) >= 2;
                         if is_distinctive_target_text(&b.text, &target_lang) {
                             frame_target_texts.push(norm.clone());
                         }
@@ -1097,7 +1149,7 @@ where
             let distinct_texts = text_counts.len();
             let min_hits = if dur_sec < 20.0 { 1 } else { 2 };
             if valid_frames < min_hits || (valid_frames >= 3 && distinct_texts <= 1) {
-                return Ok((None, engine_name, false, false));
+                return Ok((None, engine_name, false, false, has_han));
             }
             let has_target_hardsub = target_valid_frames >= min_hits
                 && (target_valid_frames < 3 || target_text_counts.len() >= 2);
@@ -1129,6 +1181,7 @@ where
                 engine_name,
                 foreign_text,
                 has_target_hardsub,
+                has_han,
             ))
         },
     )
@@ -1137,10 +1190,10 @@ where
 
     let _ = fs::remove_dir_all(&probe_dir);
 
-    let (locked_roi, engine_name, probe_has_target_hardsub) =
+    let (locked_roi, engine_name, probe_has_target_hardsub, probe_has_han) =
         match probe_res {
-            (Some(roi), eng, _foreign, target_hard) => (roi, eng, target_hard),
-            (None, eng, _, _) => {
+            (Some(roi), eng, _foreign, target_hard, has_han) => (roi, eng, target_hard, has_han),
+            (None, eng, _, _, has_han) => {
                 if !force_ocr && config.ocr_mode != "ocr_only" {
                     if local_video.is_none() {
                         let _ = fs::remove_file(&video_path);
@@ -1165,6 +1218,7 @@ where
                     },
                     eng,
                     false,
+                    has_han,
                 )
             }
         };
@@ -1177,6 +1231,7 @@ where
         segments: build_segment_plan(dur_sec),
         duration_ms: (duration_ms > 0).then_some(duration_ms),
         probe_has_target_hardsub,
+        probe_has_han,
     }))
 }
 
@@ -1410,7 +1465,9 @@ where
         return Err("Failed to extract video frames with ffmpeg".to_string());
     }
 
-    let full_files = if config.ocr_suggestions {
+    let retry_possible = lang_key(&config.whisper_language) == Some("zho")
+        || config.whisper_language.trim().eq_ignore_ascii_case("auto");
+    let full_files = if config.ocr_suggestions || retry_possible {
         crate::ocr::evidence::extract_full_evidence_frames(
             ffmpeg,
             &session.video_path,
@@ -1419,7 +1476,7 @@ where
             &seg_dir,
         )
         .await
-        .unwrap_or_default()
+        .unwrap_or_else(|error| { eprintln!("OCR full-frame extraction failed: {error}"); Vec::new() })
     } else {
         Vec::new()
     };
@@ -1436,6 +1493,9 @@ where
     let upper_ratio = session.locked_roi.y_top;
     let dialogue_band_top = (session.locked_roi.y_top + 0.03).clamp(0.60, 0.88);
     let sign_files_for_worker = sign_files.clone();
+    let full_files_for_worker = full_files.clone();
+    let roi_info = session.locked_roi;
+    let probe_has_han = session.probe_has_han;
 
     let (seg_roi_frames, seg_sign_frames) = tokio::task::spawn_blocking(
         move || -> Result<(Vec<(u64, Vec<OcrTextBox>)>, Vec<(u64, Vec<FrameSignCandidate>)>), String> {
@@ -1443,11 +1503,14 @@ where
             let mut prev_rgb: Option<(u32, u32, Vec<u8>)> = None;
             let mut prev_boxes: Vec<OcrTextBox> = Vec::new();
             let mut roi_res = Vec::with_capacity(roi_files.len());
+            let mut source_frame = Vec::with_capacity(roi_files.len());
+            let mut last_changed = 0usize;
 
             for (f_idx, path) in roi_files.iter().enumerate() {
                 let ts_ms = seg_offset_ms + (f_idx as u64) * 250;
                 let Ok(img) = image::open(path) else {
                     roi_res.push((ts_ms, Vec::new()));
+                    source_frame.push(f_idx);
                     continue;
                 };
                 let rgb = img.to_rgb8();
@@ -1466,14 +1529,32 @@ where
                     .unwrap_or(false);
 
                 if unchanged {
+                    source_frame.push(last_changed);
                     roi_res.push((ts_ms, prev_boxes.clone()));
                 } else {
+                    last_changed = f_idx;
+                    source_frame.push(f_idx);
                     let boxes = roi_backend.recognize_image(&raw, w, h, &lang_hint)?;
                     prev_boxes = boxes.clone();
                     prev_rgb = Some((w, h, raw));
                     roi_res.push((ts_ms, boxes));
                 }
             }
+
+            let chinese = lang_key(&lang_hint) == Some("zho")
+                || (lang_hint.trim().eq_ignore_ascii_case("auto")
+                    && (probe_has_han || roi_res.iter().any(|(_, boxes)| boxes.iter().any(|item| crate::ocr::suggestion::han_count(&item.text) >= 2))));
+            let mut retry_count = 0usize;
+            if chinese && !full_files_for_worker.is_empty() {
+              if let Ok(mut full_backend) = create_ocr_backend(&d_dir, 0.018) {
+                retry_han_frames(&mut roi_res, &source_frame, roi_info, |index| {
+                    let image = image::open(full_files_for_worker.get(index)?).ok()?.to_rgb8();
+                    retry_count += 1;
+                    full_backend.recognize_image(image.as_raw(), image.width(), image.height(), &lang_hint).ok()
+                });
+              }
+            }
+            eprintln!("OCR full-frame retries: {retry_count}");
 
             let mut sign_res = Vec::with_capacity(sign_files_for_worker.len());
             if !sign_files_for_worker.is_empty() && scene_full_mode {
@@ -2081,6 +2162,67 @@ mod tests {
     }
 
     #[test]
+    fn shirt_text_does_not_join_dialogue_or_fade() {
+        let shirt = OcrTextBox { text: "I'm yours".into(), confidence: 0.9, x: 0.16, y: 0.31, width: 0.09, height: 0.05 };
+        let dialogue = |text: &str| OcrTextBox { text: text.into(), confidence: 1.0, x: 0.35, y: 0.3, width: 0.3, height: 0.06 };
+        let frames = vec![(0, vec![shirt.clone(), dialogue("哎这是你画的")]),
+                          (250, vec![shirt.clone(), dialogue("是你给我的烙印不能糊")])];
+        let cues = merge_roi_frames_into_cues(&frames, 250);
+        assert_eq!(cues.iter().map(|cue| cue.original.as_str()).collect::<Vec<_>>(), vec!["哎这是你画的", "是你给我的烙印不能糊"]);
+        let frames = vec![(0, vec![shirt]), (250, vec![dialogue("I'm yours 好的")])];
+        assert_eq!(merge_roi_frames_into_cues(&frames, 250).len(), 2);
+    }
+
+    #[test]
+    fn shirt_geometry_and_latin_interruption() {
+        let shirt = OcrTextBox { text: "I'm yours".into(), confidence: 0.9, x: 0.16, y: 0.35, width: 0.10, height: 0.25 };
+        let dialogue = |text: &str, width: f32| OcrTextBox { text: text.into(), confidence: 1.0, x: 0.5 - width / 2.0, y: 0.56, width, height: 0.22 };
+        let first = dialogue("哎这是你画的", 0.19);
+        let second = dialogue("是你给我的烙印不能糊", 0.32);
+        let frames = vec![(0, vec![shirt.clone(), first.clone()]), (250, vec![shirt.clone(), second.clone()])];
+        let cues = merge_roi_frames_into_cues(&frames, 250);
+        assert_eq!(cues.iter().map(|cue| cue.original.as_str()).collect::<Vec<_>>(), ["哎这是你画的", "是你给我的烙印不能糊"]);
+        let frames = vec![(0, vec![first.clone()]), (250, vec![shirt.clone()]), (500, vec![first.clone()])];
+        let cues = merge_roi_frames_into_cues(&frames, 250);
+        assert_eq!(cues.len(), 1);
+        assert_eq!((cues[0].original.as_str(), cues[0].start_ms, cues[0].end_ms), ("哎这是你画的", 0, 750));
+        let frames = vec![(0, vec![first]), (250, vec![shirt]), (500, vec![second])];
+        let cues = merge_roi_frames_into_cues(&frames, 250);
+        assert_ne!(cues.first().unwrap().original, cues.last().unwrap().original);
+    }
+
+    #[test]
+    fn full_frame_retry_reuses_success_and_failure() {
+        let roi = LockedRoiInfo { y_top: 0.75, height: 0.25, hardsub_box: HardsubBox { bottom_pct: 0.0, height_pct: 25.0 } };
+        let shirt = mk_box("I'm yours", 0.9, 0.2);
+        let speech = OcrTextBox { text: "哎这是你画的".into(), confidence: 1.0, x: 0.4, y: 0.89, width: 0.2, height: 0.05 };
+        let mut frames = vec![(0, vec![shirt.clone()]), (250, vec![shirt.clone()]), (500, vec![shirt.clone()]), (750, vec![shirt]), (1000, vec![speech.clone()])];
+        let mut calls = Vec::new();
+        retry_han_frames(&mut frames, &[0, 0, 2, 2, 4], roi, |index| { calls.push(index); if index == 0 { Some(vec![speech.clone()]) } else { None } });
+        assert_eq!(calls, [0, 2]);
+        assert_eq!(frames[0].1.len(), 2);
+        assert_eq!(frames[1].1.len(), 2);
+        assert!((frames[0].1[1].y - 0.56).abs() < 0.001);
+        assert_eq!(frames[2].1.len(), 1);
+        assert_eq!(frames[3].1.len(), 1);
+        assert_eq!(frames[4].1.len(), 1);
+        let outside = OcrTextBox { y: 0.2, ..speech };
+        assert!(recover_han_dialogue(vec![outside], roi).is_empty());
+    }
+
+    #[test]
+    fn dialogue_box_filter_preserves_inline_latin_and_latin_video() {
+        let box_at = |text: &str, x, y, width, height| OcrTextBox { text: text.into(), confidence: 1.0, x, y, width, height };
+        let single = vec![(0, vec![box_at("OK 好的", 0.35, 0.56, 0.3, 0.22)])];
+        assert_eq!(merge_roi_frames_into_cues(&single, 250)[0].original, "OK 好的");
+        let nearby = vec![(0, vec![box_at("OK", 0.30, 0.56, 0.06, 0.22), box_at("好的好的", 0.37, 0.56, 0.20, 0.22)])];
+        let text = &merge_roi_frames_into_cues(&nearby, 250)[0].original;
+        assert!(text.contains("OK") && text.contains("好的"));
+        let latin = vec![(0, vec![box_at("Hello there", 0.3, 0.56, 0.4, 0.22)]), (250, vec![box_at("Hello there", 0.3, 0.56, 0.4, 0.22)])];
+        assert_eq!(merge_roi_frames_into_cues(&latin, 250)[0].original, "Hello there");
+    }
+
+    #[test]
     fn test_segment_plan_fast_first_3min_for_long_movies() {
         let short = build_segment_plan(240.0);
         assert_eq!(short, vec![(0.0, 240.0)]);
@@ -2416,6 +2558,7 @@ mod tests {
             segments: vec![],
             duration_ms: Some(7_342_400),
             probe_has_target_hardsub: false,
+            probe_has_han: false,
         };
 
         let windows: &[(f64, f64)] = &[

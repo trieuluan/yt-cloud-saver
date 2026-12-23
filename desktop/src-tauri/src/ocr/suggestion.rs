@@ -243,6 +243,23 @@ pub fn suggest(original: &str, frames: &[Vec<OcrTextBox>]) -> Suggestion {
         })
         .fold(0.0f32, f32::max);
     if latin_frames >= STABLE_FRAMES && best_similarity < BACKGROUND_SIMILARITY {
+        if let Some(dialogue) = frames.iter().flatten().find(|item| {
+            han >= 2 &&
+            item.confidence >= 0.74 && han_count(&item.text) >= 2
+                && (BAND_Y.0..=BAND_Y.1).contains(&item.center_y())
+                && (BAND_WIDTH.0..=BAND_WIDTH.1).contains(&item.width)
+                && (BAND_HEIGHT.0..=BAND_HEIGHT.1).contains(&item.height)
+        }) {
+            let text = dialogue.text.trim();
+            if let Some(position) = original.find(text) {
+                let prefix = &original[..position];
+                let suffix = &original[position + text.len()..];
+                if text != original && [prefix, suffix].iter().all(|fragment| han_count(fragment) == 0 && is_noise_fragment(fragment)) {
+                    return make(SuggestionKind::Trim, Some(text.to_string()), false, 0, "Giữ thoại trong vùng phụ đề");
+                }
+            }
+            return make(SuggestionKind::Uncertain, None, false, 0, "Có thể có thoại trong vùng phụ đề");
+        }
         return make(
             SuggestionKind::Background,
             None,
@@ -271,6 +288,18 @@ mod tests {
             assert_eq!(result.kind, SuggestionKind::Keep);
             assert!(result.locked);
         }
+    }
+
+    #[test]
+    fn repeated_latin_does_not_delete_visible_dialogue() {
+        let item = |text: &str| OcrTextBox {
+            text: text.to_string(), confidence: 1.0, x: 0.3, y: 0.82,
+            width: 0.3, height: 0.06,
+        };
+        let frames = vec![vec![item("I'm yours"), item("哎这是你画的")],
+                          vec![item("I'm yours"), item("是你给我的烙印不能糊")]];
+        assert_ne!(suggest("I'm yours 是你给我的烙印不能糊", &frames).kind, SuggestionKind::Background);
+        assert_eq!(suggest("I'm yours", &frames).kind, SuggestionKind::Background);
     }
 
     #[test]
@@ -393,8 +422,8 @@ mod tests {
         for case in cases {
             let expected = match case.id.as_str() {
                 "18" | "57" => SuggestionKind::Keep,
-                "0" | "21" | "25" | "30" => SuggestionKind::Trim,
-                "22" | "43" | "52" => SuggestionKind::Background,
+                "0" | "21" | "22" | "25" | "30" => SuggestionKind::Trim,
+                "52" => SuggestionKind::Background,
                 "59" => SuggestionKind::Sign,
                 _ => SuggestionKind::Uncertain,
             };

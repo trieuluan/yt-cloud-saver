@@ -475,7 +475,7 @@ if (typeof document !== 'undefined') {
       const { cue, index } = item;
       const suggestion = cue.ocrReview?.suggestion;
       if (!suggestion) { excluded += 1; continue; }
-      if (kind === 'noise' && (suggestion.keep || OcrReview.hanCount(cue.original) >= 4 || !['noise', 'background'].includes(suggestion.kind))) {
+      if (kind === 'noise' && (suggestion.keep || OcrReview.hanCount(cue.original) >= 2 || !['noise', 'background'].includes(suggestion.kind))) {
         excluded += 1;
         continue;
       }
@@ -617,6 +617,7 @@ if (typeof document !== 'undefined') {
     for (const img of panel.querySelectorAll('[data-frame-source]')) {
       const source = img.dataset.frameSource;
       const index = Number(img.dataset.frameIndex);
+      const initialFile = img.dataset.frameFile;
       const cacheKey = `frame:${source}:${index}`;
       const recover = () => {
         if (!evidenceCache.has(cacheKey)) {
@@ -629,7 +630,7 @@ if (typeof document !== 'undefined') {
       };
       const image = img.dataset.frameFile ? evidenceUrl(img.dataset.frameFile).catch(recover) : recover();
       image.then((url) => {
-        if (!img.isConnected) return;
+        if (!img.isConnected || img.dataset.frameFile !== initialFile) return;
         if (source === 'sign') {
           img.addEventListener?.('load', syncSignFrameStages, { once: true });
         }
@@ -640,7 +641,7 @@ if (typeof document !== 'undefined') {
         else status?.remove();
         if (source === 'sign' && img.complete) syncSignFrameStages();
       }).catch((error) => {
-        if (!img.isConnected) return;
+        if (!img.isConnected || img.dataset.frameFile !== initialFile) return;
         img.style.display = 'none';
         const status = img.parentElement.querySelector('[data-frame-status]');
         if (status) status.textContent = String(error?.message || error || 'Không thể trích frame');
@@ -654,6 +655,8 @@ if (typeof document !== 'undefined') {
           wrap.querySelector?.('[data-retry-frame]')?.classList?.remove('hidden');
         }
       });
+      const slider = img.closest?.('.frame-slider');
+      if (slider) preloadFrames(slider.closest('.frame-card'), 0);
     }
     syncSignFrameStages();
   };
@@ -668,14 +671,15 @@ if (typeof document !== 'undefined') {
     </div>
   `;
 
-  const renderFrameViewport = (cue, atMs, img) => {
+  const renderFrameViewport = (cue, atMs, img, multiple = false) => {
     const cueIndex = bundle.cues.indexOf(cue);
     return `
-      <div class="frame-viewport">
-        <img data-frame-source="ocr" data-frame-index="${cueIndex}" data-frame-file="${escape(img?.file || '')}" alt="Frame OCR">
+      <div class="frame-viewport${multiple ? ' frame-slider' : ''}"${multiple ? ' tabindex="0" aria-label="Ảnh bằng chứng, dùng phím mũi tên để chuyển ảnh"' : ''}>
+        <img data-frame-source="ocr" data-frame-index="${cueIndex}" data-frame-file="${escape(img?.file || '')}" alt="Frame OCR"${multiple ? ' draggable="false"' : ''}>
         ${renderFrameStatusOverlay('ocr', cueIndex)}
+        ${multiple ? `<button type="button" class="frame-arrow frame-arrow-prev" data-frame-step="-1" aria-label="Ảnh trước" aria-disabled="true" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button><button type="button" class="frame-arrow frame-arrow-next" data-frame-step="1" aria-label="Ảnh tiếp theo" aria-disabled="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>` : ''}
         <div class="frame-osd">
-          <span class="frame-chip">Frame @ ${time(atMs)}</span>
+          <span class="frame-chip" data-frame-time>Frame @ ${time(atMs)}</span>
           <button type="button" class="frame-chip" data-zoom="${escape(img?.file || '')}" data-at="${atMs}">⤢ Phóng lớn</button>
         </div>
       </div>
@@ -687,17 +691,19 @@ if (typeof document !== 'undefined') {
     const stats = OcrReview.evidenceStats(metadata);
     const img = stats.images[0];
     const diff = OcrReview.differs(cue) ? OcrReview.charDiffHtml(cue.original, cue.ocrReview.suggestion.keep, escape) : null;
-    const atMs = img ? Number(img.atMs) || cue.startMs : Math.round((Number(cue.startMs) + Number(cue.endMs)) / 2);
+    const atMs = img ? Number(img.atMs ?? cue.startMs) : Math.round((Number(cue.startMs) + Number(cue.endMs)) / 2);
     const secLabel = shortTime(atMs).replace(/\.\d+$/, '');
     const captionLeft = opts.captionLeft || (img ? `Ảnh frame trích từ video gốc tại giây ${secLabel}` : 'Frame từ video gốc trên máy');
     const captionRight = opts.captionRight || (diff ? `Khác ${diff.changedChars} ký tự so với OCR` : 'Kiểm tra thủ công');
+    const multiple = stats.images.length > 1;
     return `
-      <div class="frame-card">
-        ${renderFrameViewport(cue, atMs, img)}
+      <div class="frame-card" data-frame-cue="${bundle.cues.indexOf(cue)}" data-frame-current="0" data-frame-wanted="0">
+        ${renderFrameViewport(cue, atMs, img, multiple)}
         ${compact ? '' : `
-          <div class="frame-caption-bar">
-            <span>${captionLeft}</span>
-            <span>${captionRight}</span>
+          <div class="frame-caption-bar${multiple ? ' frame-caption-multiple' : ''}">
+            <span data-frame-caption>${multiple ? `Frame gốc · ${secLabel}` : captionLeft}</span>
+            ${multiple ? `<span class="frame-navigation">${stats.images.length < 6 ? `<span class="frame-dots" aria-hidden="true">${stats.images.map((_, index) => `<i${index === 0 ? ' class="active"' : ''}></i>`).join('')}</span>` : ''}<span data-frame-count>1/${stats.images.length}</span></span>` : ''}
+            <span${multiple ? ` class="frame-caption-extra" title="${escape(captionRight)}"` : ''}>${multiple && diff ? `Khác ${diff.changedChars} ký tự` : captionRight}</span>
           </div>
         `}
       </div>
@@ -1206,7 +1212,7 @@ if (typeof document !== 'undefined') {
             <span class="frame-col-head-left">Frame cue <span class="cue-id">#${pad3(index)}</span>${isRec ? '<span class="rec-tag">Đầy đủ hơn</span>' : ''}</span>
             <span class="mono-time">${shortTime(frameCue.startMs)} – ${shortTime(frameCue.endMs)}</span>
           </div>
-          ${renderFrameViewport(frameCue, atMs, evImg)}
+          ${OcrReview.evidenceStats(frameCue.ocrReview?.suggestion?.evidence).images.length > 1 ? renderFrameCard(frameCue) : renderFrameViewport(frameCue, atMs, evImg)}
           <div class="cue-ocr-box">
             <div class="box-label">
               ${isRec ? `<strong class="is-amber">Chữ OCR #${pad3(index)} · Giữ khi gộp</strong>` : `<span>Chữ OCR #${pad3(index)}</span>`}
@@ -2219,6 +2225,7 @@ if (typeof document !== 'undefined') {
     renderedViewState = null;
     pendingBackupAction = null;
     evidenceCache.clear();
+    frameLoads.clear();
     opener?.focus?.();
     return true;
   };
@@ -2256,6 +2263,7 @@ if (typeof document !== 'undefined') {
     historyRenderCap = 50;
     historyExpandedKeys.clear();
     evidenceCache.clear();
+    frameLoads.clear();
     backups = [];
     backupLimit = null;
     pendingBackupAction = null;
@@ -2423,7 +2431,178 @@ if (typeof document !== 'undefined') {
     row?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
   };
 
+  const frameLoads = new Map();
+  const loadFrame = (file) => {
+    if (!frameLoads.has(file)) {
+      const promise = evidenceUrl(file).then(async (url) => {
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+        return url;
+      }).catch((error) => { frameLoads.delete(file); throw error; });
+      frameLoads.set(file, promise);
+    }
+    return frameLoads.get(file);
+  };
+  const frameImagesFor = (card) => OcrReview.evidenceStats(bundle.cues[Number(card.dataset.frameCue)]?.ocrReview?.suggestion?.evidence).images;
+  const preloadFrames = (card, index) => {
+    const images = frameImagesFor(card);
+    for (const neighbor of [images[index - 1], images[index + 1]]) if (neighbor) loadFrame(neighbor.file).catch(() => {});
+  };
+  const setFrameButtons = (card, index, count) => {
+    for (const step of [-1, 1]) {
+      const button = card.querySelector(`[data-frame-step="${step}"]`);
+      if (step < 0 ? index > 0 : index < count - 1) button.hidden = false;
+    }
+    for (const step of [-1, 1]) {
+      const button = card.querySelector(`[data-frame-step="${step}"]`);
+      const hidden = step < 0 ? index === 0 : index === count - 1;
+      if (hidden && document.activeElement === button) card.querySelector(`[data-frame-step="${-step}"]`)?.focus();
+      button.setAttribute('aria-disabled', String(hidden));
+      button.hidden = hidden;
+    }
+  };
+  const moveFrame = async (card, step, offset = 0) => {
+    const cue = bundle.cues[Number(card.dataset.frameCue)];
+    const images = frameImagesFor(card);
+    const next = Math.max(0, Math.min(images.length - 1, Number(card.dataset.frameWanted) + step));
+    card.dataset.frameWanted = String(next);
+    setFrameButtons(card, next, images.length);
+    const image = images[next];
+    if (!image) return;
+    try {
+      const url = await loadFrame(image.file);
+      if (!card.isConnected || Number(card.dataset.frameWanted) !== next) return;
+      const viewport = card.querySelector('.frame-viewport');
+      const current = viewport.querySelector('img[data-frame-source]');
+      const direction = Math.sign(next - Number(card.dataset.frameCurrent));
+      viewport.querySelectorAll('.frame-slide-old, .frame-drag-neighbor').forEach((old) => old.remove());
+      current.getAnimations().forEach((animation) => animation.cancel());
+      current.style && (current.style.transform = '');
+      if (direction && current.complete && current.naturalWidth && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        const old = current.cloneNode();
+        old.removeAttribute('data-frame-source');
+        old.classList.add('frame-slide-old');
+        viewport.appendChild(old);
+        old.animate([{ transform: `translateX(${offset}px)` }, { transform: `translateX(${-direction * 100}%)` }], { duration: 200, easing: 'ease-out' }).finished.then(() => old.remove()).catch(() => old.remove());
+        current.animate([{ transform: `translateX(calc(${direction * 100}% + ${offset}px))` }, { transform: 'translateX(0)' }], { duration: 200, easing: 'ease-out' });
+      }
+      current.src = url;
+      if (current.style) current.style.display = '';
+      current.dataset.frameFile = image.file;
+      viewport.querySelector('[data-frame-status-wrap]')?.remove?.();
+      const at = Number(image.atMs ?? cue.startMs);
+      viewport.querySelector('[data-frame-time]').textContent = `Frame @ ${time(at)}`;
+      const zoom = viewport.querySelector('[data-zoom]');
+      zoom.dataset.zoom = image.file;
+      zoom.dataset.at = String(at);
+      card.querySelector('[data-frame-caption]').textContent = `Frame gốc · ${shortTime(at).replace(/\.\d+$/, '')}`;
+      card.querySelector('[data-frame-count]').textContent = `${next + 1}/${images.length}`;
+      card.querySelectorAll?.('.frame-dots i').forEach((dot, index) => dot.classList.toggle('active', index === next));
+      setFrameButtons(card, next, images.length);
+      card.dataset.frameCurrent = String(next);
+      preloadFrames(card, next);
+    } catch (_) {
+      if (card.isConnected && Number(card.dataset.frameWanted) === next) {
+        card.dataset.frameWanted = card.dataset.frameCurrent;
+        setFrameButtons(card, Number(card.dataset.frameCurrent), images.length);
+      }
+    }
+  };
+
+  let frameDrag = null;
+  let frameWheelTimer = null;
+  let suppressFrameClick = false;
+  panel.addEventListener('pointerdown', (event) => {
+    const viewport = event.target.closest('.frame-slider');
+    if (frameDrag && !frameDrag.viewport.isConnected) frameDrag = null;
+    if (!viewport || frameDrag || event.target.closest('button') || (event.pointerType === 'mouse' && event.button !== 0)) return;
+    const card = viewport.closest('.frame-card');
+    const current = viewport.querySelector('img[data-frame-source]');
+    frameDrag = { viewport, card, current, id: event.pointerId, x: event.clientX, y: event.clientY, start: event.timeStamp, offset: 0, direction: 0 };
+    viewport.setPointerCapture(event.pointerId);
+    preloadFrames(card, Number(card.dataset.frameCurrent));
+  });
+  panel.addEventListener('pointermove', (event) => {
+    const drag = frameDrag;
+    if (!drag || drag.id !== event.pointerId || !drag.viewport.isConnected) return;
+    const dx = event.clientX - drag.x;
+    if (!drag.direction && Math.abs(dx) < Math.abs(event.clientY - drag.y)) return;
+    if (Math.abs(dx) < 4 && !drag.direction) return;
+    const direction = dx < 0 ? 1 : -1;
+    const images = frameImagesFor(drag.card);
+    const index = Number(drag.card.dataset.frameCurrent) + direction;
+    const valid = index >= 0 && index < images.length;
+    if (drag.direction !== direction) {
+      drag.neighbor?.remove();
+      drag.neighbor = null;
+      drag.direction = direction;
+      if (valid) {
+        const neighbor = document.createElement('div');
+        neighbor.className = 'frame-drag-neighbor';
+        drag.viewport.appendChild(neighbor);
+        drag.neighbor = neighbor;
+        loadFrame(images[index].file).then((url) => {
+          if (drag.neighbor !== neighbor || !neighbor.isConnected) return;
+          const image = document.createElement('img');
+          image.src = url;
+          image.draggable = false;
+          neighbor.appendChild(image);
+        }).catch(() => {});
+      }
+    }
+    drag.offset = valid ? dx : dx * 0.2;
+    drag.current.style.transform = `translateX(${drag.offset}px)`;
+    if (drag.neighbor) drag.neighbor.style.transform = `translateX(calc(${direction * 100}% + ${drag.offset}px))`;
+    drag.viewport.classList.add('is-dragging');
+  });
+  const endFrameDrag = (event, cancelled = false) => {
+    const drag = frameDrag;
+    if (!drag || drag.id !== event.pointerId) return;
+    frameDrag = null;
+    drag.viewport.classList.remove('is-dragging');
+    if (drag.viewport.hasPointerCapture?.(event.pointerId)) drag.viewport.releasePointerCapture(event.pointerId);
+    if (!drag.card.isConnected || !bundle) {
+      drag.neighbor?.remove();
+      drag.current.style.transform = '';
+      return;
+    }
+    const width = drag.viewport.getBoundingClientRect().width;
+    const elapsed = Math.max(1, event.timeStamp - drag.start);
+    const change = !cancelled && drag.direction && (Math.abs(drag.offset) > width * 0.2 || (Math.abs(drag.offset) > 20 && Math.abs(drag.offset) / elapsed > 0.5));
+    const count = frameImagesFor(drag.card).length;
+    const index = Number(drag.card.dataset.frameCurrent) + drag.direction;
+    suppressFrameClick = Math.abs(drag.offset) > 4;
+    if (suppressFrameClick) setTimeout(() => { suppressFrameClick = false; }, 0);
+    if (change && index >= 0 && index < count && drag.card.isConnected) {
+      moveFrame(drag.card, drag.direction, drag.offset).finally(() => { drag.neighbor?.remove(); drag.current.style.transform = ''; });
+    } else {
+      drag.neighbor?.remove();
+      drag.current.style.transform = '';
+      if (drag.offset && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) drag.current.animate([{ transform: `translateX(${drag.offset}px)` }, { transform: 'translateX(0)' }], { duration: 200, easing: 'ease-out' });
+    }
+  };
+  panel.addEventListener('pointerup', (event) => endFrameDrag(event));
+  panel.addEventListener('pointercancel', (event) => endFrameDrag(event, true));
+  panel.addEventListener('lostpointercapture', (event) => endFrameDrag(event, true));
+  panel.addEventListener('wheel', (event) => {
+    const viewport = event.target.closest('.frame-slider');
+    if (!viewport || Math.abs(event.deltaX) <= Math.abs(event.deltaY)) return;
+    event.preventDefault();
+    if (!frameWheelTimer) moveFrame(viewport.closest('.frame-card'), Math.sign(event.deltaX));
+    clearTimeout(frameWheelTimer);
+    frameWheelTimer = setTimeout(() => { frameWheelTimer = null; }, 250);
+  }, { passive: false });
+  panel.addEventListener('click', (event) => { if (suppressFrameClick) { event.preventDefault(); event.stopImmediatePropagation(); } }, true);
+
   panel.addEventListener('keydown', (event) => {
+    const viewport = event.target.closest?.('.frame-slider');
+    if (viewport && (event.key === 'ArrowLeft' || event.key === 'ArrowRight') && !event.target.matches('input, textarea, select, [contenteditable="true"]')) {
+      event.preventDefault();
+      event.stopPropagation();
+      moveFrame(viewport.closest('.frame-card'), event.key === 'ArrowLeft' ? -1 : 1);
+      return;
+    }
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && event.target.form?.matches('[data-edit-form]')) {
       event.preventDefault();
       event.target.form.requestSubmit();
@@ -2445,6 +2624,12 @@ if (typeof document !== 'undefined') {
     }
     if (button.hasAttribute('data-close')) return window.closeOcrReview();
     if (!bundle) return;
+
+    if (button.dataset.frameStep) {
+      if (button.getAttribute('aria-disabled') === 'true') return;
+      await moveFrame(button.closest('.frame-card'), Number(button.dataset.frameStep));
+      return;
+    }
 
     if (button.dataset.pendingView) {
       const choice = button.dataset.pendingView;

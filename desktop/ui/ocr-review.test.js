@@ -236,7 +236,8 @@ async function interactionCheck() {
   const document = {
     activeElement: node, getElementById: (id) => id === 'ocrReviewPanel' ? panel : node, querySelector: () => node, addEventListener: (name, handler) => { (documentListeners[name] ||= []).push(handler); },
     body: { appendChild() {} },
-    createElement: () => {
+    createElement: (tag) => {
+      if (tag === 'div' || tag === 'img') return { style: {}, classList, isConnected: true, appendChild() {}, remove() { this.isConnected = false; } };
       const handlers = {};
       return lastDialog = {
         innerHTML: '', returnValue: '', setAttribute() {}, addEventListener: (name, fn) => { handlers[name] = fn; },
@@ -264,10 +265,14 @@ async function interactionCheck() {
   let cleanupRequested = false;
   const recovered = [];
   let frameError = null;
+  let evidenceHook = null;
   let rejectLoad;
   let deferLoad = false;
   const invoke = async (command, args) => {
-    if (command === 'get_ocr_evidence_image') throw new Error('missing image');
+    if (command === 'get_ocr_evidence_image') {
+      if (evidenceHook) return evidenceHook(args.evidenceFile);
+      throw new Error('missing image');
+    }
     if (command === 'recover_ocr_frame') {
       recovered.push(args);
       if (frameError) throw new Error(frameError);
@@ -319,8 +324,9 @@ async function interactionCheck() {
       return { token: 'new-token', backupPath: '/tmp/fixture.json.bak', backupFileName: 'fixture.json.bak.20261206-035200', backupCount: 1, backupSizeBytes: 10, backupDeduped: false, changedCount: 1, cueCount: 1 };
     }
   };
-  const window = {};
-  vm.runInNewContext(fs.readFileSync(require.resolve('./ocr-review.js'), 'utf8'), { window, document, invoke, SubtitleStatus: require('./subtitle-status.js'), console });
+  const window = { matchMedia: () => ({ matches: true }) };
+  class TestImage { decode() { return Promise.resolve(); } }
+  vm.runInNewContext(fs.readFileSync(require.resolve('./ocr-review.js'), 'utf8'), { window, document, invoke, Image: TestImage, SubtitleStatus: require('./subtitle-status.js'), console, setTimeout, clearTimeout });
 
   deferLoad = true;
   const loading = window.openOcrReview('fixture.json');
@@ -335,7 +341,7 @@ async function interactionCheck() {
   assert.doesNotMatch(panel.innerHTML, /spinner|sk-row/);
   deferLoad = false;
 
-  const click = (dataset, attributes = []) => listeners.click[1]({
+  const click = (dataset, attributes = []) => listeners.click[2]({
     target: {
       matches: () => false,
       closest: () => ({
@@ -364,6 +370,121 @@ async function interactionCheck() {
   });
 
   const originalCues = fixture.cues;
+  fixture.cues = [{ ...cue, startMs: 0, endMs: 3000, ocrReview: { suggestion: { ...cue.ocrReview.suggestion, evidence: { images: [{ file: 'first', atMs: 1000 }, { file: 'second', atMs: 2000 }] } } } }];
+  const pendingImages = {};
+  evidenceHook = (file) => new Promise((resolve, reject) => { pendingImages[file] = { resolve, reject }; });
+  const frame = { dataset: { frameSource: 'ocr', frameIndex: '0', frameFile: 'first' }, isConnected: true, complete: true, naturalWidth: 100, parentElement: { querySelector: () => null }, getAnimations: () => [], src: '' };
+  frameImages = [frame];
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  const status = { textContent: '' }, count = { textContent: '' }, caption = { textContent: '' }, zoom = { dataset: {} };
+  const buttons = {};
+  const viewport = { querySelector: (selector) => selector === 'img[data-frame-source]' ? frame : selector === '[data-frame-time]' ? status : zoom, querySelectorAll: () => [] };
+  const card = { dataset: { frameCue: '0', frameCurrent: '0', frameWanted: '0' }, isConnected: true,
+    querySelector: (selector) => selector === '.frame-viewport' ? viewport : selector === '[data-frame-caption]' ? caption : selector === '[data-frame-count]' ? count : buttons[selector.includes('"-1"') ? '-1' : '1'] };
+  for (const step of ['-1', '1']) buttons[step] = { dataset: { frameStep: step }, attrs: { 'aria-disabled': String(step === '-1') }, disabled: false,
+    closest: () => card, hasAttribute: () => false, getAttribute(name) { return this.attrs[name]; }, setAttribute(name, value) { this.attrs[name] = value; } };
+  const moveFrame = (step) => listeners.click[2]({ target: { closest: () => buttons[step] } });
+  const nextPending = moveFrame('1');
+  assert.equal(buttons['-1'].attrs['aria-disabled'], 'false');
+  const backPending = moveFrame('-1');
+  pendingImages.first.resolve('first-url');
+  await backPending;
+  pendingImages.second.resolve('second-url');
+  await nextPending;
+  assert.equal(frame.dataset.frameFile, 'first');
+  assert.equal(count.textContent, '1/2');
+  await moveFrame('1');
+  assert.equal(frame.dataset.frameFile, 'second');
+  assert.equal(zoom.dataset.zoom, 'second');
+  assert.equal(zoom.dataset.at, '2000');
+  await listeners.click[2]({ target: { closest: () => ({ dataset: zoom.dataset, disabled: false, hasAttribute: (name) => name === 'data-zoom', closest: () => viewport }) } });
+  assert.equal(node.src, 'second-url');
+  assert.equal(buttons['1'].attrs['aria-disabled'], 'true');
+  await moveFrame('1');
+  assert.equal(count.textContent, '2/2');
+  await moveFrame('-1');
+  assert.equal(frame.dataset.frameFile, 'first');
+  assert.equal(buttons['-1'].attrs['aria-disabled'], 'true');
+  frame.dataset.frameFile = 'first';
+  frame.src = '';
+  card.dataset.frameCurrent = card.dataset.frameWanted = '0';
+  buttons['-1'].attrs['aria-disabled'] = 'true';
+  buttons['1'].attrs['aria-disabled'] = 'false';
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  const lateFirst = pendingImages.first;
+  const secondFirst = moveFrame('1');
+  pendingImages.second.resolve('new-second-url');
+  await secondFirst;
+  lateFirst.resolve('late-first-url');
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(frame.src, 'new-second-url');
+  assert.equal(frame.dataset.frameFile, 'second');
+  frame.dataset.frameFile = 'first';
+  card.dataset.frameCurrent = card.dataset.frameWanted = '0';
+  buttons['-1'].attrs['aria-disabled'] = 'true';
+  buttons['1'].attrs['aria-disabled'] = 'false';
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  pendingImages.first.resolve('first-url');
+  const failedSecond = moveFrame('1');
+  pendingImages.second.reject(new Error('fixture failure'));
+  await failedSecond;
+  assert.equal(card.dataset.frameWanted, '0');
+  assert.equal(buttons['1'].attrs['aria-disabled'], 'false');
+  fixture.cues[0].ocrReview.suggestion.evidence.images.push({ file: 'third', atMs: 3000 });
+  evidenceHook = async (file) => `${file}-url`;
+  frame.style = {};
+  Object.assign(viewport, { isConnected: true, classList, appendChild() {}, setPointerCapture() {}, hasPointerCapture: () => true, releasePointerCapture() {}, getBoundingClientRect: () => ({ width: 400 }), closest: () => card });
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  const target = { closest: (selector) => selector === '.frame-slider' ? viewport : null, matches: () => false };
+  const pointer = (type, x, at, pointerTarget = target) => listeners[type][0]({ target: pointerTarget, pointerType: 'mouse', button: 0, pointerId: 1, clientX: x, clientY: 0, timeStamp: at });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  pointer('pointerdown', 200, 0); pointer('pointermove', 160, 200); pointer('pointerup', 160, 400); await settle();
+  assert.equal(card.dataset.frameCurrent, '0');
+  pointer('pointerdown', 200, 0); pointer('pointermove', 100, 200); pointer('pointerup', 100, 400); await settle();
+  assert.equal(card.dataset.frameCurrent, '1');
+  pointer('pointerdown', 200, 0); pointer('pointermove', 170, 30); pointer('pointerup', 170, 40); await settle();
+  assert.equal(card.dataset.frameCurrent, '2');
+  pointer('pointerdown', 200, 0); pointer('pointermove', 50, 30); pointer('pointerup', 50, 40); await settle();
+  assert.equal(card.dataset.frameCurrent, '2');
+  pointer('pointerdown', 200, 0); pointer('pointermove', 330, 30); pointer('pointercancel', 330, 40); await settle();
+  assert.equal(card.dataset.frameCurrent, '2');
+  const zoomTarget = { closest: (selector) => selector === '.frame-slider' ? viewport : selector === 'button' ? zoom : null };
+  pointer('pointerdown', 200, 0, zoomTarget); pointer('pointermove', 330, 30); pointer('pointerup', 330, 40); await settle();
+  assert.equal(card.dataset.frameCurrent, '2');
+  let wheelPrevented = false;
+  const wheel = (deltaX, deltaY) => listeners.wheel[0]({ target, deltaX, deltaY, preventDefault() { wheelPrevented = true; } });
+  wheel(0, 50); assert.equal(wheelPrevented, false);
+  wheel(-30, 0); wheel(-30, 0); await settle();
+  assert.equal(card.dataset.frameCurrent, '1');
+  listeners.keydown[0]({ target, key: 'ArrowLeft', preventDefault() {}, stopPropagation() {} }); await settle();
+  assert.equal(card.dataset.frameCurrent, '0');
+  pointer('pointerdown', 200, 0); pointer('pointermove', 100, 20);
+  card.isConnected = false;
+  pointer('pointerup', 100, 30);
+  assert.equal(frame.style.transform, '');
+  card.isConnected = true;
+  fixture.cues[0].ocrReview.suggestion.evidence.images.pop();
+  frameImages = [];
+  evidenceHook = null;
+  fixture.cues.push(
+    { ...fixture.cues[0], startMs: 4000, ocrReview: { suggestion: { ...cue.ocrReview.suggestion, evidence: { images: [{ file: 'only', atMs: 4000 }] } } } },
+    { ...fixture.cues[0], startMs: 8000, ocrReview: { suggestion: { ...cue.ocrReview.suggestion, evidence: { images: [] } } } },
+  );
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  assert.match(panel.innerHTML, /1\/2/);
+  await click({}, ['data-next']);
+  assert.doesNotMatch(panel.innerHTML, /data-frame-step/);
+  await click({}, ['data-next']);
+  assert.doesNotMatch(panel.innerHTML, /data-frame-step/);
+  await click({}, ['data-prev']);
+  await click({}, ['data-prev']);
+  assert.match(panel.innerHTML, /1\/2/);
+  fixture.cues = originalCues;
   await window.openOcrReview('fixture.json');
   scroller.scrollTop = 350;
   await click({ openItem: 'ocr:0' });
@@ -718,6 +839,7 @@ async function interactionCheck() {
   fixture.cues = [
     { original: '文字噪音', startMs: 0, ocrReview: { suggestion: { kind: 'noise' } } },
     { original: '字', startMs: 1000, ocrReview: { suggestion: { kind: 'noise' } } },
+    { original: '你好', startMs: 2000, ocrReview: { suggestion: { kind: 'background' } } },
   ];
   await window.openOcrReview('fixture.json');
   await selectCategory('noise');
@@ -785,7 +907,7 @@ async function interactionCheck() {
   await click({}, ['data-commit-save']);
   assert.deepEqual(Array.from(committed || [], (change) => change.action), ['delete']);
 
-  // Noise with four Han characters or a keep proposal must never be deleted.
+  // Noise with two Han characters or a keep proposal must never be deleted.
   fixture.cues = [
     { ...backgroundCue, original: '一二三', startMs: 0, endMs: 1000 },
     { ...backgroundCue, original: '一二三四', startMs: 1000, endMs: 2000 },
@@ -794,11 +916,11 @@ async function interactionCheck() {
   ];
   await window.openOcrReview('fixture.json');
   await selectCategory('noise');
-  assert.match(panel.innerHTML, /Xoá nhiễu \(2 cue\)/);
+  assert.match(panel.innerHTML, /Xoá nhiễu \(1 cue\)/);
   await bulkCategory('noise');
   // One undo reverts the whole batch, not only its last cue.
   await click({}, ['data-undo']);
-  assert.match(panel.innerHTML, /Xoá nhiễu \(2 cue\)/);
+  assert.match(panel.innerHTML, /Xoá nhiễu \(1 cue\)/);
   await click({}, ['data-go-preview']);
   assert.match(panel.innerHTML, /Chưa có thay đổi/);
   await click({}, ['data-go-list']);
@@ -806,7 +928,7 @@ async function interactionCheck() {
   await click({}, ['data-go-preview']);
   committed = null;
   await click({}, ['data-commit-save']);
-  assert.deepEqual(Array.from(committed || [], (change) => [change.action, change.cueIndex]), [['delete', 0], ['delete', 3]]);
+  assert.deepEqual(Array.from(committed || [], (change) => [change.action, change.cueIndex]), [['delete', 3]]);
 
   // Rust background suggestions appear in the noise group and can be deleted.
   fixture.cues = [backgroundCue];
@@ -1257,4 +1379,4 @@ async function interactionCheck() {
   assert.match(panel.innerHTML, /Kết quả đã chọn[\s\S]*这是对话内容[\s\S]*dịch trim/);
   assert.match(panel.innerHTML, /✓ Bỏ <code>/);
 }
-interactionCheck().catch((error) => { console.error(error); process.exitCode = 1; });
+require('node:test')('OCR review interactions', interactionCheck);
