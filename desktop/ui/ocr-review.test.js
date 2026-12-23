@@ -220,13 +220,16 @@ async function interactionCheck() {
   const classList = { add() {}, remove() {}, toggle() {}, contains: () => true };
   const node = { classList, focus() {}, setAttribute() {}, removeAttribute() {}, firstChild: { textContent: '' }, querySelector: () => node, querySelectorAll: () => [], scrollHeight: 10, clientHeight: 10, dataset: {} };
   let detailBody = { ...node, scrollTop: 0 };
+  let selectedRect = null;
+  const newScroller = () => ({ ...node, scrollTop: 0, getBoundingClientRect: () => ({ top: 0, bottom: 100 }), querySelector: () => selectedRect && { getBoundingClientRect: () => selectedRect } });
+  let scroller = newScroller();
   let frameImages = [];
   let html = '';
   const panel = {
     ...node,
     get innerHTML() { return html; },
-    set innerHTML(value) { html = value; detailBody = { ...node, scrollTop: 0 }; },
-    querySelector: (selector) => selector === '.detail-body' ? detailBody : node,
+    set innerHTML(value) { html = value; detailBody = { ...node, scrollTop: 0 }; scroller = newScroller(); },
+    querySelector: (selector) => selector === '.detail-body' ? detailBody : selector === '.queue-scroll' ? scroller : node,
     querySelectorAll: (selector) => selector === '[data-frame-source]' ? frameImages : [],
     addEventListener: (name, handler) => { (listeners[name] ||= []).push(handler); },
   };
@@ -361,6 +364,31 @@ async function interactionCheck() {
   });
 
   const originalCues = fixture.cues;
+  await window.openOcrReview('fixture.json');
+  scroller.scrollTop = 350;
+  await click({ openItem: 'ocr:0' });
+  await click({}, ['data-go-list']);
+  assert.equal(scroller.scrollTop, 350);
+  assert.match(panel.innerHTML, /queue-row selected/);
+  await click({ openItem: 'ocr:0' });
+  await click({}, ['data-next']);
+  selectedRect = { top: 120, bottom: 160 };
+  await click({}, ['data-go-list']);
+  assert.equal(scroller.scrollTop, 410);
+  listeners.change[0]({ target: { checked: false, matches: (selector) => selector === '[data-toggle-hide-deco]' } });
+  assert.equal(scroller.scrollTop, 410);
+  selectedRect = null;
+  await click({}, ['data-go-preview']);
+  await click({}, ['data-go-list']);
+  assert.equal(scroller.scrollTop, 410);
+  await selectCategory('noise');
+  assert.equal(scroller.scrollTop, 0);
+  scroller.scrollTop = 200;
+  await click({ pendingView: 'pending' });
+  assert.equal(scroller.scrollTop, 0);
+  scroller.scrollTop = 200;
+  await window.openOcrReview('fixture.json');
+  assert.equal(scroller.scrollTop, 0);
   const previous = { original: 'trước', startMs: 0, endMs: 2000 };
   const duplicate = { original: 'sau', startMs: 1000, endMs: 3000, ocrReview: { suggestion: { kind: 'duplicate' } } };
   const withImage = (item, file) => ({ ...item, ocrReview: { suggestion: { ...item.ocrReview?.suggestion, evidence: { images: [{ file, atMs: 1000 }] } } } });

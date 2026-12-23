@@ -316,6 +316,7 @@ if (typeof document !== 'undefined') {
   let previewFilter = 'all', previewSearch = '', saveError = '', backups = [], backupLimit = null, pendingBackupAction = null;
   let hideDecorativeSigns = true, signOverlayPreview = false;
   let onlyPending = false, visibleKeys = [];
+  let listScrollTop = 0, listFilter, listOnlyPending, openedKey;
   let bulkMenuOpen = false;
   let historyFilter = 'all', historySearch = '', historyJumpInput = '', historyJumpKey = null, historyShowUnchanged = false, historyExpandInitialized = false, historyExpandAll = false, historyRenderCap = 50;
   const historyExpandedKeys = new Set();
@@ -1924,6 +1925,10 @@ if (typeof document !== 'undefined') {
   const render = () => {
     if (!fileName) return;
     bulkMenuOpen = false;
+    if (renderedViewState === 'list') {
+      listScrollTop = panel.querySelector('.queue-scroll')?.scrollTop || 0;
+      if (viewState !== 'list') openedKey = viewState === 'detail' ? currentKey : null;
+    }
     if (!bundle) {
       renderedViewState = null;
       panel.innerHTML = `
@@ -1948,6 +1953,10 @@ if (typeof document !== 'undefined') {
       renderedViewState = viewState;
       return;
     }
+    const returningToList = viewState === 'list' && renderedViewState !== 'list';
+    if (filter !== listFilter || onlyPending !== listOnlyPending) listScrollTop = 0;
+    listFilter = filter;
+    listOnlyPending = onlyPending;
     renderedViewState = viewState;
     const items = allItems();
     const signs = allSigns();
@@ -1976,6 +1985,17 @@ if (typeof document !== 'undefined') {
           : renderState2(detailPool, currentItem);
     } else {
       panel.innerHTML = renderState1(items, stats);
+      const scroller = panel.querySelector('.queue-scroll');
+      if (scroller) {
+        scroller.scrollTop = listScrollTop;
+        const selected = returningToList && openedKey && currentKey !== openedKey && scroller.querySelector('.queue-row.selected');
+        if (selected) {
+          const row = selected.getBoundingClientRect();
+          const viewport = scroller.getBoundingClientRect();
+          if (row.top < viewport.top) scroller.scrollTop += Math.floor(row.top - viewport.top);
+          else if (row.bottom > viewport.bottom) scroller.scrollTop += Math.ceil(row.bottom - viewport.bottom);
+        }
+      }
     }
     hydrateEvidenceImages();
   };
@@ -2166,6 +2186,7 @@ if (typeof document !== 'undefined') {
     panel.classList.add('hidden');
     fileName = null;
     bundle = null;
+    renderedViewState = null;
     pendingBackupAction = null;
     evidenceCache.clear();
     opener?.focus?.();
@@ -2182,6 +2203,10 @@ if (typeof document !== 'undefined') {
     hideDecorativeSigns = true;
     onlyPending = false;
     visibleKeys = [];
+    listScrollTop = 0;
+    listFilter = undefined;
+    listOnlyPending = undefined;
+    openedKey = null;
     signOverlayPreview = false;
     currentKey = null;
     staged = {};
