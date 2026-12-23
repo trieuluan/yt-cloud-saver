@@ -607,46 +607,92 @@ if (typeof document !== 'undefined') {
           img.addEventListener?.('load', syncSignFrameStages, { once: true });
         }
         img.src = url;
-        img.parentElement.querySelector('[data-frame-status]')?.remove();
+        const status = img.parentElement.querySelector('[data-frame-status]');
+        const wrap = img.parentElement.querySelector('[data-frame-status-wrap]');
+        if (wrap && wrap !== status) wrap.remove();
+        else status?.remove();
         if (source === 'sign' && img.complete) syncSignFrameStages();
       }).catch((error) => {
         if (!img.isConnected) return;
         img.style.display = 'none';
         const status = img.parentElement.querySelector('[data-frame-status]');
         if (status) status.textContent = String(error?.message || error || 'Không thể trích frame');
+        const wrap = img.parentElement.querySelector('[data-frame-status-wrap]');
+        if (wrap && wrap !== status) {
+          wrap.classList?.add('is-error');
+          wrap.querySelector?.('.frame-spinner')?.classList?.add('hidden');
+          wrap.querySelector?.('.frame-status-icon')?.classList?.remove('hidden');
+          const desc = wrap.querySelector?.('[data-frame-status-desc]');
+          if (desc) desc.textContent = 'App không tự tải lại video từ Drive để tránh tốn dung lượng. Vẫn có thể so sánh chữ và xử lý bình thường.';
+          wrap.querySelector?.('[data-retry-frame]')?.classList?.remove('hidden');
+        }
       });
     }
     syncSignFrameStages();
   };
 
-  const renderFrameCard = (cue, compact = false) => {
+  const renderFrameStatusOverlay = (source, index) => `
+    <div class="frame-status-overlay" data-frame-status-wrap role="status">
+      <div class="frame-spinner" aria-hidden="true"></div>
+      <div class="frame-status-icon is-error hidden" aria-hidden="true">!</div>
+      <div class="frame-status-title" data-frame-status>Đang tìm frame trên máy…</div>
+      <div class="frame-status-desc" data-frame-status-desc>Khôi phục ảnh gốc từ video cục bộ bằng ffmpeg.</div>
+      <button type="button" class="sub-btn sub-btn-xs hidden" data-retry-frame="${escape(source)}" data-retry-index="${index}">↻ Thử tìm lại</button>
+    </div>
+  `;
+
+  const renderFrameViewport = (cue, atMs, img) => {
+    const cueIndex = bundle.cues.indexOf(cue);
+    return `
+      <div class="frame-viewport">
+        <img data-frame-source="ocr" data-frame-index="${cueIndex}" data-frame-file="${escape(img?.file || '')}" alt="Frame OCR">
+        ${renderFrameStatusOverlay('ocr', cueIndex)}
+        <div class="frame-osd">
+          <span class="frame-chip">Frame @ ${time(atMs)}</span>
+          <button type="button" class="frame-chip" data-zoom="${escape(img?.file || '')}" data-at="${atMs}">⤢ Phóng lớn</button>
+        </div>
+      </div>
+    `;
+  };
+
+  const renderFrameCard = (cue, compact = false, opts = {}) => {
     const metadata = cue.ocrReview?.suggestion?.evidence;
     const stats = OcrReview.evidenceStats(metadata);
     const img = stats.images[0];
     const diff = OcrReview.differs(cue) ? OcrReview.charDiffHtml(cue.original, cue.ocrReview.suggestion.keep, escape) : null;
     const atMs = img ? Number(img.atMs) || cue.startMs : Math.round((Number(cue.startMs) + Number(cue.endMs)) / 2);
     const secLabel = shortTime(atMs).replace(/\.\d+$/, '');
-    const hardsubText = OcrReview.differs(cue) ? cue.ocrReview.suggestion.keep : cue.original;
+    const captionLeft = opts.captionLeft || (img ? `Ảnh frame trích từ video gốc tại giây ${secLabel}` : 'Frame từ video gốc trên máy');
+    const captionRight = opts.captionRight || (diff ? `Khác ${diff.changedChars} ký tự so với OCR` : 'Kiểm tra thủ công');
     return `
       <div class="frame-card">
-        <div class="frame-viewport${compact ? ' compact' : ''}">
-          <img data-frame-source="ocr" data-frame-index="${bundle.cues.indexOf(cue)}" data-frame-file="${escape(img?.file || '')}" alt="Frame OCR">
-          <span class="frame-chip" data-frame-status role="status">Đang tìm frame trên máy…</span>
-          <div class="frame-osd">
-            <span class="frame-chip">Frame @ ${time(atMs)}</span>
-            ${img ? `<button type="button" class="frame-chip" data-zoom="${escape(img.file)}" data-at="${atMs}">⤢ Phóng lớn</button>` : ''}
-          </div>
-          <div class="hardsub-box">${escape(hardsubText)}</div>
-        </div>
+        ${renderFrameViewport(cue, atMs, img)}
         ${compact ? '' : `
           <div class="frame-caption-bar">
-            <span>${img ? `Ảnh frame trích từ video gốc tại giây ${secLabel}` : 'Frame từ video gốc trên máy'}</span>
-            <span>${diff ? `Khác ${diff.changedChars} ký tự so với OCR` : 'Kiểm tra thủ công'}</span>
+            <span>${captionLeft}</span>
+            <span>${captionRight}</span>
           </div>
         `}
       </div>
     `;
   };
+
+  const renderDetailTopbar = (titleHtml, metaText, backLabel, rightExtraHtml = '') => `
+    <div class="app-topbar">
+      <div class="topbar-left">
+        <button type="button" class="back-btn" data-go-list>${backLabel}</button>
+        <div class="title-stack">
+          <div class="app-h1">${titleHtml}</div>
+          <div class="file-meta">${escape(metaText)}</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <button type="button" class="sub-btn sub-btn-sm" data-undo ${!history.length || busy ? 'disabled' : ''}>↶ Hoàn tác</button>
+        <span class="topbar-sep" aria-hidden="true"></span>
+        ${rightExtraHtml}
+      </div>
+    </div>
+  `;
 
   const renderState1 = (items, stats) => {
     const signs = allSigns();
@@ -858,20 +904,14 @@ if (typeof document !== 'undefined') {
         ? '<span class="sub-badge sub-badge-rejected">✕ Đã bỏ qua</span>'
         : '<span class="sub-badge sub-badge-pending">Chờ xử lý</span>';
     const overlayText = viText || origText;
+    const atMs = Math.round((s.startMs + s.endMs) / 2);
     return `
-      <div class="app-topbar">
-        <div class="topbar-left">
-          <button type="button" class="back-btn" data-go-list>‹ Danh sách Chữ cảnh</button>
-          <div class="title-stack">
-            <div class="app-h1">Chữ cảnh ${pos + 1}/${items.length} · <span class="cue-id">#S${pad3(item.index + 1)}</span></div>
-            <div class="file-meta">${escape(s.note || bundle.title || fileName)}</div>
-          </div>
-        </div>
-        <div class="topbar-right">
-          <button type="button" class="sub-btn sub-btn-sm" data-prev ${pos <= 0 || busy ? 'disabled' : ''}>‹ Trước</button>
-          <button type="button" class="sub-btn sub-btn-sm" data-next ${pos >= items.length - 1 || busy ? 'disabled' : ''}>Sau ›</button>
-        </div>
-      </div>
+      ${renderDetailTopbar(
+        `Chữ cảnh ${pos + 1}/${items.length} · <span class="cue-id">#S${pad3(item.index + 1)}</span>`,
+        s.note || bundle.title || fileName,
+        '‹ Danh sách Chữ cảnh',
+        `<button type="button" class="sub-btn sub-btn-sm" data-prev ${pos <= 0 || busy ? 'disabled' : ''}>‹ Trước</button><button type="button" class="sub-btn sub-btn-sm" data-next ${pos >= items.length - 1 || busy ? 'disabled' : ''}>Sau ›</button>`,
+      )}
 
       ${message ? `<div class="ocr-review-notice" style="margin:10px 16px 0;" role="status">${escape(message)}</div>` : ''}
 
@@ -885,39 +925,55 @@ if (typeof document !== 'undefined') {
           ${statusBadge}
         </div>
 
-        <div class="frame-card">
-          <div class="frame-viewport sign-frame-viewport" style="height:220px;padding:0;display:block;">
-            <img data-frame-source="sign" data-frame-index="${item.index}" data-frame-file="${escape(s.evidenceFile || '')}" alt="Frame Chữ cảnh" style="object-fit:contain;background:#0e1014;">
-            <span class="frame-chip" data-frame-status role="status">Đang tìm frame trên máy…</span>
-            <div class="frame-osd">
-              <span class="frame-chip">Frame @ ${time(Math.round((s.startMs + s.endMs) / 2))} · (${Number(s.xPct || 0).toFixed(1)}%, ${Number(s.yPct || 0).toFixed(1)}%)</span>
-              <button type="button" class="frame-chip${signOverlayPreview ? ' active' : ''}" data-toggle-sign-sim>${signOverlayPreview ? '👁 Đang xem thẻ dịch đè thử' : '👁 Xem thử thẻ dịch đè lên khung'}</button>
+        <div class="single-detail-grid">
+          <div class="detail-stage-col">
+            <div class="frame-card">
+              <div class="frame-viewport sign-frame-viewport">
+                <img data-frame-source="sign" data-frame-index="${item.index}" data-frame-file="${escape(s.evidenceFile || '')}" alt="Frame Chữ cảnh">
+                ${renderFrameStatusOverlay('sign', item.index)}
+                <div class="frame-osd">
+                  <span class="frame-chip">Frame @ ${time(atMs)}</span>
+                  <div>
+                    <button type="button" class="frame-chip${signOverlayPreview ? ' active' : ''}" data-toggle-sign-sim>${signOverlayPreview ? '👁 Đang xem đè thử' : '👁 Xem thử đè'}</button>
+                    <button type="button" class="frame-chip" data-zoom="${escape(s.evidenceFile || '')}" data-at="${atMs}">⤢ Phóng lớn</button>
+                  </div>
+                </div>
+                ${(() => {
+                  const b = OcrReview.computeSignBoxStyle({ top: 0, height: 220 }, s);
+                  const overlayEl = signOverlayPreview
+                    ? `<div class="sign-overlay-sim" style="left:${b.leftPct.toFixed(1)}%;top:${b.topPct.toFixed(1)}%;width:${b.widthPct.toFixed(1)}%;height:${b.heightPct.toFixed(1)}%;background:${escape(s.bgHex || '#111827')};color:${escape(s.fgHex || '#FFFFFF')};font-weight:700;font-size:13px;">${escape(overlayText)}</div>`
+                    : `<div class="sign-bbox-live" style="left:${b.leftPct.toFixed(1)}%;top:${b.topPct.toFixed(1)}%;width:${b.widthPct.toFixed(1)}%;height:${b.heightPct.toFixed(1)}%;"><span class="sign-bbox-label${b.flipLabelBelow ? ' flip-below' : ''}">#S${pad3(item.index + 1)} · conf ${Number(s.confidence || 0).toFixed(2)}</span></div>`;
+                  return `<div class="sign-frame-stage is-unmeasured" data-sign-stage>${overlayEl}</div>`;
+                })()}
+              </div>
+              <div class="frame-caption-bar">
+                <span>${s.evidenceFile ? 'Ảnh bằng chứng lưu kèm ứng viên chữ cảnh' : 'Frame từ video gốc trên máy'}</span>
+                <span>Không đụng hardsub đáy</span>
+              </div>
             </div>
-            ${(() => {
-              const b = OcrReview.computeSignBoxStyle({ top: 0, height: 220 }, s);
-              const overlayEl = signOverlayPreview
-                ? `<div class="sign-overlay-sim" style="left:${b.leftPct.toFixed(1)}%;top:${b.topPct.toFixed(1)}%;width:${b.widthPct.toFixed(1)}%;height:${b.heightPct.toFixed(1)}%;background:${escape(s.bgHex || '#111827')};color:${escape(s.fgHex || '#FFFFFF')};font-weight:700;font-size:13px;">${escape(overlayText)}</div>`
-                : `<div class="sign-bbox-live" style="left:${b.leftPct.toFixed(1)}%;top:${b.topPct.toFixed(1)}%;width:${b.widthPct.toFixed(1)}%;height:${b.heightPct.toFixed(1)}%;"><span class="sign-bbox-label${b.flipLabelBelow ? ' flip-below' : ''}">#S${pad3(item.index + 1)} · conf ${Number(s.confidence || 0).toFixed(2)}</span></div>`;
-              return `<div class="sign-frame-stage is-unmeasured" data-sign-stage>${overlayEl}</div>`;
-            })()}
           </div>
-          <div class="frame-caption-bar">
-            <span>${s.evidenceFile ? 'Ảnh bằng chứng lưu kèm ứng viên chữ cảnh' : 'Frame từ video gốc trên máy'}</span>
-            <span>Không đụng luồng cue hardsub đáy</span>
-          </div>
-        </div>
 
-        <div class="compare-grid">
-          <div class="text-box">
-            <div class="box-label"><span>Chữ cảnh OCR (Nguyên văn)</span><span>Sửa nếu OCR thiếu</span></div>
-            <input id="sign-edit-orig" class="editor-sub-input" type="text" value="${escape(origText)}" />
-          </div>
-          <div class="text-box suggested">
-            <div class="box-label">
-              <strong>Bản dịch tiếng Việt (chỉ dịch khi Duyệt)</strong>
-              <button type="button" class="sub-btn sub-btn-xs sub-btn-teal" data-sign-ai-translate ${busy ? 'disabled' : ''}>✦ Dịch thử AI</button>
+          <div class="detail-inspect-col">
+            <div class="text-box">
+              <div class="box-label"><span>Chữ cảnh OCR (Nguyên văn)</span><span>Sửa nếu OCR thiếu</span></div>
+              <input id="sign-edit-orig" class="editor-sub-input" type="text" value="${escape(origText)}" />
             </div>
-            <input id="sign-edit-vi" class="editor-sub-input" type="text" value="${escape(viText)}" placeholder="Để trống = tự gọi AI dịch khi bấm Lưu, hoặc gõ tay tại đây..." />
+            <div class="text-box suggested">
+              <div class="box-label">
+                <strong>Bản dịch tiếng Việt (chỉ dịch khi Duyệt)</strong>
+                <button type="button" class="sub-btn sub-btn-xs sub-btn-teal" data-sign-ai-translate ${busy ? 'disabled' : ''}>✦ Dịch thử AI</button>
+              </div>
+              <input id="sign-edit-vi" class="editor-sub-input" type="text" value="${escape(viText)}" placeholder="Để trống = tự gọi AI dịch khi bấm Lưu, hoặc gõ tay tại đây..." />
+            </div>
+            <div class="coord-note">
+              <div class="coord-note-row">
+                <span>Vùng ảnh thật (YTCL-189)</span>
+                <span class="mono-time">conf ${Number(s.confidence || 0).toFixed(2)}</span>
+              </div>
+              <div class="coord-note-row">
+                <span style="color:var(--sub-muted);">Tọa độ gốc: x ${Number(s.xPct || 0).toFixed(1)}%, y ${Number(s.yPct || 0).toFixed(1)}% · cỡ ${Number(s.wPct || 0).toFixed(1)}% × ${Number(s.hPct || 0).toFixed(1)}%</span>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -948,46 +1004,40 @@ if (typeof document !== 'undefined') {
     const compareHtml = cat === 'noise' || cat === 'trim'
       ? trimExtra
         ? `
-          <div class="compare-grid">
-            <div class="text-box">
-              <div class="box-label"><span>Text gốc trong file sub</span><span>OCR</span></div>
-              <div class="zh-line"><span class="diff-del">${escape(trimPrefix)}</span>${escape(trimKeep)}<span class="diff-del">${escape(trimSuffix)}</span></div>
-              <div class="vi-line">${escape(cue.translated || '')}</div>
-            </div>
-            <div class="text-box suggested">
-              <div class="box-label"><strong>Đề xuất xử lý</strong><span>Giữ lại</span></div>
-              <div class="zh-line"><strong>${escape(trimKeep)}</strong></div>
-              <div class="vi-line">${escape(cue.ocrReview?.suggestion?.reason || '')}</div>
-            </div>
+          <div class="text-box">
+            <div class="box-label"><span>Text gốc trong file sub</span><span>OCR</span></div>
+            <div class="zh-line"><span class="diff-del">${escape(trimPrefix)}</span>${escape(trimKeep)}<span class="diff-del">${escape(trimSuffix)}</span></div>
+            <div class="vi-line">${escape(cue.translated || '')}</div>
+          </div>
+          <div class="text-box suggested">
+            <div class="box-label"><strong>Đề xuất xử lý</strong><span>Giữ lại</span></div>
+            <div class="zh-line"><strong>${escape(trimKeep)}</strong></div>
+            <div class="vi-line">${escape(cue.ocrReview?.suggestion?.reason || '')}</div>
           </div>
         `
         : `
-          <div class="compare-grid">
-            <div class="text-box">
-              <div class="box-label"><span>Text gốc trong file sub</span><span>OCR</span></div>
-              <div class="zh-line"><span class="diff-del">${escape(cue.original)}</span></div>
-              <div class="vi-line">${escape(cue.translated || '')}</div>
-            </div>
-            <div class="text-box suggested">
-              <div class="box-label"><strong>Đề xuất xử lý</strong><span>Nhiễu</span></div>
-              <div class="zh-line" style="color:var(--sub-rose-tx);">Xoá cue khỏi file sub</div>
-              <div class="vi-line">${escape(cue.ocrReview?.suggestion?.reason || 'Không thuộc lời thoại')}</div>
-            </div>
+          <div class="text-box">
+            <div class="box-label"><span>Text gốc trong file sub</span><span>OCR</span></div>
+            <div class="zh-line"><span class="diff-del">${escape(cue.original)}</span></div>
+            <div class="vi-line">${escape(cue.translated || '')}</div>
+          </div>
+          <div class="text-box suggested">
+            <div class="box-label"><strong>Đề xuất xử lý</strong><span>Nhiễu</span></div>
+            <div class="zh-line" style="color:var(--sub-rose-tx);">Xoá cue khỏi file sub</div>
+            <div class="vi-line">${escape(cue.ocrReview?.suggestion?.reason || 'Không thuộc lời thoại')}</div>
           </div>
         `
       : hasDiff
         ? `
-          <div class="compare-grid">
-            <div class="text-box">
-              <div class="box-label"><span>Text gốc trong file sub</span><span>OCR</span></div>
-              <div class="zh-line">${diff.beforeHtml}</div>
-              <div class="vi-line">${escape(cue.translated || '')}</div>
-            </div>
-            <div class="text-box suggested">
-              <div class="box-label"><strong>Đề xuất sửa theo frame</strong><span>Khớp ảnh</span></div>
-              <div class="zh-line">${diff.afterHtml}</div>
-              <div class="vi-line">${escape(st?.translated || cue.translated || '')}</div>
-            </div>
+          <div class="text-box">
+            <div class="box-label"><span>Text gốc trong file sub</span><span>OCR</span></div>
+            <div class="zh-line">${diff.beforeHtml}</div>
+            <div class="vi-line">${escape(cue.translated || '')}</div>
+          </div>
+          <div class="text-box suggested">
+            <div class="box-label"><strong>Đề xuất sửa theo frame</strong><span>Khớp ảnh đáy</span></div>
+            <div class="zh-line">${diff.afterHtml}</div>
+            <div class="vi-line">${escape(st?.translated || cue.translated || '')}</div>
           </div>
           <div class="preview-strip">
             <span class="preview-strip-label">Xem trước nếu thay:</span>
@@ -995,29 +1045,20 @@ if (typeof document !== 'undefined') {
           </div>
         `
         : `
-          <div class="compare-grid single">
-            <div class="text-box">
-              <div class="box-label"><span>Text gốc trong file sub</span><span>OCR</span></div>
-              <div class="zh-line">${escape(cue.original)}</div>
-              <div class="vi-line">${escape(cue.translated || '')}</div>
-            </div>
+          <div class="text-box">
+            <div class="box-label"><span>Text gốc trong file sub</span><span>OCR</span></div>
+            <div class="zh-line">${escape(cue.original)}</div>
+            <div class="vi-line">${escape(cue.translated || '')}</div>
           </div>
         `;
 
     return `
-      <div class="app-topbar">
-        <div class="topbar-left">
-          <button type="button" class="back-btn" data-go-list>‹ Danh sách</button>
-          <div class="title-stack">
-            <div class="app-h1">Mục ${pos + 1}/${items.length} · <span class="cue-id">#${pad3(item.index + 1)}</span></div>
-            <div class="file-meta">${escape(bundle.title || fileName)}</div>
-          </div>
-        </div>
-        <div class="topbar-right">
-          <button type="button" class="sub-btn sub-btn-sm" data-prev ${pos <= 0 || busy ? 'disabled' : ''}>‹ Trước</button>
-          <button type="button" class="sub-btn sub-btn-sm" data-next ${pos >= items.length - 1 || busy ? 'disabled' : ''}>Sau ›</button>
-        </div>
-      </div>
+      ${renderDetailTopbar(
+        `Mục ${pos + 1}/${items.length} · <span class="cue-id">#${pad3(item.index + 1)}</span>`,
+        bundle.title || fileName,
+        '‹ Danh sách',
+        `<button type="button" class="sub-btn sub-btn-sm" data-prev ${pos <= 0 || busy ? 'disabled' : ''}>‹ Trước</button><button type="button" class="sub-btn sub-btn-sm" data-next ${pos >= items.length - 1 || busy ? 'disabled' : ''}>Sau ›</button>`,
+      )}
 
       ${message ? `<div class="ocr-review-notice" style="margin:10px 16px 0;" role="status">${escape(message)}</div>` : ''}
 
@@ -1030,8 +1071,14 @@ if (typeof document !== 'undefined') {
           <span class="sub-badge ${done ? 'sub-badge-done' : 'sub-badge-pending'}">${done ? '✓ Đã sửa' : 'Chờ xử lý'}</span>
         </div>
 
-        ${renderFrameCard(cue, false)}
-        ${compareHtml}
+        <div class="single-detail-grid">
+          <div class="detail-stage-col">
+            ${renderFrameCard(cue, false)}
+          </div>
+          <div class="detail-inspect-col">
+            ${compareHtml}
+          </div>
+        </div>
       </div>
 
       <div class="action-footer">
@@ -1067,72 +1114,70 @@ if (typeof document !== 'undefined') {
     const widthA = Math.max(12, (durA / totalMs) * 100);
     const leftB = ((cue.startMs - minStart) / totalMs) * 100;
     const widthB = Math.max(12, (durB / totalMs) * 100);
+    const overlapLeft = Math.max(leftA, leftB);
+    const overlapRight = Math.min(leftA + widthA, leftB + widthB);
+    const overlapWidth = Math.max(0, overlapRight - overlapLeft);
     const recIsSecond = cue.original.length >= prevCue.original.length;
     const recIdx = recIsSecond ? idx2 : idx1;
     const diff = OcrReview.charDiffHtml(prevCue.original, cue.original, escape);
-    const frameCues = [[prevCue, idx1], [cue, idx2]].filter((_, index) => index || prevCue !== cue);
+    const pairCues = prevCue !== cue
+      ? [
+          { frameCue: prevCue, index: idx1, isRec: !recIsSecond, zhHtml: escape(prevCue.original) },
+          { frameCue: cue, index: idx2, isRec: recIsSecond, zhHtml: recIsSecond ? diff.afterHtml : escape(cue.original) },
+        ]
+      : [{ frameCue: cue, index: idx2, isRec: true, zhHtml: escape(cue.original) }];
+
+    const renderDupCol = ({ frameCue, index, isRec, zhHtml }) => {
+      const evImg = OcrReview.evidenceStats(frameCue.ocrReview?.suggestion?.evidence).images[0];
+      const atMs = evImg ? Number(evImg.atMs) || frameCue.startMs : Math.round((Number(frameCue.startMs) + Number(frameCue.endMs)) / 2);
+      const lenDiff = index === idx2 && prevCue !== cue ? [...cue.original].length - [...prevCue.original].length : 0;
+      return `
+        <article class="duplicate-cue-col${isRec ? ' recommended' : ''}">
+          <div class="frame-col-head">
+            <span class="frame-col-head-left">Frame cue <span class="cue-id">#${pad3(index)}</span>${isRec ? '<span class="rec-tag">Đầy đủ hơn</span>' : ''}</span>
+            <span class="mono-time">${shortTime(frameCue.startMs)} – ${shortTime(frameCue.endMs)}</span>
+          </div>
+          ${renderFrameViewport(frameCue, atMs, evImg)}
+          <div class="cue-ocr-box">
+            <div class="box-label">
+              ${isRec ? `<strong class="is-amber">Chữ OCR #${pad3(index)} · Giữ khi gộp</strong>` : `<span>Chữ OCR #${pad3(index)}</span>`}
+              <span class="mono-time">${[...frameCue.original].length} ký tự${lenDiff > 0 ? ` (+${lenDiff})` : ''}</span>
+            </div>
+            <div class="zh-line">${zhHtml}</div>
+            <div class="vi-line">${escape(frameCue.translated || '')}</div>
+          </div>
+        </article>
+      `;
+    };
 
     return `
-      <div class="app-topbar">
-        <div class="topbar-left">
-          <button type="button" class="back-btn" data-go-list>‹ Danh sách</button>
-          <div class="title-stack">
-            <div class="app-h1">Mục ${pos + 1}/${items.length} · <span class="cue-id">#${pad3(idx1)} – #${pad3(idx2)}</span></div>
-            <div class="file-meta">${escape(bundle.title || fileName)}</div>
-          </div>
-        </div>
-        <div class="topbar-right">
-          <button type="button" class="sub-btn sub-btn-sm" data-prev ${pos <= 0 || busy ? 'disabled' : ''}>‹ Trước</button>
-          <button type="button" class="sub-btn sub-btn-sm" data-next ${pos >= items.length - 1 || busy ? 'disabled' : ''}>Sau ›</button>
-        </div>
-      </div>
+      ${renderDetailTopbar(
+        `Mục ${pos + 1}/${items.length} · <span class="cue-id">#${pad3(idx1)} – #${pad3(idx2)}</span>`,
+        bundle.title || fileName,
+        '‹ Danh sách',
+        `<button type="button" class="sub-btn sub-btn-sm" data-prev ${pos <= 0 || busy ? 'disabled' : ''}>‹ Trước</button><button type="button" class="sub-btn sub-btn-sm" data-next ${pos >= items.length - 1 || busy ? 'disabled' : ''}>Sau ›</button>`,
+      )}
+
+      ${message ? `<div class="ocr-review-notice" style="margin:10px 16px 0;" role="status">${escape(message)}</div>` : ''}
 
       <div class="detail-body">
-        <div class="cue-meta-bar">
-          <div class="cue-meta-left">
-            <span class="sub-badge sub-badge-duplicate">Cue trùng lặp</span>
-            <span class="mono-time">${time(minStart)} – ${time(maxEnd)}</span>
-          </div>
-          <span class="sub-badge sub-badge-pending">Chồng lấn ${(overlapMs / 1000).toFixed(2)}s</span>
-        </div>
-
-        <div class="timeline-bar">
-          <div class="box-label">
-            <span>Vị trí trên timeline</span>
-            <span class="mono-time">Tổng ${(totalMs / 1000).toFixed(2)}s</span>
-          </div>
-          <div class="tl-track">
+        <div class="cue-timeline-strip">
+          <span class="sub-badge sub-badge-duplicate">Cue trùng lặp</span>
+          <span class="mono-time">${time(minStart)} – ${time(maxEnd)}</span>
+          <div class="tl-track" aria-label="Vị trí hai cue trên timeline">
+            ${overlapWidth > 0 ? `<div class="tl-overlap-zone" style="left:${overlapLeft.toFixed(1)}%;width:${overlapWidth.toFixed(1)}%;"></div>` : ''}
             <div class="tl-seg-a" style="left:${leftA.toFixed(1)}%;width:${Math.min(100 - leftA, widthA).toFixed(1)}%;">#${pad3(idx1)} (${(durA / 1000).toFixed(2)}s)</div>
             <div class="tl-seg-b" style="left:${leftB.toFixed(1)}%;width:${Math.min(100 - leftB, widthB).toFixed(1)}%;">#${pad3(idx2)} (${(durB / 1000).toFixed(2)}s)</div>
           </div>
+          <span class="sub-badge sub-badge-pending">Chồng lấn ${(overlapMs / 1000).toFixed(2)}s · Tổng ${(totalMs / 1000).toFixed(2)}s</span>
         </div>
 
-        ${frameCues.length ? frameCues.map(([frameCue, index]) => `
-          <div><div class="box-label">Frame cue #${pad3(index)}</div>${renderFrameCard(frameCue)}</div>
-        `).join('') : renderFrameCard(cue)}
-
-        <div class="compare-grid">
-          <div class="text-box cue-choice${!recIsSecond ? ' recommended' : ''}">
-            <div class="box-label">
-              ${!recIsSecond ? `<strong style="color:var(--sub-amber-tx)">Cue #${pad3(idx1)} · Đầy đủ hơn</strong>` : `<span>Cue #${pad3(idx1)}</span>`}
-              <span class="mono-time">${shortTime(prevCue.startMs)} – ${shortTime(prevCue.endMs)}</span>
-            </div>
-            <div class="zh-line">${escape(prevCue.original)}</div>
-            <div class="vi-line">${escape(prevCue.translated || '')}</div>
-          </div>
-
-          <div class="text-box cue-choice${recIsSecond ? ' recommended' : ''}">
-            <div class="box-label">
-              ${recIsSecond ? `<strong style="color:var(--sub-amber-tx)">Cue #${pad3(idx2)} · Đầy đủ hơn</strong>` : `<span>Cue #${pad3(idx2)}</span>`}
-              <span class="mono-time">${shortTime(cue.startMs)} – ${shortTime(cue.endMs)}</span>
-            </div>
-            <div class="zh-line">${recIsSecond ? diff.afterHtml : escape(cue.original)}</div>
-            <div class="vi-line">${escape(cue.translated || '')}</div>
-          </div>
+        <div class="duplicate-pair-grid">
+          ${pairCues.map(renderDupCol).join('')}
         </div>
 
         <div class="overlap-banner">
-          <span>Gợi ý: Gộp thành 1 cue <strong>${time(minStart)} – ${time(maxEnd)}</strong> giữ lời đầy đủ của #${pad3(recIdx)}.</span>
+          <span>Gợi ý: Gộp thành 1 cue <strong>${time(minStart)} – ${time(maxEnd)}</strong> giữ lời đầy đủ của <strong>#${pad3(recIdx)}</strong>.</span>
         </div>
       </div>
 
@@ -1159,49 +1204,51 @@ if (typeof document !== 'undefined') {
     const lineCount = currentOrig.split(/\r?\n/).length;
 
     return `
-      <div class="app-topbar">
-        <div class="topbar-left">
-          <button type="button" class="back-btn" data-go-list>‹ Danh sách</button>
-          <div class="title-stack">
-            <div class="app-h1">Mục ${pos + 1}/${items.length} · <span class="cue-id">#${pad3(item.index + 1)}</span></div>
-            <div class="file-meta">${escape(bundle.title || fileName)}</div>
-          </div>
-        </div>
-        <div class="topbar-right">
-          ${badgeHtml(cue)}
-        </div>
-      </div>
+      ${renderDetailTopbar(
+        `Mục ${pos + 1}/${items.length} · <span class="cue-id">#${pad3(item.index + 1)}</span>`,
+        bundle.title || fileName,
+        '‹ Danh sách',
+        badgeHtml(cue),
+      )}
 
       ${message ? `<div class="ocr-review-notice" style="margin:10px 16px 0;" role="status">${escape(message)}</div>` : ''}
 
       <div class="detail-body">
-        ${renderFrameCard(cue, true)}
-
-        <div class="text-box" style="padding:9px 12px;">
-          <div class="box-label">
-            <span>Text gốc trước khi sửa</span>
-            <span class="mono-time">${time(cue.startMs)} – ${time(cue.endMs)}</span>
+        <div class="single-detail-grid">
+          <div class="detail-stage-col">
+            ${renderFrameCard(cue, false, {
+              captionLeft: 'Trọn khung khi gõ · Đối chiếu chữ đáy',
+              captionRight: `${shortTime(cue.startMs)} – ${shortTime(cue.endMs)}`,
+            })}
           </div>
-          <div class="zh-line" style="font-size:13.5px; color:var(--sub-text-2);">${diff ? diff.beforeHtml : escape(cue.original)}</div>
-        </div>
-
-        <form class="editor-card" data-edit-form>
-          <div class="editor-head">
-            <span>✎ Đang sửa trực tiếp cue #${pad3(item.index + 1)}</span>
-            <span class="mono-time" id="ocrEditStats">${charLen} ký tự · ${lineCount} dòng</span>
-          </div>
-          <label class="sr-only" for="ocr-edit-text">Nội dung gốc</label>
-          <textarea id="ocr-edit-text" name="text" class="editor-textarea" rows="2">${escape(currentOrig)}</textarea>
-          <label class="sr-only" for="ocr-edit-vi">Bản dịch tiếng Việt</label>
-          <input id="ocr-edit-vi" name="translated" class="editor-sub-input" type="text" value="${escape(currentVi)}" placeholder="Bản dịch tiếng Việt..." />
-          <div class="editor-actions-row">
-            <span class="file-meta">Nhấn Cmd+Enter để lưu và sang mục tiếp</span>
-            <div class="action-group">
-              <button type="button" class="sub-btn sub-btn-sm" data-edit-cancel>Huỷ</button>
-              <button type="submit" class="sub-btn sub-btn-sm sub-btn-primary">✓ Lưu nội dung sửa</button>
+          <div class="detail-inspect-col">
+            <div class="text-box" style="padding:9px 12px;">
+              <div class="box-label">
+                <span>Text gốc trước khi sửa</span>
+                <span class="mono-time">${time(cue.startMs)} – ${time(cue.endMs)}</span>
+              </div>
+              <div class="zh-line" style="font-size:13.5px; color:var(--sub-text-2);">${diff ? diff.beforeHtml : escape(cue.original)}</div>
             </div>
+
+            <form class="editor-card" data-edit-form>
+              <div class="editor-head">
+                <span>✎ Đang sửa trực tiếp cue #${pad3(item.index + 1)}</span>
+                <span class="mono-time" id="ocrEditStats">${charLen} ký tự · ${lineCount} dòng</span>
+              </div>
+              <label class="sr-only" for="ocr-edit-text">Nội dung gốc</label>
+              <textarea id="ocr-edit-text" name="text" class="editor-textarea" rows="2">${escape(currentOrig)}</textarea>
+              <label class="sr-only" for="ocr-edit-vi">Bản dịch tiếng Việt</label>
+              <input id="ocr-edit-vi" name="translated" class="editor-sub-input" type="text" value="${escape(currentVi)}" placeholder="Bản dịch tiếng Việt..." />
+              <div class="editor-actions-row">
+                <span class="file-meta">Nhấn Cmd+Enter để lưu và sang mục tiếp</span>
+                <div class="action-group">
+                  <button type="button" class="sub-btn sub-btn-sm" data-edit-cancel>Huỷ</button>
+                  <button type="submit" class="sub-btn sub-btn-sm sub-btn-primary">✓ Lưu nội dung sửa</button>
+                </div>
+              </div>
+            </form>
           </div>
-        </form>
+        </div>
       </div>
 
       <div class="action-footer">
@@ -2569,7 +2616,18 @@ if (typeof document !== 'undefined') {
       return;
     }
 
-    if (button.dataset.zoom) {
+    if (button.hasAttribute('data-retry-frame')) {
+      const source = button.dataset.retryFrame;
+      const index = Number(button.dataset.retryIndex);
+      evidenceCache.delete(`frame:${source}:${index}`);
+      render();
+      return;
+    }
+
+    if (button.hasAttribute('data-zoom')) {
+      const zoomFile = button.dataset.zoom;
+      const fallbackSrc = button.closest?.('.frame-viewport')?.querySelector?.('img')?.src || '';
+      if (!zoomFile && !fallbackSrc) return;
       zoomTrigger = button;
       const overlay = document.getElementById('ocrZoomOverlay');
       const image = document.getElementById('ocrZoomImage');
@@ -2579,10 +2637,15 @@ if (typeof document !== 'undefined') {
         image.removeAttribute('src');
         caption.textContent = 'Đang tải ảnh bằng chứng…';
         try {
-          image.src = await evidenceUrl(button.dataset.zoom);
+          image.src = zoomFile ? await evidenceUrl(zoomFile) : fallbackSrc;
           caption.textContent = `Frame OCR · ${time(Number(button.dataset.at))}`;
         } catch (error) {
-          caption.textContent = `Không tải được ảnh: ${error}`;
+          if (fallbackSrc) {
+            image.src = fallbackSrc;
+            caption.textContent = `Frame OCR · ${time(Number(button.dataset.at))}`;
+          } else {
+            caption.textContent = `Không tải được ảnh: ${error}`;
+          }
         }
       }
     }

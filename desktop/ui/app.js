@@ -647,6 +647,7 @@ window.showSaveResultBanner = (fileName, title, result) => {
       } else if (button.hasAttribute('data-save-reveal-export')) {
         if (lastExportPath) await invoke('reveal_in_finder', { path: lastExportPath });
       } else if (button.hasAttribute('data-save-history')) {
+        if (typeof detailCtrl !== 'undefined') detailCtrl?.close({ restoreFocus: false });
         await window.openOcrReview(fileName, { initialState: 'history' });
       } else if (button.hasAttribute('data-save-undo')) {
         const backups = await invoke('list_subtitle_backups', { fileName });
@@ -3758,6 +3759,7 @@ jobsList.addEventListener('click', async (e) => {
   const reviewButton = target.closest('[data-ocr-review]');
   if (reviewButton) {
     const initialState = reviewButton.dataset.ocrReviewState || null;
+    if (typeof detailCtrl !== 'undefined') detailCtrl?.close({ restoreFocus: false });
     await openOcrReview(reviewButton.dataset.ocrReview, initialState ? { initialState } : undefined);
     return;
   }
@@ -4547,6 +4549,7 @@ const detailCtrl = typeof TranslateDetail !== 'undefined'
           detailCtrl.close({ restoreFocus: false });
           switchTab('ai');
         } else if (action === 'review' && ctx.matchedSub?.fileName) {
+          detailCtrl.close({ restoreFocus: false });
           await openOcrReview(ctx.matchedSub.fileName);
         }
       },

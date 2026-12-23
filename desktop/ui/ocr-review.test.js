@@ -377,9 +377,14 @@ async function interactionCheck() {
       assert.ok(panel.innerHTML.includes(`data-zoom="${file}"`));
     }
     if (expected.length === 2) {
-      assert.match(panel.innerHTML, /Frame cue #001/);
-      assert.match(panel.innerHTML, /Frame cue #002/);
+      assert.match(panel.innerHTML, /Frame cue[^<]*<span[^>]*>#001<\/span>/);
+      assert.match(panel.innerHTML, /Frame cue[^<]*<span[^>]*>#002<\/span>/);
     }
+    assert.match(panel.innerHTML, /class="cue-timeline-strip"/);
+    assert.match(panel.innerHTML, /class="duplicate-pair-grid"/);
+    assert.doesNotMatch(panel.innerHTML, /class="hardsub-box"/);
+    assert.match(panel.innerHTML, /data-undo/);
+    assert.match(panel.innerHTML, /data-retry-frame/);
     if (!expected.length) assert.match(panel.innerHTML, /Đang tìm frame trên máy/);
     assert.match(panel.innerHTML, /data-frame-source="ocr" data-frame-index="0"/);
     assert.match(panel.innerHTML, /data-frame-source="ocr" data-frame-index="1"/);
@@ -879,6 +884,21 @@ async function interactionCheck() {
   assert.match(css, /@media\s*\(max-width:\s*500px\)\s*\{[\s\S]*?\.ocr-review\s+\.ocr-topbar\s+\.ocr-h1\s*\{\s*font-size:\s*13\.5px/);
   assert.match(css, /@media\s*\(max-width:\s*680px\)\s*\{[^}]*\.summary-split\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
   assert.match(css, /@media\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\.diff-pair\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(css, /\.frame-viewport\s+img\s*\{[^}]*object-fit:\s*contain/);
+  assert.doesNotMatch(css, /\.frame-viewport\s*\{[^}]*height:\s*174px/);
+  assert.match(css, /#viewActivity\.ocr-review-open\s*>\s*\.activity-pane\s*\{[^}]*padding:\s*0/);
+
+  // Retry frame button clears cache and triggers recover_ocr_frame again
+  fixture.cues = [previous, duplicate];
+  await window.openOcrReview('fixture.json');
+  frameImages = [{ dataset: { frameSource: 'ocr', frameIndex: '1', frameFile: '' }, isConnected: true, style: {}, parentElement: { querySelector: () => frameStatus } }];
+  await click({ openItem: 'ocr:1' });
+  const recoveredBeforeRetry = recovered.length;
+  await click({ retryFrame: 'ocr', retryIndex: '1' }, ['data-retry-frame']);
+  await new Promise(setImmediate);
+  assert.equal(recovered.length, recoveredBeforeRetry + 1);
+  frameImages = [];
+  fixture.cues = originalCues;
 
   // Scene text & signs review tab (Chữ cảnh)
   fixture.signs = [
@@ -893,6 +913,8 @@ async function interactionCheck() {
   await click({ openItem: 'sign:0' });
   assert.match(panel.innerHTML, /data-frame-source="sign" data-frame-index="0" data-frame-file=""/);
   assert.match(panel.innerHTML, /data-sign-stage/);
+  assert.match(panel.innerHTML, /class="single-detail-grid"/);
+  assert.match(panel.innerHTML, /data-zoom=""/);
 
   // Contained image rect & sign box clamping across 9:16, 16:9, 4:3, 21:9
   assert.deepEqual(OcrReview.computeContainedImageRect(580, 220, 360, 640), {
