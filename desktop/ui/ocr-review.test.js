@@ -581,6 +581,57 @@ async function interactionCheck() {
   assert.match(panel.innerHTML, /class="action-footer review-list-footer"[\s\S]*?data-bulk-apply[\s\S]*?class="footer-sep"[\s\S]*?data-undo/);
   assert.doesNotMatch(panel.innerHTML, /Thay tất cả đề xuất/);
 
+  fixture.cues = [previous, duplicate, { ...duplicate, original: 'giữa', startMs: 3000 }, { ...duplicate, original: 'cuối', startMs: 4000 }];
+  fixture.signs = [
+    { original: 'đã duyệt', startMs: 0, reviewStatus: 'approved' },
+    { original: 'chờ', startMs: 1000, reviewStatus: 'pending' },
+    { original: 'trang trí', startMs: 2000, reviewStatus: 'pending', kind: 'decorative' },
+  ];
+  await window.openOcrReview('fixture.json');
+  await selectCategory('duplicate');
+  assert.match(panel.innerHTML, /data-pending-view="all" aria-pressed="true"[^>]*>Tất cả <span>3<\/span>/);
+  assert.match(panel.innerHTML, /data-pending-view="pending" aria-pressed="false"[^>]*>Chưa xử lý <span>3<\/span>/);
+  assert.match(panel.innerHTML, /title="Bỏ qua khi gộp tất cả[^\"]*">Xung đột/);
+  await click({ openItem: 'ocr:1' });
+  await click({}, ['data-next']);
+  assert.match(panel.innerHTML, /Mục 2\/3/);
+  await click({}, ['data-prev']);
+  assert.match(panel.innerHTML, /Mục 1\/3/);
+  await click({}, ['data-go-list']);
+  await bulkCategory('duplicate');
+  assert.ok(panel.innerHTML.indexOf('data-open-item="ocr:2"') < panel.innerHTML.indexOf('data-open-item="ocr:1"'));
+  assert.match(panel.innerHTML, /Xung đột/);
+  const togglePending = (checked) => click({ pendingView: checked ? 'pending' : 'all' });
+  await togglePending(true);
+  assert.match(panel.innerHTML, /data-pending-view="pending" aria-pressed="true"[^>]*>Chưa xử lý <span>1<\/span>/);
+  assert.match(panel.innerHTML, /data-open-item="ocr:2"/);
+  assert.doesNotMatch(panel.innerHTML, /data-open-item="ocr:1"/);
+  await selectCategory('sign');
+  assert.match(panel.innerHTML, /data-pending-view="all" aria-pressed="false"[^>]*>Tất cả <span>2<\/span>/);
+  assert.match(panel.innerHTML, /data-pending-view="pending" aria-pressed="true"[^>]*>Chưa xử lý <span>1<\/span>/);
+  assert.match(panel.innerHTML, /data-open-item="sign:1"/);
+  assert.doesNotMatch(panel.innerHTML, /data-open-item="sign:0"/);
+  listeners.change[0]({ target: { checked: false, matches: (selector) => selector === '[data-toggle-hide-deco]' } });
+  assert.match(panel.innerHTML, /data-pending-view="all" aria-pressed="false"[^>]*>Tất cả <span>3<\/span>/);
+  assert.match(panel.innerHTML, /data-pending-view="pending" aria-pressed="true"[^>]*>Chưa xử lý <span>2<\/span>/);
+  await selectCategory('pending');
+  assert.doesNotMatch(panel.innerHTML, /data-pending-view=/);
+  await selectCategory('decided');
+  assert.doesNotMatch(panel.innerHTML, /data-pending-view=/);
+  await selectCategory('mismatch');
+  assert.match(panel.innerHTML, /Không còn mục chưa xử lý/);
+  await togglePending(false);
+  await click({}, ['data-undo']);
+  fixture.signs = [];
+  fixture.cues = [
+    { original: '文字噪音', startMs: 0, ocrReview: { suggestion: { kind: 'noise' } } },
+    { original: '字', startMs: 1000, ocrReview: { suggestion: { kind: 'noise' } } },
+  ];
+  await window.openOcrReview('fixture.json');
+  await selectCategory('noise');
+  assert.match(panel.innerHTML, /title="Bỏ qua khi xoá tất cả[^\"]*">Cần xem tay/);
+  assert.match(panel.innerHTML, /Xoá tất cả nhiễu \(1\)/);
+
   // A duplicate bulk action stages a merge, not a text replacement.
   fixture.cues = [
     { original: 'longer dialogue', translated: 'a', startMs: 0, endMs: 1000 },

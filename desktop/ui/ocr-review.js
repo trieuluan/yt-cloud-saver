@@ -315,6 +315,7 @@ if (typeof document !== 'undefined') {
   let fileName, bundle, filter, viewState, renderedViewState, currentKey, staged, history, busy, message, opener, zoomTrigger, token;
   let previewFilter = 'all', previewSearch = '', saveError = '', backups = [], backupLimit = null, pendingBackupAction = null;
   let hideDecorativeSigns = true, signOverlayPreview = false;
+  let onlyPending = false, visibleKeys = [];
   let historyFilter = 'all', historySearch = '', historyJumpInput = '', historyJumpKey = null, historyShowUnchanged = false, historyExpandInitialized = false, historyExpandAll = false, historyRenderCap = 50;
   const historyExpandedKeys = new Set();
   const formatBytes = (bytes) => {
@@ -427,6 +428,19 @@ if (typeof document !== 'undefined') {
     return items;
   };
 
+  const activeItems = (items, signs) => filter === 'sign'
+      ? signs.filter((item) => !(hideDecorativeSigns && item.cue.kind === 'decorative'))
+      : filterItems(items, filter);
+  const pendingItem = (item) => item.source === 'sign' ? signStatusOf(item) === 'pending' : isPending(item);
+
+  const visibleItems = (items, signs) => {
+    const grouped = ['duplicate', 'noise', 'mismatch', 'sign'].includes(filter);
+    const pool = activeItems(items, signs);
+    if (!grouped) return pool;
+    return pool.filter((item) => !onlyPending || pendingItem(item))
+      .sort((left, right) => Number(pendingItem(right)) - Number(pendingItem(left)) || (Number(left.cue.startMs) || 0) - (Number(right.cue.startMs) || 0) || left.index - right.index);
+  };
+
   const changesConflict = (a, b) => {
     if (a.cueIndex === b.cueIndex) return true;
     const conflicts = (merge, other) => {
@@ -440,6 +454,14 @@ if (typeof document !== 'undefined') {
   const batchCandidates = (items, kind) => {
     const changes = Object.values(staged).filter((change) => change.action !== 'deferred');
     const occupied = new Set();
+    if (kind === 'duplicate') {
+      for (const change of changes) {
+        if (['merge', 'keep_first', 'keep_second'].includes(change.action)) {
+          occupied.add(change.cueIndex - 1);
+          occupied.add(change.cueIndex);
+        }
+      }
+    }
     const candidates = [];
     let excluded = 0;
     for (const item of filterItems(items, kind).filter(isPending)) {
@@ -700,10 +722,14 @@ if (typeof document !== 'undefined') {
     const signDecoCount = signs.filter((it) => it.cue.kind === 'decorative').length;
     const signHighConfCount = signs.filter((it) => signStatusOf(it) === 'pending' && Number(it.cue.confidence || 0) >= 0.85).length;
     const isSignTab = filter === 'sign';
-    const visible = isSignTab
-      ? signs.filter((it) => !(hideDecorativeSigns && it.cue.kind === 'decorative'))
-      : filterItems(items, filter);
+    const visible = visibleItems(items, signs);
+    visibleKeys = visible.map(OcrReview.key);
     const batch = !isSignTab && ['duplicate', 'noise'].includes(filter) ? batchCandidates(items, filter) : null;
+    const batchKeys = new Set(batch?.candidates.map(OcrReview.key));
+    const grouped = ['duplicate', 'noise', 'mismatch', 'sign'].includes(filter);
+    const pool = grouped ? activeItems(items, signs) : [];
+    const pendingCount = pool.filter(pendingItem).length;
+    const pendingEmpty = `<div class="review-filter-empty" role="status"><strong>Không còn mục chưa xử lý trong bộ lọc này.</strong>${pool.length ? '<span>Bấm “Tất cả” để xem lại các mục đã xử lý.</span>' : ''}</div>`;
     const batchLabel = filter === 'duplicate' ? 'Gộp tất cả cue trùng' : 'Xoá tất cả nhiễu';
     const batchTip = batch ? `${busy ? 'Đang xử lý. ' : !batch.candidates.length ? 'Không có mục đủ điều kiện. ' : ''}${batchLabel} đang chờ trong tab này; ${filter === 'noise' ? 'bỏ qua đề xuất giữ chữ, từ 4 chữ Hán và mục không phải nhiễu' : 'bỏ qua các cặp chồng lấn hoặc xung đột'} (${batch.excluded} mục). Thay đổi chưa được lưu.` : '';
     const pct = stats.total ? Math.round((stats.decided / stats.total) * 100) : 0;
@@ -758,7 +784,7 @@ if (typeof document !== 'undefined') {
       `;
     };
     const rowsHtml = isSignTab
-      ? (visible.length ? visible.map(renderSignRow).join('') : `<div class="ocr-review-empty">${signs.length ? 'Đang ẩn chữ trang trí trên áo; bỏ chọn bộ lọc để xem.' : 'Không có chữ cảnh nào trong file phụ đề này.'}</div>`)
+      ? (visible.length ? visible.map(renderSignRow).join('') : onlyPending ? pendingEmpty : `<div class="ocr-review-empty">${signs.length ? 'Đang ẩn chữ trang trí trên áo; bỏ chọn bộ lọc để xem.' : 'Không có chữ cảnh nào trong file phụ đề này.'}</div>`)
       : visible.length
       ? visible.map((item) => {
           const k = OcrReview.key(item);
@@ -814,6 +840,7 @@ if (typeof document !== 'undefined') {
                 <div class="queue-row-top">
                   <span class="cue-id">${idLabel}</span>
                   ${badgeHtml(cue)}
+                  ${batch && !done && !batchKeys.has(k) ? `<span class="sub-badge sub-badge-uncertain" title="${filter === 'duplicate' ? 'Bỏ qua khi gộp tất cả vì chồng lấn, xung đột hoặc không đủ điều kiện.' : 'Bỏ qua khi xoá tất cả vì mục này cần xem xét thủ công.'}">${filter === 'duplicate' ? 'Xung đột' : 'Cần xem tay'}</span>` : ''}
                   <span class="mono-time">${timeRange}</span>
                 </div>
                 <div class="queue-text">${mainTextHtml}</div>
@@ -826,7 +853,7 @@ if (typeof document !== 'undefined') {
             </div>
           `;
         }).join('')
-      : `<div class="ocr-review-empty">${stats.total ? 'Không có mục nào trong bộ lọc này.' : 'Không có mục nào cần duyệt trong file phụ đề này.'}</div>`;
+      : onlyPending && grouped ? pendingEmpty : `<div class="ocr-review-empty">${stats.total ? 'Không có mục nào trong bộ lọc này.' : 'Không có mục nào cần duyệt trong file phụ đề này.'}</div>`;
 
     const listSourceHtml = typeof SubtitleSource !== 'undefined'
       ? SubtitleSource.renderSourcePill({ source: bundle?.source || 'hardsub-ocr', ocrEngine: bundle?.ocrEngine, inline: true })
@@ -859,11 +886,15 @@ if (typeof document !== 'undefined') {
           ${signs.length ? `<span class="chip-sep" aria-hidden="true"></span><button type="button" class="chip chip-sign${filter === 'sign' ? ' active' : ''}" data-filter="sign"><span class="chip-dot"></span>Chữ cảnh <span>${signPendingCount} chờ / ${signs.length}</span></button>` : ''}
           <button type="button" class="chip${filter === 'decided' ? ' active' : ''}" data-filter="decided">Đã sửa <span>${stats.decided}</span></button>
         </div>
+        ${grouped ? `<div class="review-segment" role="group" aria-label="Lọc trạng thái xử lý">
+          <button type="button" class="sub-btn" data-pending-view="all" aria-pressed="${!onlyPending}" title="Hiện tất cả mục trong tab">Tất cả <span>${fmtCount(pool.length)}</span></button>
+          <button type="button" class="sub-btn" data-pending-view="pending" aria-pressed="${onlyPending}" title="Chỉ hiện các mục chưa xử lý">Chưa xử lý <span>${fmtCount(pendingCount)}</span></button>
+        </div>` : ''}
       </div>
       ${isSignTab ? `
         <div class="sign-subbar">
           <div class="sign-subbar-left">
-            <span><strong>Không tự dịch tràn lan:</strong> chỉ dịch AI &amp; hiển thị các chữ cảnh được duyệt.</span>
+            <span class="sign-subbar-note" title="Không tự dịch tràn lan: chỉ dịch AI và hiển thị các chữ cảnh được duyệt."><strong>Không tự dịch tràn lan:</strong> chỉ dịch AI &amp; hiển thị các chữ cảnh được duyệt.</span>
             ${signDecoCount ? `<label class="inline-toggle"><input type="checkbox" data-toggle-hide-deco ${hideDecorativeSigns ? 'checked' : ''} /><span>Ẩn chữ trang trí trên áo (${signDecoCount})</span></label>` : ''}
           </div>
           <div class="sign-subbar-actions">
@@ -1911,6 +1942,8 @@ if (typeof document !== 'undefined') {
     renderedViewState = viewState;
     const items = allItems();
     const signs = allSigns();
+    const entries = new Map([...items, ...signs].map((item) => [OcrReview.key(item), item]));
+    const detailPool = visibleKeys.map((key) => entries.get(key)).filter(Boolean);
     const stats = computeStats(items);
     const isSignContext = String(currentKey || '').startsWith('sign:');
     if (!currentKey && items.length) {
@@ -1925,13 +1958,13 @@ if (typeof document !== 'undefined') {
     if (viewState === 'preview') {
       panel.innerHTML = renderState5(items, stats);
     } else if (viewState === 'edit' && currentItem) {
-      panel.innerHTML = renderState4(items, currentItem);
+      panel.innerHTML = renderState4(detailPool, currentItem);
     } else if (viewState === 'detail' && currentItem) {
       panel.innerHTML = currentItem.source === 'sign'
-        ? renderSignDetail(signs, currentItem)
+        ? renderSignDetail(detailPool, currentItem)
         : OcrReview.categoryOf(currentItem.cue) === 'duplicate'
-          ? renderState3(items, currentItem)
-          : renderState2(items, currentItem);
+          ? renderState3(detailPool, currentItem)
+          : renderState2(detailPool, currentItem);
     } else {
       panel.innerHTML = renderState1(items, stats);
     }
@@ -1952,7 +1985,8 @@ if (typeof document !== 'undefined') {
     message = '';
     saveError = '';
     if (advance) {
-      const items = allItems();
+      const entries = new Map(allItems().map((entry) => [OcrReview.key(entry), entry]));
+      const items = visibleKeys.map((key) => entries.get(key)).filter(Boolean);
       const idx = items.findIndex((it) => OcrReview.key(it) === k);
       const next = items.slice(idx + 1).find(isPending) || items.find(isPending);
       if (next) {
@@ -2146,6 +2180,8 @@ if (typeof document !== 'undefined') {
     filter = opts?.initialState === 'sign' ? 'sign' : 'pending';
     viewState = OcrReview.resolveViewState(opts);
     hideDecorativeSigns = true;
+    onlyPending = false;
+    visibleKeys = [];
     signOverlayPreview = false;
     currentKey = null;
     staged = {};
@@ -2348,6 +2384,13 @@ if (typeof document !== 'undefined') {
     if (button.hasAttribute('data-close')) return window.closeOcrReview();
     if (!bundle) return;
 
+    if (button.dataset.pendingView) {
+      const choice = button.dataset.pendingView;
+      onlyPending = choice === 'pending';
+      render();
+      panel.querySelector(`[data-pending-view="${choice}"]`)?.focus();
+      return;
+    }
     if (button.dataset.filter) {
       filter = button.dataset.filter;
       message = '';
@@ -2550,7 +2593,9 @@ if (typeof document !== 'undefined') {
         original: origText,
         translated: isApp ? viText : '',
       };
-      const next = signs.find((it, idx) => idx > sItem.index && signStatusOf(it) === 'pending') || signs.find((it) => signStatusOf(it) === 'pending');
+      const pool = visibleKeys.map((key) => signs.find((entry) => OcrReview.key(entry) === key)).filter(Boolean);
+      const position = pool.findIndex((entry) => OcrReview.key(entry) === k);
+      const next = pool.slice(position + 1).find((entry) => signStatusOf(entry) === 'pending') || pool.find((entry) => signStatusOf(entry) === 'pending');
       if (next) currentKey = OcrReview.key(next);
       else viewState = 'preview';
       render();
@@ -2565,7 +2610,7 @@ if (typeof document !== 'undefined') {
     if (!item) return;
 
     if (button.hasAttribute('data-prev') || button.hasAttribute('data-next')) {
-      const pool = item.source === 'sign' ? signs : items;
+      const pool = visibleKeys.map((key) => [...items, ...signs].find((entry) => OcrReview.key(entry) === key)).filter(Boolean);
       const idx = pool.findIndex((it) => OcrReview.key(it) === OcrReview.key(item));
       const target = pool[idx + (button.hasAttribute('data-prev') ? -1 : 1)];
       if (target) currentKey = OcrReview.key(target);

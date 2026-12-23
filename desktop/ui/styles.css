@@ -3208,6 +3208,56 @@ button.frame-chip.active {
   flex-shrink: 0;
 }
 
+.ocr-review .filter-strip { flex-wrap: nowrap; }
+.ocr-review .review-segment {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--sub-border-strong);
+  border-radius: 999px;
+  background: var(--sub-panel);
+}
+.ocr-review .review-segment button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--sub-text-2);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.ocr-review .review-segment button[aria-pressed="true"] {
+  background: var(--cta-bg);
+  color: var(--cta-fg);
+  font-weight: 700;
+}
+.ocr-review .review-segment button:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+.ocr-review .review-filter-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: center;
+  max-width: 440px;
+  margin: 20px auto;
+  padding: 22px 20px;
+  border: 1px solid var(--sub-border-strong);
+  border-radius: 10px;
+  background: var(--sub-panel);
+  color: var(--sub-text);
+  text-align: center;
+}
+.ocr-review .review-filter-empty span { color: var(--sub-muted); font-size: 11.5px; }
+.ocr-review .sign-subbar { flex-wrap: nowrap; }
+.ocr-review .sign-subbar-left { flex: 1; min-width: 0; flex-wrap: nowrap; }
+.ocr-review .sign-subbar-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ocr-review .sign-subbar-left .inline-toggle,
+.ocr-review .sign-subbar-actions { flex: none; flex-wrap: nowrap; white-space: nowrap; }
+
 .review-list-footer,
 .review-list-footer .action-group {
   flex-wrap: nowrap;
@@ -3233,8 +3283,12 @@ button.frame-chip.active {
 }
 
 @media (max-width: 1160px) {
-  .ocr-review .filter-chips { gap: 4px; }
-  .ocr-review .filter-chips .chip { padding-inline: 8px; gap: 4px; }
+  .ocr-review .filter-strip { gap: 4px; padding-inline: 10px; }
+  .ocr-review .filter-chips { gap: 3px; }
+  .ocr-review .filter-chips .chip { padding-inline: 5px; gap: 3px; font-size: 10.5px; }
+  .ocr-review .review-segment button { padding-inline: 5px; font-size: 10.5px; }
+  .ocr-review .sign-subbar { gap: 6px; padding-inline: 10px; }
+  .ocr-review .sign-subbar-left, .ocr-review .sign-subbar-actions { gap: 5px; }
   .review-list-footer { padding-inline: 12px; gap: 8px; }
   .review-list-footer .action-group { gap: 6px; }
 }
