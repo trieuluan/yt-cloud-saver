@@ -2804,12 +2804,6 @@ select:focus {
   object-position: center;
 }
 
-.frame-viewport img.frame-slide-old {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-}
-
 .frame-osd {
   position: absolute;
   top: 8px;
@@ -2887,7 +2881,9 @@ button.frame-chip.active {
 .frame-slider { cursor: grab; touch-action: pan-y; user-select: none; }
 .frame-slider.is-dragging { cursor: grabbing; }
 .frame-slider img { user-select: none; -webkit-user-drag: none; }
-.frame-drag-neighbor { position: absolute; inset: 0; background: #0a0c10; pointer-events: none; }
+.frame-strip { display: flex; width: 100%; height: 100%; overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory; overscroll-behavior-x: contain; scrollbar-width: none; }
+.frame-strip::-webkit-scrollbar { display: none; }
+.frame-slide { position: relative; flex: 0 0 100%; height: 100%; background: #0a0c10; scroll-snap-align: center; scroll-snap-stop: always; }
 .ocr-review .frame-slider .frame-arrow {
   position: absolute; top: 50%; z-index: 3; transform: translateY(-50%);
   width: 36px; height: 36px; padding: 8px; border-radius: 50% !important;

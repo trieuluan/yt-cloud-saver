@@ -224,13 +224,14 @@ async function interactionCheck() {
   const newScroller = () => ({ ...node, scrollTop: 0, getBoundingClientRect: () => ({ top: 0, bottom: 100 }), querySelector: () => selectedRect && { getBoundingClientRect: () => selectedRect } });
   let scroller = newScroller();
   let frameImages = [];
+  let extraFrames = [];
   let html = '';
   const panel = {
     ...node,
     get innerHTML() { return html; },
     set innerHTML(value) { html = value; detailBody = { ...node, scrollTop: 0 }; scroller = newScroller(); },
     querySelector: (selector) => selector === '.detail-body' ? detailBody : selector === '.queue-scroll' ? scroller : node,
-    querySelectorAll: (selector) => selector === '[data-frame-source]' ? frameImages : [],
+    querySelectorAll: (selector) => selector === '[data-frame-source]' ? frameImages : selector === '[data-frame-extra]' ? extraFrames : [],
     addEventListener: (name, handler) => { (listeners[name] ||= []).push(handler); },
   };
   const document = {
@@ -326,7 +327,7 @@ async function interactionCheck() {
   };
   const window = { matchMedia: () => ({ matches: true }) };
   class TestImage { decode() { return Promise.resolve(); } }
-  vm.runInNewContext(fs.readFileSync(require.resolve('./ocr-review.js'), 'utf8'), { window, document, invoke, Image: TestImage, SubtitleStatus: require('./subtitle-status.js'), console, setTimeout, clearTimeout });
+  vm.runInNewContext(fs.readFileSync(require.resolve('./ocr-review.js'), 'utf8'), { window, document, invoke, Image: TestImage, SubtitleStatus: require('./subtitle-status.js'), console, setTimeout, clearTimeout, performance, requestAnimationFrame: (callback) => callback() });
 
   deferLoad = true;
   const loading = window.openOcrReview('fixture.json');
@@ -373,102 +374,80 @@ async function interactionCheck() {
   fixture.cues = [{ ...cue, startMs: 0, endMs: 3000, ocrReview: { suggestion: { ...cue.ocrReview.suggestion, evidence: { images: [{ file: 'first', atMs: 1000 }, { file: 'second', atMs: 2000 }] } } } }];
   const pendingImages = {};
   evidenceHook = (file) => new Promise((resolve, reject) => { pendingImages[file] = { resolve, reject }; });
-  const frame = { dataset: { frameSource: 'ocr', frameIndex: '0', frameFile: 'first' }, isConnected: true, complete: true, naturalWidth: 100, parentElement: { querySelector: () => null }, getAnimations: () => [], src: '' };
+  const slideStatus = { textContent: '' };
+  const makeFrame = (dataset) => ({ dataset, isConnected: true, style: {}, src: '', parentElement: { querySelector: () => null } });
+  const frame = makeFrame({ frameSource: 'ocr', frameIndex: '0', frameFile: 'first' });
+  const secondFrame = makeFrame({ frameExtra: 'second' });
   frameImages = [frame];
+  extraFrames = [secondFrame];
   await window.openOcrReview('fixture.json');
   await click({ openItem: 'ocr:0' });
+  assert.match(panel.innerHTML, /class="frame-strip"/);
   const status = { textContent: '' }, count = { textContent: '' }, caption = { textContent: '' }, zoom = { dataset: {} };
   const buttons = {};
-  const viewport = { querySelector: (selector) => selector === 'img[data-frame-source]' ? frame : selector === '[data-frame-time]' ? status : zoom, querySelectorAll: () => [] };
+  const strip = { isConnected: true, clientWidth: 400, scrollLeft: 0, style: {}, classList: { contains: (name) => name === 'frame-strip' }, closest: () => card,
+    scrollTo({ left }) { this.scrollLeft = left; } };
+  const viewport = { isConnected: true, classList, querySelector: (selector) => selector === '.frame-strip' ? strip : null,
+    querySelectorAll: () => [frame, secondFrame], setPointerCapture() {}, hasPointerCapture: () => true, releasePointerCapture() {}, closest: () => card };
   const card = { dataset: { frameCue: '0', frameCurrent: '0', frameWanted: '0' }, isConnected: true,
-    querySelector: (selector) => selector === '.frame-viewport' ? viewport : selector === '[data-frame-caption]' ? caption : selector === '[data-frame-count]' ? count : buttons[selector.includes('"-1"') ? '-1' : '1'] };
+    querySelector: (selector) => selector === '.frame-strip' ? strip : selector === '[data-frame-time]' ? status : selector === '[data-zoom]' ? zoom : selector === '[data-frame-caption]' ? caption : selector === '[data-frame-count]' ? count : buttons[selector.includes('"-1"') ? '-1' : '1'], querySelectorAll: () => [] };
   for (const step of ['-1', '1']) buttons[step] = { dataset: { frameStep: step }, attrs: { 'aria-disabled': String(step === '-1') }, disabled: false,
     closest: () => card, hasAttribute: () => false, getAttribute(name) { return this.attrs[name]; }, setAttribute(name, value) { this.attrs[name] = value; } };
   const moveFrame = (step) => listeners.click[2]({ target: { closest: () => buttons[step] } });
-  const nextPending = moveFrame('1');
-  assert.equal(buttons['-1'].attrs['aria-disabled'], 'false');
-  const backPending = moveFrame('-1');
-  pendingImages.first.resolve('first-url');
-  await backPending;
-  pendingImages.second.resolve('second-url');
-  await nextPending;
-  assert.equal(frame.dataset.frameFile, 'first');
-  assert.equal(count.textContent, '1/2');
   await moveFrame('1');
-  assert.equal(frame.dataset.frameFile, 'second');
+  assert.equal(count.textContent, '2/2');
   assert.equal(zoom.dataset.zoom, 'second');
   assert.equal(zoom.dataset.at, '2000');
+  pendingImages.second.resolve('second-url');
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  pendingImages.first.resolve('first-url');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(frame.src, 'first-url');
+  assert.equal(secondFrame.src, 'second-url');
   await listeners.click[2]({ target: { closest: () => ({ dataset: zoom.dataset, disabled: false, hasAttribute: (name) => name === 'data-zoom', closest: () => viewport }) } });
   assert.equal(node.src, 'second-url');
   assert.equal(buttons['1'].attrs['aria-disabled'], 'true');
-  await moveFrame('1');
-  assert.equal(count.textContent, '2/2');
   await moveFrame('-1');
-  assert.equal(frame.dataset.frameFile, 'first');
+  assert.equal(count.textContent, '1/2');
   assert.equal(buttons['-1'].attrs['aria-disabled'], 'true');
-  frame.dataset.frameFile = 'first';
-  frame.src = '';
-  card.dataset.frameCurrent = card.dataset.frameWanted = '0';
-  buttons['-1'].attrs['aria-disabled'] = 'true';
-  buttons['1'].attrs['aria-disabled'] = 'false';
-  await window.openOcrReview('fixture.json');
-  await click({ openItem: 'ocr:0' });
-  const lateFirst = pendingImages.first;
-  const secondFirst = moveFrame('1');
-  pendingImages.second.resolve('new-second-url');
-  await secondFirst;
-  lateFirst.resolve('late-first-url');
-  await Promise.resolve(); await Promise.resolve();
-  assert.equal(frame.src, 'new-second-url');
-  assert.equal(frame.dataset.frameFile, 'second');
-  frame.dataset.frameFile = 'first';
-  card.dataset.frameCurrent = card.dataset.frameWanted = '0';
-  buttons['-1'].attrs['aria-disabled'] = 'true';
-  buttons['1'].attrs['aria-disabled'] = 'false';
-  await window.openOcrReview('fixture.json');
-  await click({ openItem: 'ocr:0' });
-  pendingImages.first.resolve('first-url');
-  const failedSecond = moveFrame('1');
-  pendingImages.second.reject(new Error('fixture failure'));
-  await failedSecond;
-  assert.equal(card.dataset.frameWanted, '0');
-  assert.equal(buttons['1'].attrs['aria-disabled'], 'false');
-  fixture.cues[0].ocrReview.suggestion.evidence.images.push({ file: 'third', atMs: 3000 });
-  evidenceHook = async (file) => `${file}-url`;
-  frame.style = {};
-  Object.assign(viewport, { isConnected: true, classList, appendChild() {}, setPointerCapture() {}, hasPointerCapture: () => true, releasePointerCapture() {}, getBoundingClientRect: () => ({ width: 400 }), closest: () => card });
-  await window.openOcrReview('fixture.json');
-  await click({ openItem: 'ocr:0' });
+  strip.scrollLeft = 240; listeners.scroll[0]({ target: strip });
+  assert.equal(count.textContent, '2/2');
+  strip.scrollLeft = 100; listeners.scroll[0]({ target: strip });
+  assert.equal(count.textContent, '1/2');
+  strip.scrollLeft = 0; listeners.scroll[0]({ target: strip });
   const target = { closest: (selector) => selector === '.frame-slider' ? viewport : null, matches: () => false };
   const pointer = (type, x, at, pointerTarget = target) => listeners[type][0]({ target: pointerTarget, pointerType: 'mouse', button: 0, pointerId: 1, clientX: x, clientY: 0, timeStamp: at });
-  const settle = () => new Promise((resolve) => setImmediate(resolve));
-  pointer('pointerdown', 200, 0); pointer('pointermove', 160, 200); pointer('pointerup', 160, 400); await settle();
+  pointer('pointerdown', 200, 0); pointer('pointermove', 160, 200); pointer('pointerup', 160, 400);
   assert.equal(card.dataset.frameCurrent, '0');
-  pointer('pointerdown', 200, 0); pointer('pointermove', 100, 200); pointer('pointerup', 100, 400); await settle();
+  pointer('pointerdown', 200, 0); pointer('pointermove', 100, 200); pointer('pointerup', 100, 400);
   assert.equal(card.dataset.frameCurrent, '1');
-  pointer('pointerdown', 200, 0); pointer('pointermove', 170, 30); pointer('pointerup', 170, 40); await settle();
-  assert.equal(card.dataset.frameCurrent, '2');
-  pointer('pointerdown', 200, 0); pointer('pointermove', 50, 30); pointer('pointerup', 50, 40); await settle();
-  assert.equal(card.dataset.frameCurrent, '2');
-  pointer('pointerdown', 200, 0); pointer('pointermove', 330, 30); pointer('pointercancel', 330, 40); await settle();
-  assert.equal(card.dataset.frameCurrent, '2');
+  pointer('pointerdown', 200, 0); pointer('pointermove', 330, 30); pointer('pointercancel', 330, 40);
+  assert.equal(card.dataset.frameCurrent, '1');
   const zoomTarget = { closest: (selector) => selector === '.frame-slider' ? viewport : selector === 'button' ? zoom : null };
-  pointer('pointerdown', 200, 0, zoomTarget); pointer('pointermove', 330, 30); pointer('pointerup', 330, 40); await settle();
-  assert.equal(card.dataset.frameCurrent, '2');
-  let wheelPrevented = false;
-  const wheel = (deltaX, deltaY) => listeners.wheel[0]({ target, deltaX, deltaY, preventDefault() { wheelPrevented = true; } });
-  wheel(0, 50); assert.equal(wheelPrevented, false);
-  wheel(-30, 0); wheel(-30, 0); await settle();
+  pointer('pointerdown', 200, 0, zoomTarget); pointer('pointermove', 330, 30); pointer('pointerup', 330, 40);
   assert.equal(card.dataset.frameCurrent, '1');
-  listeners.keydown[0]({ target, key: 'ArrowLeft', preventDefault() {}, stopPropagation() {} }); await settle();
+  listeners.keydown[0]({ target, key: 'ArrowLeft', preventDefault() {}, stopPropagation() {} });
   assert.equal(card.dataset.frameCurrent, '0');
+  pointer('pointerdown', 200, 0); pointer('pointermove', 170, 30); pointer('pointerup', 170, 40);
+  assert.equal(card.dataset.frameCurrent, '1');
+  pointer('pointerdown', 200, 0); pointer('pointermove', 50, 30); pointer('pointerup', 50, 40);
+  assert.equal(card.dataset.frameCurrent, '1');
+  await moveFrame('-1');
+  assert.equal(listeners.wheel, undefined);
   pointer('pointerdown', 200, 0); pointer('pointermove', 100, 20);
   card.isConnected = false;
   pointer('pointerup', 100, 30);
-  assert.equal(frame.style.transform, '');
   card.isConnected = true;
-  fixture.cues[0].ocrReview.suggestion.evidence.images.pop();
+  const failedFrame = makeFrame({ frameExtra: 'broken' });
+  failedFrame.parentElement.querySelector = (selector) => selector === '[data-frame-status]' ? slideStatus : null;
+  extraFrames = [failedFrame];
+  evidenceHook = async (file) => { if (file === 'broken') throw new Error('fixture failure'); return `${file}-url`; };
+  await window.openOcrReview('fixture.json');
+  await click({ openItem: 'ocr:0' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(slideStatus.textContent, 'Không thể tải ảnh');
   frameImages = [];
+  extraFrames = [];
   evidenceHook = null;
   fixture.cues.push(
     { ...fixture.cues[0], startMs: 4000, ocrReview: { suggestion: { ...cue.ocrReview.suggestion, evidence: { images: [{ file: 'only', atMs: 4000 }] } } } },
