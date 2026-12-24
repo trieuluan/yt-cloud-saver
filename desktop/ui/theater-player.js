@@ -1264,7 +1264,7 @@ const TheaterPlayer = (() => {
     const updateSignFrames = (video) => {
       const blend = typeof window !== 'undefined' ? window.SignBlend : null;
       if (!blend || signPixelDisabled || signStyle !== 'blend' || video.readyState < 2 || !video.videoWidth || !video.videoHeight || container.classList.contains('tp-mini')) return;
-      const now = performance.now();
+      const now = video.currentTime * 1000;
       const active = activeSceneSigns(video);
       const activeKeys = new Set(active.map(signKey));
       for (const [key] of signStates) {
@@ -1275,38 +1275,61 @@ const TheaterPlayer = (() => {
         let state = signStates.get(key);
         if (state?.status === 'box') continue;
         if (state?.result && signClient?.cache.get(key)?.result !== state.result) {
-          signStates.delete(key);
-          state = null;
+          state.status = 'box'; state.result = null;
+          continue;
         }
         try {
           const sample = sampleSign(video, sign);
           if (!state) {
-            state = { status: 'waiting', sample, started: now, stable: false, result: null };
+            state = { status: 'waiting', sample, started: now, result: null, epoch: 0, attempts: 0, retryAt: 0, pending: false };
             signStates.set(key, state);
+          } else if (now < state.started) {
+            if (state.status === 'blend') { state.status = 'box'; state.result = null; }
+            else { state.sample = sample; state.started = now; state.epoch++; state.attempts = 0; state.retryAt = 0; state.pending = false; state.result = null; }
+          } else if (state.status === 'blend') {
+            const ink = blend.inkCount && sign.fgHex && sign.bgHex ? blend.inkCount(sample, sign, state.sample) : state.ink;
+            if (!blend.framesMatch(state.sample, sample) || (state.ink >= 4 && ink < state.ink * 0.35)) {
+              state.status = 'box'; state.result = null;
+            }
+          } else if (!(blend.framesStill || blend.framesMatch)(state.sample, sample)) {
+            if (active.length === 1 && signClient?.pending?.size) signClient.stopWorker();
+            state.sample = sample; state.started = now; state.epoch++; state.attempts = 0; state.retryAt = 0; state.pending = false; state.result = null;
+          } else if (state.result && now - state.started >= 300) {
+            state.sample = state.readySample;
+            state.ink = blend.inkCount && sign.fgHex && sign.bgHex ? blend.inkCount(state.readySample, sign) : 0;
+            state.status = 'blend';
+          } else if (now - state.started >= 90 && !state.pending && state.attempts < 3 && now >= state.retryAt) {
+            state.pending = true;
             signClient ||= new blend.Client();
-            const cached = signClient.get(key, sample);
-            if (cached) state.result = cached;
-            else {
+            const cached = signClient.cache.get(key);
+            if (cached?.sample && (blend.framesStill || blend.framesMatch)(cached.sample, sample)) {
+              state.result = signClient.get(key, sample);
+              state.readySample = sample;
+              state.pending = false;
+            } else {
+              state.attempts++;
               const frame = document.createElement('canvas');
               frame.width = 640; frame.height = Math.max(1, Math.round(640 * video.videoHeight / video.videoWidth));
               frame.getContext('2d').drawImage(video, 0, 0, frame.width, frame.height);
               const generation = mediaLoadSeq;
+              const epoch = state.epoch;
+              const requestSample = sample;
+              const current = () => generation === mediaLoadSeq && signStates.get(key) === state && state.status === 'waiting' && state.epoch === epoch;
               createImageBitmap(frame).then((image) => {
-                if (generation !== mediaLoadSeq || signStates.get(key) !== state || state.status === 'box') { image.close(); return null; }
+                if (!current()) { image.close(); return null; }
                 return signClient.request(image, sign);
               }).then((result) => {
-                if (!result) { if (signStates.get(key) === state) state.status = 'box'; return; }
-                if (generation !== mediaLoadSeq || signStates.get(key) !== state || state.status === 'box') { result.patch.close?.(); return; }
-                if (!signClient.put(key, state.sample, result)) { state.status = 'box'; return; }
+                if (!result) {
+                  if (current()) { state.pending = false; state.retryAt = video.currentTime * 1000 + 200; }
+                  return;
+                }
+                if (!current()) { result.patch.close?.(); return; }
+                state.pending = false;
+                if (!signClient.put(key, requestSample, result)) return;
+                state.readySample = requestSample;
                 state.result = result;
-                if (state.stable) state.status = 'blend';
-              }).catch(() => { if (signStates.get(key) === state) state.status = 'box'; });
+              }).catch(() => { if (current()) { state.pending = false; state.retryAt = video.currentTime * 1000 + 200; } });
             }
-          } else if (!blend.framesMatch(state.sample, sample)) {
-            state.status = 'box'; state.result = null; state.sample = null;
-          } else if (now - state.started >= 300) {
-            state.stable = true;
-            if (state.result) state.status = 'blend';
           }
         } catch {
           signPixelDisabled = true;

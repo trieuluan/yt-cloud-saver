@@ -94,8 +94,22 @@ pub struct SignCue {
     pub confidence: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+}
+
+impl SignCue {
+    pub fn evidence_time_ms(&self) -> u64 {
+        self.evidence_ms.unwrap_or_else(|| {
+            if self.end_ms.saturating_sub(self.start_ms) == 1200 {
+                self.start_ms
+            } else {
+                self.start_ms.saturating_add(self.end_ms.saturating_sub(self.start_ms) / 2)
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

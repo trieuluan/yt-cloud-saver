@@ -1,5 +1,8 @@
 const assert = require('node:assert/strict');
 const OcrReview = require('./ocr-review.js');
+assert.equal(OcrReview.signEvidenceTime({ startMs: 1500, endMs: 2700 }), 1500);
+assert.equal(OcrReview.signEvidenceTime({ startMs: 1500, endMs: 2700, evidenceMs: 1650 }), 1650);
+assert.equal(OcrReview.signEvidenceTime({ startMs: 1500, endMs: 3500 }), 2500);
 
 const cue = { original: '背景这是对话内容噪声', ocrReview: { suggestion: { kind: 'trim', keep: '这是对话内容', stableFrames: 2, locked: false } } };
 assert.equal(OcrReview.safeTrim(cue), true);
@@ -1370,14 +1373,14 @@ require('node:test')('late sign preview patches are closed and never drawn', asy
     const drawn = [];
     const box = { style: {}, textContent: '' };
     const stage = { isConnected: true, querySelector: (selector) => selector === '.sign-overlay-sim' ? box : null, appendChild: (patch) => drawn.push(patch) };
-    const image = { naturalWidth: 640, naturalHeight: 360 };
+    const image = { naturalWidth: 640, naturalHeight: 360, addEventListener() {} };
     const panel = { querySelector: (selector) => ({ '[data-sign-stage]': stage, '[data-frame-source="sign"]': image, '#sign-edit-vi': { value: 'dịch' }, '#sign-edit-font': { value: 'auto' } })[selector] };
-    const context = { panel, window: { SignBlend: { Client: class { request() { return new Promise((resolve) => requests.push(resolve)); } } } },
-      document: { createElement: () => ({ dataset: {}, style: {}, getContext: () => ({ drawImage() {} }) }) },
-      createImageBitmap: async () => ({ close() {} }), invoke: async () => { throw Error('no video'); },
-      OcrReview: { key: () => 'sign:0' }, allSigns: () => [{ index: 0, cue: {} }], currentKey: 'sign:0',
+    const context = { panel, window: { SignBlend: { framesStill: () => true, Client: class { request() { return new Promise((resolve) => requests.push(resolve)); } } } },
+      document: { createElement: () => ({ dataset: {}, style: {}, getContext: () => ({ drawImage() {}, getImageData: () => ({ data: [] }) }) }) },
+      createImageBitmap: async () => ({ close() {} }), recoverSignFrame: async () => 'frame', setSignFrameTime() {},
+      OcrReview: { key: () => 'sign:0', signPreviewTime: (_, index) => index * 400 }, allSigns: () => [{ index: 0, cue: {} }], currentKey: 'sign:0',
       evidenceCache: new Map(), fileName: 'fixture', bundle: { videoId: 'fixture' }, syncSignFrameStages() {},
-      clearTimeout() {}, setTimeout: (callback) => { context.timer = callback; }, Image: class {}, console };
+      clearTimeout() {}, setTimeout: (callback) => { context.timer = callback; }, Image: class { constructor() { this.naturalWidth = 640; this.naturalHeight = 360; } set src(value) { this.url = value; this.onload(); } get src() { return this.url; } }, console };
     vm.createContext(context);
     vm.runInContext(`let signPreviewClient = null, signPreviewTimer = null, signPreviewVersion = 0, signOverlayPreview = true; ${body}\n globalThis.schedule = scheduleSignPreview; globalThis.invalidate = () => signPreviewVersion++;`, context);
     context.schedule();
@@ -1402,4 +1405,93 @@ require('node:test')('late sign preview patches are closed and never drawn', asy
     assert.equal(closed, true, reason);
     assert.equal(drawn.length, reason === 'typing' || reason === 'font' ? 1 : 0, reason);
   }
+});
+
+require('node:test')('sign frame failures retry, cache reuses success, and preview reserves evidence quota', async () => {
+  const vm = require('node:vm');
+  const source = require('node:fs').readFileSync(require.resolve('./ocr-review.js'), 'utf8');
+  const body = source.slice(source.indexOf('  const recoverSignFrame ='), source.indexOf('  const setSignFrameTime ='));
+  let calls = 0, fail = true;
+  const context = { evidenceCache: new Map(), signFrameAttempts: new Map(), fileName: 'sub', bundle: { videoId: 'video' },
+    OcrReview: require('./ocr-review.js'), invoke: async () => { calls++; if (fail) { fail = false; throw Error('missing video'); } return `frame${calls}`; } };
+  vm.createContext(context);
+  vm.runInContext(`${body}\nglobalThis.recover = recoverSignFrame;`, context);
+  const cue = { startMs: 0, endMs: 2000, evidenceMs: 175 };
+  await assert.rejects(context.recover(0, cue));
+  assert.equal(await context.recover(0, cue), 'frame2');
+  assert.equal(await context.recover(0, cue), 'frame2');
+  assert.equal(calls, 2);
+  const other = { ...cue, evidenceMs: 175 };
+  for (let index = 0; index < 4; index++) await context.recover(1, other, `preview${index}`);
+  await assert.rejects(context.recover(1, other, 'preview4'), /5 frame/);
+  assert.ok(await context.recover(1, other));
+  assert.equal(context.signFrameAttempts.get(1), 5);
+});
+
+require('node:test')('always-moving sign preview announces box', async () => {
+  const vm = require('node:vm');
+  const source = require('node:fs').readFileSync(require.resolve('./ocr-review.js'), 'utf8');
+  const body = source.slice(source.indexOf('  const scheduleSignPreview ='), source.indexOf('  const syncSignFrameStages ='));
+  const notice = {}, box = { style: {} }, image = { naturalWidth: 640, naturalHeight: 360 };
+  const stage = { isConnected: true, querySelector: (selector) => selector === '.sign-overlay-sim' ? box : null };
+  const panel = { querySelector: (selector) => ({ '[data-sign-stage]': stage, '[data-frame-source="sign"]': image, '#sign-edit-vi': { value: 'dịch' }, '[data-sign-motion-status]': notice })[selector] };
+  const context = { panel, window: { SignBlend: { framesStill: () => false } }, document: { createElement: () => ({ getContext: () => ({ drawImage() {}, getImageData: () => ({ data: [] }) }) }) },
+    recoverSignFrame: async () => 'frame', OcrReview: { key: () => 'sign:0', signPreviewTime: (_, index) => index * 400 }, allSigns: () => [{ index: 0, cue: {} }], currentKey: 'sign:0', syncSignFrameStages() {}, clearTimeout() {}, setTimeout: (callback) => { context.timer = callback; }, Image: class { constructor() { this.naturalWidth = 640; this.naturalHeight = 360; } set src(value) { this.onload(); } } };
+  vm.createContext(context);
+  vm.runInContext(`let signPreviewClient = null, signPreviewTimer = null, signPreviewVersion = 0, signOverlayPreview = true; ${body}\nglobalThis.schedule = scheduleSignPreview;`, context);
+  context.schedule(); await context.timer();
+  assert.equal(notice.textContent, 'Cảnh chuyển động; dùng hộp che.');
+});
+
+require('node:test')('legacy thumbnail recovery only runs for visible entries', async () => {
+  const vm = require('node:vm');
+  const source = require('node:fs').readFileSync(require.resolve('./ocr-review.js'), 'utf8');
+  const body = source.slice(source.indexOf('    const recoverThumbnail ='), source.indexOf("    for (const img of panel.querySelectorAll('[data-frame-source]'))"));
+  const images = Array.from({ length: 50 }, (_, index) => ({ dataset: { signThumb: String(index) }, isConnected: true, addEventListener() {} }));
+  let observer, calls = [];
+  const context = { panel: { querySelectorAll: () => images }, bundle: { signs: images.map(() => ({ startMs: 0, endMs: 1200 })) }, OcrReview: require('./ocr-review.js'),
+    recoverSignFrame: async (index) => { calls.push(index); return `frame${index}`; }, syncSignFrameStages() {}, signThumbObserver: null,
+    IntersectionObserver: class { constructor(callback) { this.callback = callback; observer = this; } observe() {} unobserve() {} } };
+  vm.createContext(context); vm.runInContext(body, context);
+  observer.callback([{ target: images[3], isIntersecting: true }, { target: images[20], isIntersecting: false }, { target: images[49], isIntersecting: true }]);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [3, 49]);
+  assert.equal(images[3].src, 'frame3'); assert.equal(images[20].src, undefined);
+});
+
+require('node:test')('zoom uses the currently displayed preview frame and timestamp', async () => {
+  const vm = require('node:vm');
+  const source = require('node:fs').readFileSync(require.resolve('./ocr-review.js'), 'utf8');
+  const setTime = source.slice(source.indexOf('  const setSignFrameTime ='), source.indexOf('  const closeZoom ='));
+  const zoom = source.slice(source.indexOf("    if (button.hasAttribute('data-zoom')) {"), source.indexOf("\n  });\n\n  document.addEventListener('click'"));
+  const label = {}, button = { dataset: { zoom: 'old-evidence' }, hasAttribute: () => true }, displayed = { src: 'preview-frame' };
+  const viewport = { querySelector: (selector) => selector === '[data-sign-frame-time]' ? label : selector === '[data-zoom]' ? button : displayed, closest: () => null };
+  button.closest = () => viewport;
+  const overlay = { classList: { remove() {} } }, image = { removeAttribute() {} }, caption = {};
+  const context = { button, document: { getElementById: (id) => ({ ocrZoomOverlay: overlay, ocrZoomImage: image, ocrZoomCaption: caption })[id] }, time: (value) => String(value), evidenceUrl: async () => { throw Error('old file'); } };
+  vm.createContext(context); vm.runInContext(`let zoomTrigger; ${setTime}\nglobalThis.setTime = setSignFrameTime; globalThis.openZoom = async () => { ${zoom} };`, context);
+  context.setTime({ closest: () => viewport }, 3500); await context.openZoom();
+  assert.equal(image.src, 'preview-frame'); assert.equal(caption.textContent, 'Frame OCR · 3500'); assert.equal(label.textContent, 'Frame @ 3500');
+});
+
+require('node:test')('rehydrating evidence after preview restores frame and label', async () => {
+  const vm = require('node:vm');
+  const source = require('node:fs').readFileSync(require.resolve('./ocr-review.js'), 'utf8');
+  const body = source.slice(source.indexOf("    for (const img of panel.querySelectorAll('[data-frame-source]'))"), source.indexOf("    for (const img of panel.querySelectorAll('[data-frame-extra]'))"));
+  const image = { dataset: { frameSource: 'sign', frameIndex: '0', frameFile: '' }, isConnected: true, src: 'preview', style: {}, parentElement: { querySelector: () => null } };
+  let label;
+  const context = { panel: { querySelectorAll: () => [image] }, bundle: { videoId: 'video', signs: [{ startMs: 1500, endMs: 2700 }] }, OcrReview: require('./ocr-review.js'), evidenceCache: new Map(), recoverSignFrame: async () => 'evidence', setSignFrameTime: (_, at) => { label = at; }, syncSignFrameStages() {}, scheduleSignPreview() {} };
+  vm.createContext(context); vm.runInContext(body, context); await new Promise(setImmediate);
+  assert.equal(image.src, 'evidence'); assert.equal(label, 1500);
+});
+
+require('node:test')('disabling preview rerenders the evidence view', () => {
+  const vm = require('node:vm');
+  const source = require('node:fs').readFileSync(require.resolve('./ocr-review.js'), 'utf8');
+  const body = source.slice(source.indexOf("    if (button.hasAttribute('data-toggle-sign-sim')) {"), source.indexOf("    if (button.hasAttribute('data-sign-ai-translate')) {"));
+  const fields = { '#sign-edit-orig': { value: 'gốc' }, '#sign-edit-vi': { value: 'dịch' }, '#sign-edit-font': { value: 'auto' } };
+  let renders = 0, schedules = 0;
+  const context = { panel: { querySelector: (key) => fields[key] }, button: { hasAttribute: () => true }, render: () => { renders++; }, scheduleSignPreview: () => { schedules++; } };
+  vm.createContext(context); vm.runInContext(`let signOverlayPreview = true; globalThis.toggle = () => { ${body} }; globalThis.isOn = () => signOverlayPreview;`, context);
+  context.toggle(); assert.equal(context.isOn(), false); assert.equal(renders, 1); assert.equal(schedules, 1);
 });

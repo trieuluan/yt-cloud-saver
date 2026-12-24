@@ -305,7 +305,13 @@ const OcrReview = (() => {
       flipLabelBelow: boxTop < 22,
     };
   };
-  return { duplicateLabels, isDuplicate, hanCount, safeTrim, differs, canApply, actionable, problemLabel, categoryOf, evidenceStats, matches, bulk, undoEntries, previousDecision, isOcrSource, jobCaches, hasReview, reviewQueue, signCues, originalParts, isProtected, nextPending, firstPending, snapshotState, decisionChanges, items, key, status, counts, filtered, jumpIndex, charDiffHtml, resolveViewState, summarizeHistory, filterHistoryEntries, findHistoryJumpTarget, computeContainedImageRect, computeSignBoxStyle };
+  const legacySignFrame = (cue) => cue.evidenceMs == null && Number(cue.endMs) - Number(cue.startMs) === 1200;
+  const signEvidenceTime = (cue) => cue.evidenceMs ?? (legacySignFrame(cue) ? cue.startMs : Math.floor((cue.startMs + cue.endMs) / 2));
+  const signPreviewTime = (cue, index) => {
+    const duration = Math.max(0, Number(cue.endMs) - Number(cue.startMs));
+    return Number(cue.startMs) + Math.min(Math.max(0, duration - 1), Math.floor(duration * index / 4));
+  };
+  return { duplicateLabels, isDuplicate, hanCount, safeTrim, differs, canApply, actionable, problemLabel, categoryOf, evidenceStats, matches, bulk, undoEntries, previousDecision, isOcrSource, jobCaches, hasReview, reviewQueue, signCues, originalParts, isProtected, nextPending, firstPending, snapshotState, decisionChanges, items, key, status, counts, filtered, jumpIndex, charDiffHtml, resolveViewState, summarizeHistory, filterHistoryEntries, findHistoryJumpTarget, computeContainedImageRect, computeSignBoxStyle, legacySignFrame, signEvidenceTime, signPreviewTime };
 })();
 
 if (typeof module !== 'undefined') module.exports = OcrReview;
@@ -348,6 +354,7 @@ if (typeof document !== 'undefined') {
     return String(source);
   };
   const evidenceCache = new Map();
+  const signFrameAttempts = new Map();
   const pad3 = (n) => String(Math.max(1, Number(n) || 1)).padStart(3, '0');
   const time = (ms) => {
     const value = Math.max(0, Number(ms) || 0);
@@ -369,6 +376,35 @@ if (typeof document !== 'undefined') {
       }));
     }
     return evidenceCache.get(file);
+  };
+
+  const recoverSignFrame = (index, cue, position = 'middle') => {
+    const at = position.startsWith('preview') ? OcrReview.signPreviewTime(cue, Number(position.slice(7))) : OcrReview.signEvidenceTime(cue);
+    const key = `sign-frame:${index}:${at}`;
+    if (!evidenceCache.has(key)) {
+      const count = signFrameAttempts.get(index) || 0;
+      const evidenceKey = `sign-frame:${index}:${OcrReview.signEvidenceTime(cue)}`;
+      const limit = position.startsWith('preview') && key !== evidenceKey && !evidenceCache.has(evidenceKey) ? 4 : 5;
+      if (count >= limit) return Promise.reject(new Error('Đã đạt giới hạn 5 frame'));
+      signFrameAttempts.set(index, count + 1);
+      const pending = invoke('recover_ocr_frame', { fileName, videoId: bundle.videoId, source: 'sign', index, position }).catch((error) => {
+        if (evidenceCache.get(key) === pending) {
+          evidenceCache.delete(key);
+          signFrameAttempts.set(index, Math.max(0, (signFrameAttempts.get(index) || 1) - 1));
+        }
+        throw error;
+      });
+      evidenceCache.set(key, pending);
+    }
+    return evidenceCache.get(key);
+  };
+
+  const setSignFrameTime = (img, at) => {
+    const viewport = img.closest?.('.frame-viewport');
+    const label = viewport?.querySelector('[data-sign-frame-time]');
+    const zoom = viewport?.querySelector('[data-zoom]');
+    if (label) label.textContent = `Frame @ ${time(at)}`;
+    if (zoom) { zoom.dataset.at = String(at); zoom.dataset.zoom = ''; }
   };
 
   const closeZoom = () => {
@@ -555,19 +591,11 @@ if (typeof document !== 'undefined') {
         const image = new Image();
         image.onload = () => resolve(image); image.onerror = reject; image.src = url;
       });
-      const frame = (position) => {
-        const key = `frame:sign:${item.index}:${position}`;
-        if (!evidenceCache.has(key)) evidenceCache.set(key, invoke('recover_ocr_frame', { fileName, videoId: bundle.videoId, source: 'sign', index: item.index, position }).catch((error) => { evidenceCache.delete(key); throw error; }));
-        return evidenceCache.get(key).then(loadImage);
-      };
+      const frame = (index) => recoverSignFrame(item.index, cue, `preview${index}`).then(loadImage);
       try {
-        let source = img;
-        const frames = await Promise.all(['start', 'middle', 'end'].map(frame)).catch(() => null);
+        const frames = await Promise.allSettled([0, 1, 2, 3, 4].map(frame));
         if (!current()) return;
-        if (frames) {
-          const [start, middle, end] = frames;
-          if (!current()) return;
-          const sample = (image) => {
+        const sample = (image) => {
             const canvas = document.createElement('canvas'); canvas.width = 48; canvas.height = 27;
             const ctx = canvas.getContext('2d', { willReadFrequently: true });
             const left = Math.max(0, (Number(cue.xPct) - Number(cue.wPct) * 0.25) / 100);
@@ -576,29 +604,31 @@ if (typeof document !== 'undefined') {
             const bottom = Math.min(1, (Number(cue.yPct) + Number(cue.hPct) * 1.25) / 100);
             ctx.drawImage(image, left * image.naturalWidth, top * image.naturalHeight, (right - left) * image.naturalWidth, (bottom - top) * image.naturalHeight, 0, 0, 48, 27);
             return ctx.getImageData(0, 0, 48, 27).data;
-          };
-          const reference = sample(middle);
-          if (!window.SignBlend.framesMatch(reference, sample(start)) || !window.SignBlend.framesMatch(reference, sample(end))) {
-            if (notice) notice.textContent = 'Cảnh chuyển động; dùng hộp che.';
-            syncSignFrameStages();
-            return;
-          }
-          source = middle;
-          img.addEventListener('load', syncSignFrameStages, { once: true });
-          img.src = middle.src;
-          if (notice) notice.textContent = '';
-        } else {
-          if (notice) notice.textContent = 'Chưa kiểm được chuyển động; Theater có thể dùng hộp.';
-          syncSignFrameStages();
+        };
+        const available = frames.map((entry, index) => entry.status === 'fulfilled' ? { image: entry.value, index, at: OcrReview.signPreviewTime(cue, index), sample: sample(entry.value) } : null).filter(Boolean);
+        let selected = null, result = null, still = false;
+        for (let index = 1; index < available.length; index++) {
+          const previous = available[index - 1], next = available[index];
+          if (next.index !== previous.index + 1 || next.at - previous.at < 300 || !window.SignBlend.framesStill(previous.sample, next.sample)) continue;
+          still = true;
+          const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = Math.max(1, Math.round(640 * next.image.naturalHeight / next.image.naturalWidth));
+          canvas.getContext('2d').drawImage(next.image, 0, 0, canvas.width, canvas.height);
+          const bitmap = await createImageBitmap(canvas);
+          if (!current()) { bitmap.close(); return; }
+          signPreviewClient ||= new window.SignBlend.Client();
+          result = await signPreviewClient.request(bitmap, cue);
+          if (!current()) { result?.patch?.close?.(); return; }
+          if (result) { selected = next; break; }
         }
-        const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = Math.max(1, Math.round(640 * source.naturalHeight / source.naturalWidth));
-        canvas.getContext('2d').drawImage(source, 0, 0, canvas.width, canvas.height);
-        const image = await createImageBitmap(canvas);
-        if (!current()) { image.close(); return; }
-        signPreviewClient ||= new window.SignBlend.Client();
-        const result = await signPreviewClient.request(image, cue);
-        if (!current()) { result?.patch?.close?.(); return; }
-        if (!result) return;
+        if (!selected) {
+          if (notice) notice.textContent = available.length < 2 ? 'Chưa kiểm được chuyển động; Theater có thể dùng hộp.' : still ? 'Không tìm thấy đủ nét chữ; dùng hộp che.' : 'Cảnh chuyển động; dùng hộp che.';
+          syncSignFrameStages();
+          return;
+        }
+        img.addEventListener('load', syncSignFrameStages, { once: true });
+        img.src = selected.image.src;
+        setSignFrameTime(img, selected.at);
+        if (notice) notice.textContent = selected.index > 1 ? 'Đầu câu còn chuyển động, Theater hiện hộp trước.' : '';
         const patch = document.createElement('canvas');
         patch.dataset.signPatch = '';
         patch.width = result.patch.width; patch.height = result.patch.height;
@@ -653,7 +683,7 @@ if (typeof document !== 'undefined') {
     }
   };
 
-  let signResizeObserver = null;
+  let signResizeObserver = null, signThumbObserver = null;
   let signResizeBound = false;
   const attachSignObservers = () => {
     if (typeof ResizeObserver !== 'undefined' && !signResizeObserver && panel) {
@@ -666,6 +696,7 @@ if (typeof document !== 'undefined') {
     }
   };
   const detachSignObservers = () => {
+    signThumbObserver?.disconnect(); signThumbObserver = null;
     if (signResizeObserver) {
       signResizeObserver.disconnect();
       signResizeObserver = null;
@@ -678,6 +709,7 @@ if (typeof document !== 'undefined') {
 
   let frameResizeObserver = null;
   const hydrateEvidenceImages = () => {
+    signThumbObserver?.disconnect(); signThumbObserver = null;
     if (signResizeObserver) {
       signResizeObserver.disconnect();
       signResizeObserver.observe(panel);
@@ -689,7 +721,7 @@ if (typeof document !== 'undefined') {
       if (!file) continue;
       evidenceUrl(file)
         .then((url) => {
-          if (!img.isConnected) return;
+          if (!img.isConnected || img.dataset.signRecovered) return;
           img.addEventListener?.('load', syncSignFrameStages, { once: true });
           img.src = url;
           if (img.complete) syncSignFrameStages();
@@ -697,6 +729,26 @@ if (typeof document !== 'undefined') {
         .catch(() => {
           if (img.isConnected) img.style.display = 'none';
         });
+    }
+    const recoverThumbnail = (img) => {
+      const index = Number(img.dataset.signThumb);
+      const cue = bundle?.signs?.[index];
+      if (!cue || !OcrReview.legacySignFrame(cue)) return;
+      recoverSignFrame(index, cue).then((url) => {
+        if (img.isConnected) { img.dataset.signRecovered = '1'; img.addEventListener?.('load', syncSignFrameStages, { once: true }); img.src = url; }
+      }).catch(() => {});
+    };
+    const thumbnails = panel.querySelectorAll('[data-sign-thumb]');
+    if (typeof IntersectionObserver !== 'undefined') {
+      signThumbObserver = new IntersectionObserver((entries) => {
+        for (const entry of entries) if (entry.isIntersecting) { signThumbObserver?.unobserve(entry.target); recoverThumbnail(entry.target); }
+      });
+      for (const img of thumbnails) signThumbObserver.observe(img);
+    } else {
+      for (const img of thumbnails) {
+        const rect = img.getBoundingClientRect?.();
+        if (rect && rect.bottom > 0 && rect.top < window.innerHeight && rect.right > 0 && rect.left < window.innerWidth) recoverThumbnail(img);
+      }
     }
     for (const img of panel.querySelectorAll('[data-frame-source]')) {
       const source = img.dataset.frameSource;
@@ -712,7 +764,15 @@ if (typeof document !== 'undefined') {
         }
         return evidenceCache.get(cacheKey);
       };
-      const image = img.dataset.frameFile ? evidenceUrl(img.dataset.frameFile).catch(recover) : recover();
+      const cue = source === 'sign' ? bundle?.signs?.[index] : null;
+      const legacy = cue && OcrReview.legacySignFrame(cue);
+      let at = cue ? OcrReview.signEvidenceTime(cue) : null;
+      const recoverCurrent = () => cue ? recoverSignFrame(index, cue) : recover();
+      const stored = () => evidenceUrl(img.dataset.frameFile).then((url) => {
+        if (legacy) at = Math.floor((Number(cue.startMs) + Number(cue.endMs)) / 2);
+        return url;
+      });
+      const image = legacy ? recoverCurrent().catch(() => img.dataset.frameFile ? stored() : Promise.reject(new Error('Không tìm thấy video gốc trên máy'))) : img.dataset.frameFile ? stored().catch(recoverCurrent) : recoverCurrent();
       const fail = (error) => {
         if (!img.isConnected || img.dataset.frameFile !== initialFile) return;
         img.style.display = 'none';
@@ -730,6 +790,7 @@ if (typeof document !== 'undefined') {
       };
       image.then((url) => {
         if (!img.isConnected || img.dataset.frameFile !== initialFile) return;
+        if (cue) setSignFrameTime(img, at);
         const loaded = () => {
           if (!img.isConnected || img.dataset.frameFile !== initialFile) return;
           const status = img.parentElement.querySelector('[data-frame-status]');
@@ -875,8 +936,8 @@ if (typeof document !== 'undefined') {
         ? `<strong>Bản dịch:</strong> ${escape(viText)}`
         : escape(s.note || (status === 'approved' ? 'Sẽ dịch AI khi bấm Lưu file sub' : 'Chưa dịch AI · Bấm Duyệt để dịch và hiển thị'));
       const boxStyle = OcrReview.computeSignBoxStyle({ top: 0, height: 40 }, s);
-      const thumbHtml = s.evidenceFile
-        ? `<div class="queue-thumb queue-thumb-sign"><img data-evidence="${escape(s.evidenceFile)}" alt=""><div class="sign-frame-stage is-unmeasured" data-sign-stage><div class="bbox-tag" style="left:${boxStyle.leftPct.toFixed(1)}%;top:${boxStyle.topPct.toFixed(1)}%;width:${boxStyle.widthPct.toFixed(1)}%;height:${boxStyle.heightPct.toFixed(1)}%;"></div></div></div>`
+      const thumbHtml = s.evidenceFile || OcrReview.legacySignFrame(s)
+        ? `<div class="queue-thumb queue-thumb-sign"><img data-evidence="${escape(s.evidenceFile || '')}"${OcrReview.legacySignFrame(s) ? ` data-sign-thumb="${item.index}"` : ''} alt=""><div class="sign-frame-stage is-unmeasured" data-sign-stage><div class="bbox-tag" style="left:${boxStyle.leftPct.toFixed(1)}%;top:${boxStyle.topPct.toFixed(1)}%;width:${boxStyle.widthPct.toFixed(1)}%;height:${boxStyle.heightPct.toFixed(1)}%;"></div></div></div>`
         : `<div class="queue-thumb-empty">Chữ<br>cảnh</div>`;
       const confPill = `<span class="swatch-pill"><span class="swatch-dot" style="background:${escape(s.bgHex || '#111827')}"></span>${Number(s.confidence || 0) > 0 ? `conf ${Number(s.confidence).toFixed(2)}` : escape(s.bgHex || '')}</span>`;
       return `
@@ -1053,7 +1114,7 @@ if (typeof document !== 'undefined') {
         ? '<span class="sub-badge sub-badge-rejected">✕ Đã bỏ qua</span>'
         : '<span class="sub-badge sub-badge-pending">Chờ xử lý</span>';
     const overlayText = viText || origText;
-    const atMs = Math.round((s.startMs + s.endMs) / 2);
+    const atMs = OcrReview.signEvidenceTime(s);
     return `
       ${renderDetailTopbar(
         `Chữ cảnh ${pos + 1}/${items.length} · <span class="cue-id">#S${pad3(item.index + 1)}</span>`,
@@ -1081,10 +1142,10 @@ if (typeof document !== 'undefined') {
                 <img data-frame-source="sign" data-frame-index="${item.index}" data-frame-file="${escape(s.evidenceFile || '')}" alt="Frame Chữ cảnh">
                 ${renderFrameStatusOverlay('sign', item.index)}
                 <div class="frame-osd">
-                  <span class="frame-chip">Frame @ ${time(atMs)}</span>
+                  <span class="frame-chip" data-sign-frame-time>Frame @ ${time(atMs)}</span>
                   <div>
                     <button type="button" class="frame-chip${signOverlayPreview ? ' active' : ''}" data-toggle-sign-sim>${signOverlayPreview ? '👁 Đang xem đè thử' : '👁 Xem thử đè'}</button>
-                    <button type="button" class="frame-chip" data-zoom="${escape(s.evidenceFile || '')}" data-at="${atMs}">⤢ Phóng lớn</button>
+                    <button type="button" class="frame-chip" data-zoom="" data-at="${atMs}">⤢ Phóng lớn</button>
                   </div>
                 </div>
                 ${(() => {
@@ -2352,6 +2413,7 @@ if (typeof document !== 'undefined') {
     renderedViewState = null;
     pendingBackupAction = null;
     evidenceCache.clear();
+    signFrameAttempts.clear();
     opener?.focus?.();
     return true;
   };
@@ -3023,7 +3085,7 @@ if (typeof document !== 'undefined') {
       const zoomFile = button.dataset.zoom;
       const viewport = button.closest?.('.frame-viewport');
       const card = viewport?.closest?.('.frame-card');
-      const fallbackSrc = (card ? viewport.querySelectorAll('.frame-slide img')[Number(card.dataset.frameCurrent)] : viewport?.querySelector?.('img'))?.src || '';
+      const fallbackSrc = (card?.dataset.frameCurrent != null ? viewport.querySelectorAll('.frame-slide img')[Number(card.dataset.frameCurrent)] : viewport?.querySelector?.('img'))?.src || '';
       if (!zoomFile && !fallbackSrc) return;
       zoomTrigger = button;
       const overlay = document.getElementById('ocrZoomOverlay');

@@ -358,6 +358,7 @@ struct SignTrack {
     last_seen_ms: u64,
     best_text: String,
     best_score: f32,
+    best_ms: u64,
     best_conf: f32,
     frames: usize,
     x: f32,
@@ -504,6 +505,7 @@ pub fn merge_sign_frames_with_options(
                 trk.max_cy = trk.max_cy.max(cand_cy);
                 if cand_score > trk.best_score {
                     trk.best_score = cand_score;
+                    trk.best_ms = *ts_ms;
                     trk.best_conf = cand.confidence;
                     trk.best_text = cand.text.clone();
                     trk.x = cand.x;
@@ -522,6 +524,7 @@ pub fn merge_sign_frames_with_options(
                     last_seen_ms: *ts_ms,
                     best_text: cand.text.clone(),
                     best_score: cand_score,
+                    best_ms: *ts_ms,
                     best_conf: cand.confidence,
                     frames: 1,
                     x: cand.x,
@@ -602,6 +605,7 @@ pub fn merge_sign_frames_with_options(
                 review_status,
                 confidence: trk.best_conf,
                 evidence_file: None,
+                evidence_ms: Some(trk.best_ms),
                 note,
             }
         })
@@ -646,6 +650,15 @@ pub fn dedupe_and_merge_signs(signs: &mut Vec<SignCue>) {
             }
             if prev.evidence_file.is_none() && cand.evidence_file.is_some() {
                 prev.evidence_file = cand.evidence_file;
+                prev.evidence_ms = cand.evidence_ms;
+                prev.x_pct = cand.x_pct;
+                prev.y_pct = cand.y_pct;
+                prev.w_pct = cand.w_pct;
+                prev.h_pct = cand.h_pct;
+                prev.fg_hex = cand.fg_hex;
+                prev.bg_hex = cand.bg_hex;
+                prev.solid_plate = cand.solid_plate;
+                prev.font_style = cand.font_style;
             }
             if cand.review_status == SignReviewStatus::Approved && prev.review_status == SignReviewStatus::Pending {
                 prev.review_status = SignReviewStatus::Approved;
@@ -726,6 +739,7 @@ mod tests {
         let paper = merge_sign_frames_with_options(&[(0, f1), (500, f2)], 500, 1050, true, true);
         assert_eq!(paper.len(), 1);
         assert_eq!(paper[0].original, "静音模式。 · 再乱动，今晚分房睡。");
+        assert_eq!(paper[0].evidence_ms, Some(500));
         assert_eq!(paper[0].review_status, SignReviewStatus::Pending);
 
         let m = extract_frame_signs_full(
@@ -784,6 +798,12 @@ mod tests {
         assert_eq!(signs[0].original, "江城大学");
         assert_eq!(signs[0].review_status, SignReviewStatus::Pending);
         assert!(signs[0].end_ms - signs[0].start_ms >= 1200);
+        assert_eq!(signs[0].evidence_ms, Some(1930_000));
+        let mut legacy = serde_json::to_value(&signs[0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("evidenceMs");
+        let legacy: SignCue = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.evidence_ms, None);
+        assert_eq!(legacy.evidence_time_ms(), legacy.start_ms);
     }
 
     #[test]
@@ -807,6 +827,7 @@ mod tests {
                 review_status: SignReviewStatus::Approved,
                 confidence: 1.0,
                 evidence_file: None,
+                evidence_ms: None,
                 note: String::new(),
             },
             SignCue {
@@ -826,7 +847,8 @@ mod tests {
                 kind: SignKind::Narrative,
                 review_status: SignReviewStatus::Approved,
                 confidence: 0.9,
-                evidence_file: None,
+                evidence_file: Some("second.jpg".into()),
+                evidence_ms: Some(180_500),
                 note: String::new(),
             },
         ];
@@ -835,5 +857,8 @@ mod tests {
         assert_eq!(signs[0].start_ms, 179_000);
         assert_eq!(signs[0].end_ms, 182_000);
         assert_eq!(signs[0].translated, "Giáo sư Vương");
+        assert_eq!(signs[0].evidence_file.as_deref(), Some("second.jpg"));
+        assert_eq!(signs[0].evidence_ms, Some(180_500));
+        assert_eq!(signs[0].x_pct, 16.5);
     }
 }

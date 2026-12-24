@@ -244,8 +244,7 @@ pub fn persist_segment_sign_evidence(
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
 
     for sign in signs.iter_mut() {
-        let mid_ms = sign.start_ms.saturating_add(sign.end_ms) / 2;
-        let target_ms = mid_ms.max(seg_offset_ms);
+        let target_ms = sign.evidence_time_ms().max(seg_offset_ms);
         let idx = ((target_ms - seg_offset_ms) / step_ms) as usize;
         let source_file = sign_files
             .get(idx)

@@ -2,6 +2,37 @@
 
 function makeCanvas(width, height) { return new OffscreenCanvas(width, height); }
 function validCurve(sag, span) { return Math.abs(sag) >= 1.5 && Math.abs(sag) <= span * 0.2; }
+function mergeTailBands(lineBands, rotPtsV, minV, maxV) {
+  if (lineBands.length > 1) {
+    const mass = lineBands.map(([lo, hi]) => rotPtsV.reduce((count, value) => count + (value >= lo && value <= hi), 0));
+    const top = Math.max(...mass);
+    if (mass.filter((count) => count >= top * 0.15).length === 1) lineBands.splice(0, lineBands.length, [minV, maxV]);
+  }
+}
+function matchesCueInk(r, g, b, fg, bg) {
+  const fgDistance = Math.hypot(r - fg.r, g - fg.g, b - fg.b);
+  const bgDistance = Math.hypot(r - bg.r, g - bg.g, b - bg.b);
+  if (fgDistance <= 70 && fgDistance + 10 < bgDistance) return true;
+  const lum = rgbLuma(r, g, b), fgLum = rgbLuma(fg.r, fg.g, fg.b), bgLum = rgbLuma(bg.r, bg.g, bg.b);
+  const dr = r - lum, dg = g - lum, db = b - lum;
+  const fr = fg.r - fgLum, fgc = fg.g - fgLum, fb = fg.b - fgLum;
+  const chroma = Math.hypot(dr, dg, db), fgChroma = Math.hypot(fr, fgc, fb);
+  return fgChroma > 22 && chroma >= 14 && (dr * fr + dg * fgc + db * fb) / (chroma * fgChroma) >= 0.75
+    && (fgLum < bgLum ? bgLum - lum : lum - bgLum) >= 24 && bgDistance >= 30;
+}
+function pruneFarInk(components, cleanMask) {
+  const inked = components.filter((component) => cleanMask[component.pixels[0]]);
+  const largest = Math.max(0, ...inked.map((component) => component.area));
+  const main = inked.filter((component) => component.area >= largest * 0.2);
+  const reach = Math.max(6, 0.5 * Math.max(0, ...main.map((component) => Math.min(component.cw, component.ch))));
+  let removed = 0;
+  for (const component of inked) {
+    if (component.area >= largest * 0.2 || main.some((anchor) => Math.hypot(Math.max(0, anchor.minX - component.maxX, component.minX - anchor.maxX), Math.max(0, anchor.minY - component.maxY, component.minY - anchor.maxY)) <= reach)) continue;
+    for (const pixel of component.pixels) cleanMask[pixel] = 0;
+    removed += component.area;
+  }
+  return removed;
+}
 function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fgDr, fgDg, fgDb, fgChroma) {
   const rowSums = new Uint32Array((width + 1) * height);
   for (let y = 0; y < height; y++) {
@@ -314,6 +345,8 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
       }
     }
 
+    strokeCount -= pruneFarInk(components, cleanMask);
+
     // Obstacle mask = high-contrast non-bg pixels NOT in cleanMask (e.g. stick figure, borders)
     const obstacleMask = new Uint8Array(nPix);
     for (let i = 0; i < nPix; i++) {
@@ -618,6 +651,7 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
       }
     }
     if (inBand && vSpan - bandStart >= 4) lineBands.push([minV + bandStart, minV + vSpan - 1]);
+    mergeTailBands(lineBands, rotPtsV, minV, maxV);
     const inferredLineCount = Math.max(1, lineBands.length);
 
     let inferredAlign = 'center';
@@ -970,9 +1004,16 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
       drawTranslatedText(mCtx, centerOffsetU, leftOffsetU, centerOffsetV, lines, fSize, forceCenter);
       mCtx.font = `${inferredWeight} ${fSize}px ${fontFamily}`;
       const widest = Math.max(...lines.map((line) => mCtx.measureText(line).width));
-      const radius = Math.ceil(Math.hypot(widest + 4 * fSize, lines.length * Math.max(lineAdvance, fSize * 1.2) + Math.abs(curveSagitta) * 2) + Math.abs(centerOffsetU) + Math.abs(leftOffsetU) + Math.abs(centerOffsetV));
-      const x0 = Math.max(0, Math.floor(textCenterX - radius)), y0 = Math.max(0, Math.floor(textCenterY - radius));
-      const x1 = Math.min(W, Math.ceil(textCenterX + radius)), y1 = Math.min(H, Math.ceil(textCenterY + radius));
+      const alignLeft = !forceCenter && inferredAlign === 'left' && !(lines.length === 1 && Math.abs(curveSagitta) >= 1.5);
+      const centerU = alignLeft ? leftOffsetU + widest * 0.5 : centerOffsetU;
+      const halfW = widest * 0.5 + 2 * fSize;
+      const halfH = Math.max(lineAdvance, fSize * 1.2) * (lines.length - 1) * 0.5 + 2 * fSize + Math.abs(curveSagitta) * 1.35 + Math.abs(curveSlopeB) * halfW;
+      const centerX = textCenterX + centerU * cosB + centerOffsetV * sinB;
+      const centerY = textCenterY - centerU * sinB + centerOffsetV * cosB;
+      const halfX = Math.abs(cosB) * halfW + Math.abs(sinB) * halfH;
+      const halfY = Math.abs(sinB) * halfW + Math.abs(cosB) * halfH;
+      const x0 = Math.max(0, Math.floor(centerX - halfX)), y0 = Math.max(0, Math.floor(centerY - halfY));
+      const x1 = Math.min(W, Math.ceil(centerX + halfX)), y1 = Math.min(H, Math.ceil(centerY + halfY));
       if (x1 <= x0 || y1 <= y0) return { totalTextPx: 0, overflowPx: 1, obstacleTouchPx: 0, nearEdgePx: 0, nearEndPx: 0 };
       const mData = mCtx.getImageData(x0, y0, x1 - x0, y1 - y0).data;
       const endThreshold = centerOffsetU + mCtx.measureText(lines[0]).width * 0.5 - fSize * 1.5;
@@ -1029,6 +1070,7 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
         tmpCtx.font = `${inferredWeight} ${size}px ${fontFamily}`;
         const ink = tmpCtx.measureText(cue.translated);
         if (ink.actualBoundingBoxAscent + ink.actualBoundingBoxDescent < originalInkHeight * 0.65) break;
+        if (ink.width > Math.min(rw / Math.max(0.01, Math.abs(cosB)), rh / Math.max(0.01, Math.abs(sinB)))) continue;
         for (let up = 0; up <= Math.max(18, originalInkHeight * 1.2); up += 2) {
           for (const horizontal of [0, -4, 4, -8, 8, -12, 12]) {
             const check = verifyPlacedTextPixels(horizontal, horizontal - ink.width * 0.5, -up, [cue.translated], size, true);
@@ -1074,6 +1116,10 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
 
     // Step 6: 4-part Self-Scoring (0..100)
     const strokeRatio = strokeCount / nPix;
+    let matchingInk = 0;
+    for (let index = 0; index < nPix; index++) {
+      if (cleanMask[index] && matchesCueInk(data[index * 4], data[index * 4 + 1], data[index * 4 + 2], fg, bg)) matchingInk++;
+    }
     const bgUniformityScore = clamp(
       35 * (1 - Math.max(0, bgMad - 2.0) / 10 - Math.max(0, edgeDensity - 0.08) / 0.28 - Math.max(0, rawDistMean - 18) / 45),
       0, 35
@@ -1104,7 +1150,7 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
 
     const totalScore = Math.round(bgUniformityScore + strokeCleanScore + inpaintQualityScore + layoutFitScore);
     const layoutFailed = !foundFit || fontScaleRatio < 0.65 || layoutFitScore < 1;
-    const useNew = !pixelFailed && !layoutFailed && totalScore >= ALGO_PARAMS.acceptScoreMin;
+    const useNew = strokeRatio >= 0.004 && matchingInk / nPix >= 0.004 && !pixelFailed && !layoutFailed && totalScore >= ALGO_PARAMS.acceptScoreMin;
 
     let reason = '';
     if (pixelFailed) {
@@ -1205,7 +1251,7 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
 }
 
 const SignBlend = (() => {
-  function framesMatch(first, second) {
+  function compareFrames(first, second, meanLimit, changedLimit) {
     if (!first || !second || first.length !== 48 * 27 * 4 || second.length !== first.length) return false;
     let total = 0, changed = 0;
     for (let index = 0; index < first.length; index += 4) {
@@ -1213,7 +1259,19 @@ const SignBlend = (() => {
       total += difference;
       if (difference > 24) changed++;
     }
-    return total / (48 * 27) <= 7 && changed / (48 * 27) <= 0.08;
+    return total / (48 * 27) <= meanLimit && changed / (48 * 27) <= changedLimit;
+  }
+  const framesMatch = (first, second) => compareFrames(first, second, 7, 0.08);
+  const framesStill = (first, second) => compareFrames(first, second, 3, 0.03);
+
+  function inkCount(sample, cue, reference = sample) {
+    const fg = hexToRgb(cue.fgHex), bg = hexToRgb(cue.bgHex);
+    let count = 0;
+    for (let index = 0; index < sample.length; index += 4) {
+      const matches = (pixels) => matchesCueInk(pixels[index], pixels[index + 1], pixels[index + 2], fg, bg);
+      if (matches(reference) && matches(sample)) count++;
+    }
+    return count;
   }
 
   class Client {
@@ -1279,7 +1337,7 @@ const SignBlend = (() => {
     }
     destroy() { this.stopWorker(); for (const key of this.cache.keys()) this.evict(key); }
   }
-  return { framesMatch, Client, validCurve, expandChromaticMask };
+  return { framesMatch, framesStill, inkCount, Client, validCurve, expandChromaticMask, pruneFarInk, mergeTailBands };
 })();
 if (typeof window !== 'undefined') window.SignBlend = SignBlend;
 if (typeof module !== 'undefined') module.exports = SignBlend;

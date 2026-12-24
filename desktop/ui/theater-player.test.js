@@ -1200,7 +1200,7 @@ test('sign stays boxed until stable, blends once, then locks on scene change', a
       if (tag === 'canvas') element.getContext = () => ({ drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(48 * 27 * 4).fill(shade) }) });
       return element;
     };
-    const { framesMatch } = require('./sign-blend.js');
+    const { framesMatch, framesStill } = require('./sign-blend.js');
     const patch = { width: 30, height: 20, close() {} };
     class Client {
       constructor() { this.cache = new Map(); }
@@ -1210,32 +1210,92 @@ test('sign stays boxed until stable, blends once, then locks on scene change', a
       stopWorker() {}
       destroy() {}
     }
-    global.window.SignBlend = { Client, framesMatch };
+    global.window.SignBlend = { Client, framesMatch, framesStill };
     global.createImageBitmap = async () => ({ close() {} });
     env.video.requestVideoFrameCallback = (callback) => { frameCallback = callback; return 1; };
     env.video.cancelVideoFrameCallback = () => {};
     await env.controller.openVideo({ videoId: 'blend' });
     Object.assign(env.video, { videoWidth: 640, videoHeight: 360 });
     Object.assign(env.getNode('#tpStage'), { clientWidth: 800, clientHeight: 600 });
-    frameCallback();
+    const frame = () => { env.video.currentTime = clock / 1000; frameCallback(); };
+    frame();
     assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
+    shade = 20; clock = 100; frame();
+    clock = 399; frame();
+    assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
+    clock = 401; frame();
     await new Promise((resolve) => setImmediate(resolve));
-    clock = 301; frameCallback();
+    clock = 420; frame();
     assert.equal(env.getNode('#tpSignOverlay').children[0].width, 30);
-    shade = 100; clock = 340; frameCallback();
+    shade = 100; clock = 440; frame();
     assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
-    shade = 0; clock = 700; frameCallback();
+    shade = 0; clock = 700; frame();
     assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
-    env.video.currentTime = 21; frameCallback();
-    env.video.currentTime = 1; clock = 800; frameCallback();
+    clock = 21000; frame();
+    clock = 800; frame();
     assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
+    clock = 1101; frame();
     await new Promise((resolve) => setImmediate(resolve));
-    clock = 1101; frameCallback();
+    clock = 1120; frame();
     assert.equal(env.getNode('#tpSignOverlay').children[0].width, 30);
   } finally {
     global.performance = savedPerformance;
     global.createImageBitmap = savedBitmap;
     env.cleanup();
+  }
+});
+
+test('moving frames defer workers, stale replies are discarded, vanished ink locks box', async () => {
+  const env = createMockDomEnv({ subResponse: { cues: [], signs: [{ startMs: 0, endMs: 20000, xPct: 10, yPct: 20, wPct: 30, hPct: 20, fgHex: '#fff', bgHex: '#000', translated: 'Test' }] } });
+  const savedBitmap = global.createImageBitmap, savedPerformance = global.performance;
+  let clock = 0, shade = 0, frameCallback, requests = [], closed = 0, ink = 100;
+  try {
+    global.performance = { now: () => clock };
+    const originalCreate = global.document.createElement;
+    global.document.createElement = (tag) => {
+      const element = originalCreate(tag);
+      if (tag === 'canvas') element.getContext = () => ({ drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(48 * 27 * 4).fill(shade) }) });
+      return element;
+    };
+    const { framesMatch, framesStill } = require('./sign-blend.js');
+    class Client {
+      constructor() { this.cache = new Map(); }
+      request() { return new Promise((resolve) => requests.push(resolve)); }
+      put(key, sample, result) { this.cache.set(key, { sample, result }); return true; }
+      stopWorker() {} destroy() {}
+    }
+    global.window.SignBlend = { Client, framesMatch, framesStill, inkCount: () => ink };
+    global.createImageBitmap = async () => ({ close() {} });
+    env.video.requestVideoFrameCallback = (callback) => { frameCallback = callback; return 1; };
+    env.video.cancelVideoFrameCallback = () => {};
+    await env.controller.openVideo({ videoId: 'moving' });
+    Object.assign(env.video, { videoWidth: 640, videoHeight: 360 });
+    Object.assign(env.getNode('#tpStage'), { clientWidth: 800, clientHeight: 600 });
+    const frame = () => { env.video.currentTime = clock / 1000; frameCallback(); };
+    frame();
+    for (let step = 1; step <= 6; step++) { clock = step * 100; shade = step * 10; frame(); }
+    await new Promise(setImmediate);
+    assert.equal(requests.length, 0);
+    clock = 901; frame(); await new Promise(setImmediate);
+    assert.equal(requests.length, 1);
+    shade = 90; clock = 920; frame();
+    requests[0]({ patch: { close() { closed++; } }, patchRect: {} });
+    await new Promise(setImmediate);
+    clock = 1000; frame();
+    assert.equal(closed, 1);
+    assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
+    clock = 1221; frame(); await new Promise(setImmediate);
+    assert.equal(requests.length, 2);
+    requests[1]({ patch: { width: 20, height: 10, close() {} }, patchRect: { x: 0, y: 0, width: 1, height: 1 } });
+    await new Promise(setImmediate);
+    clock = 1240; frame();
+    assert.equal(env.getNode('#tpSignOverlay').children[0].width, 20);
+    ink = 0; clock = 1280; frame();
+    assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
+    ink = 100; clock = 1400; frame();
+    assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
+  } finally {
+    global.performance = savedPerformance; global.createImageBitmap = savedBitmap; env.cleanup();
   }
 });
 
@@ -1262,4 +1322,70 @@ test('canvas SecurityError keeps signs boxed without requesting a worker', async
     assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
     assert.equal(requests, 0);
   } finally { env.cleanup(); }
+});
+
+test('still cue retries null worker results after 200ms, at most three times', async () => {
+  const env = createMockDomEnv({ subResponse: { cues: [], signs: [{ startMs: 0, endMs: 20000, xPct: 10, yPct: 20, wPct: 30, hPct: 20, translated: 'Test' }] } });
+  const savedBitmap = global.createImageBitmap;
+  let clock = 0, frameCallback, requests = 0;
+  try {
+    const originalCreate = global.document.createElement;
+    global.document.createElement = (tag) => {
+      const element = originalCreate(tag);
+      if (tag === 'canvas') element.getContext = () => ({ drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(48 * 27 * 4) }) });
+      return element;
+    };
+    class Client {
+      constructor() { this.cache = new Map(); }
+      request() { requests++; return Promise.resolve(null); }
+      stopWorker() {} destroy() {}
+    }
+    const { framesMatch, framesStill } = require('./sign-blend.js');
+    global.window.SignBlend = { Client, framesMatch, framesStill };
+    global.createImageBitmap = async () => ({ close() {} });
+    env.video.requestVideoFrameCallback = (callback) => { frameCallback = callback; return 1; };
+    env.video.cancelVideoFrameCallback = () => {};
+    await env.controller.openVideo({ videoId: 'retry' });
+    Object.assign(env.video, { videoWidth: 640, videoHeight: 360 });
+    Object.assign(env.getNode('#tpStage'), { clientWidth: 800, clientHeight: 600 });
+    const frame = async (at) => { clock = at; env.video.currentTime = clock / 1000; frameCallback(); await new Promise(setImmediate); };
+    await frame(0); await frame(100); assert.equal(requests, 1);
+    await frame(299); assert.equal(requests, 1);
+    await frame(300); assert.equal(requests, 2);
+    await frame(500); assert.equal(requests, 3);
+    await frame(900); assert.equal(requests, 3);
+    assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
+  } finally { global.createImageBitmap = savedBitmap; env.cleanup(); }
+});
+
+test('still cue blends after a failed worker result and a successful retry', async () => {
+  const env = createMockDomEnv({ subResponse: { cues: [], signs: [{ startMs: 0, endMs: 20000, xPct: 10, yPct: 20, wPct: 30, hPct: 20, translated: 'Test' }] } });
+  const savedBitmap = global.createImageBitmap;
+  let frameCallback, requests = 0;
+  try {
+    const originalCreate = global.document.createElement;
+    global.document.createElement = (tag) => {
+      const element = originalCreate(tag);
+      if (tag === 'canvas') element.getContext = () => ({ drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(48 * 27 * 4) }) });
+      return element;
+    };
+    class Client {
+      constructor() { this.cache = new Map(); }
+      request() { requests++; return Promise.resolve(requests === 1 ? null : { patch: { width: 20, height: 10, close() {} }, patchRect: { x: 0, y: 0, width: 1, height: 1 } }); }
+      put(key, sample, result) { this.cache.set(key, { sample, result }); return true; }
+      stopWorker() {} destroy() {}
+    }
+    const { framesMatch, framesStill } = require('./sign-blend.js');
+    global.window.SignBlend = { Client, framesMatch, framesStill };
+    global.createImageBitmap = async () => ({ close() {} });
+    env.video.requestVideoFrameCallback = (callback) => { frameCallback = callback; return 1; };
+    env.video.cancelVideoFrameCallback = () => {};
+    await env.controller.openVideo({ videoId: 'retry-success' });
+    Object.assign(env.video, { videoWidth: 640, videoHeight: 360 });
+    Object.assign(env.getNode('#tpStage'), { clientWidth: 800, clientHeight: 600 });
+    const frame = async (at) => { env.video.currentTime = at / 1000; frameCallback(); await new Promise(setImmediate); };
+    await frame(0); await frame(100); await frame(300); await frame(320);
+    assert.equal(requests, 2);
+    assert.equal(env.getNode('#tpSignOverlay').children[0].width, 20);
+  } finally { global.createImageBitmap = savedBitmap; env.cleanup(); }
 });

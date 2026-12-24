@@ -1170,16 +1170,20 @@ pub fn ocr_frame_time_at(data_dir: &Path, file_name: &str, video_id: &str, sourc
     if !crate::ocr::evidence::valid_video_id(video_id) { return Err("Invalid video id".into()); }
     let bundle = get_cached_ocr_review(data_dir, file_name)?;
     if bundle.video_id != video_id { return Err("Evidence video id does not match cache".into()); }
-    let (start, end) = match source {
-        "ocr" => bundle.cues.get(index).map(|cue| (cue.start_ms, cue.end_ms)),
-        "sign" => bundle.signs.get(index).map(|sign| (sign.start_ms, sign.end_ms)),
+    let (start, end, evidence_ms) = match source {
+        "ocr" => bundle.cues.get(index).map(|cue| (cue.start_ms, cue.end_ms, None)),
+        "sign" => bundle.signs.get(index).map(|sign| (sign.start_ms, sign.end_ms, Some(sign.evidence_time_ms()))),
         _ => return Err("Invalid evidence source".into()),
     }.ok_or("Evidence item not found")?;
     let duration = end.saturating_sub(start);
     match position.unwrap_or("middle") {
-        "middle" => Ok(start.saturating_add(duration / 2)),
+        "middle" => Ok(evidence_ms.unwrap_or_else(|| start.saturating_add(duration / 2))),
         "start" => Ok(start.saturating_add((duration / 4).min(150))),
         "end" => Ok(end.saturating_sub((duration / 4).min(150))),
+        "preview0" | "preview1" | "preview2" | "preview3" | "preview4" if source == "sign" => {
+            let step = position.unwrap().as_bytes()[7] as u64 - b'0' as u64;
+            Ok(start.saturating_add((duration.saturating_mul(step) / 4).min(duration.saturating_sub(1))))
+        }
         _ => Err("Invalid frame position".into()),
     }
 }
@@ -9983,6 +9987,7 @@ esac
                 review_status: crate::ocr::SignReviewStatus::Approved,
                 confidence: 0.95,
                 evidence_file: None,
+                evidence_ms: None,
                 note: String::new(),
             }],
             run_id: None,
@@ -10022,6 +10027,7 @@ esac
             review_status: status,
             confidence: 0.9,
             evidence_file: None,
+            evidence_ms: None,
             note: String::new(),
         };
         let mut signs_all = vec![mk_sign(0, "序幕", crate::ocr::SignReviewStatus::Approved)];
@@ -10668,6 +10674,10 @@ mod version_label_tests {
         assert_eq!(ocr_frame_time(&dir, "abc_vi.json", "abc", "sign", 0).unwrap(), 2500);
         assert_eq!(ocr_frame_time_at(&dir, "abc_vi.json", "abc", "sign", 0, Some("start")).unwrap(), 2150);
         assert_eq!(ocr_frame_time_at(&dir, "abc_vi.json", "abc", "sign", 0, Some("end")).unwrap(), 2850);
+        assert_eq!(ocr_frame_time_at(&dir, "abc_vi.json", "abc", "sign", 0, Some("preview0")).unwrap(), 2000);
+        assert_eq!(ocr_frame_time_at(&dir, "abc_vi.json", "abc", "sign", 0, Some("preview2")).unwrap(), 2500);
+        assert_eq!(ocr_frame_time_at(&dir, "abc_vi.json", "abc", "sign", 0, Some("preview4")).unwrap(), 2999);
+        assert!(ocr_frame_time_at(&dir, "abc_vi.json", "abc", "ocr", 0, Some("preview0")).is_err());
         assert!(ocr_frame_time_at(&dir, "abc_vi.json", "abc", "sign", 0, Some("other")).is_err());
         assert!(ocr_frame_time(&dir, "../abc_vi.json", "abc", "ocr", 0).is_err());
         assert!(ocr_frame_time(&dir, "abc_vi.json", "../abc", "ocr", 0).is_err());

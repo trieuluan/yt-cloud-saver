@@ -1,9 +1,27 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Client, framesMatch, validCurve, expandChromaticMask } = require('./sign-blend.js');
+const { Client, framesMatch, framesStill, validCurve, expandChromaticMask, pruneFarInk, inkCount } = require('./sign-blend.js');
 
 const sample = () => new Uint8ClampedArray(48 * 27 * 4);
 const bitmap = (width = 10, height = 10) => ({ width, height, close() { this.closed = true; } });
+
+test('far specks are removed while nearby diacritics remain', () => {
+  const main = { area: 20, cw: 8, ch: 10, minX: 10, maxX: 17, minY: 10, maxY: 19, pixels: [0] };
+  const near = { area: 2, cw: 2, ch: 1, minX: 12, maxX: 13, minY: 5, maxY: 5, pixels: [1] };
+  const far = { area: 2, cw: 2, ch: 1, minX: 50, maxX: 51, minY: 50, maxY: 50, pixels: [2] };
+  const mask = new Uint8Array([1, 1, 1]);
+  assert.equal(pruneFarInk([main, near, far], mask), 2);
+  assert.deepEqual([...mask], [1, 1, 0]);
+});
+
+test('waiting threshold is stricter and foreground disappearance is measurable', () => {
+  const first = sample(), changed = sample(); changed.fill(5);
+  assert.equal(framesStill(first, changed), false);
+  assert.equal(framesMatch(first, changed), true);
+  const white = sample(); white.fill(255);
+  assert.ok(inkCount(white, { fgHex: '#fff', bgHex: '#000' }) > 0);
+  assert.equal(inkCount(first, { fgHex: '#fff', bgHex: '#000' }), 0);
+});
 
 test('faint ink five pixels from a stroke is masked, gray is not', () => {
   const width = 12, height = 3, count = width * height;
@@ -81,4 +99,15 @@ test('worker timeout terminates work and closes a late patch', async () => {
     worker.onmessage({ data: { id: worker.id, useNew: true, patch } });
     assert.equal(patch.closed, true);
   } finally { global.setTimeout = originalTimeout; global.clearTimeout = originalClear; }
+});
+
+test('tiny projection tail stays one line while substantial second lines remain', () => {
+  const { mergeTailBands } = require('./sign-blend.js');
+  const points = (first, second) => [...Array(first).fill(10), ...Array(second).fill(42)];
+  const tail = [[2, 39], [41, 44]];
+  mergeTailBands(tail, points(2922, 73), 2, 44);
+  assert.deepEqual(tail, [[2, 44]]);
+  const lines = [[2, 39], [41, 44]];
+  mergeTailBands(lines, points(100, 16), 2, 44);
+  assert.deepEqual(lines, [[2, 39], [41, 44]]);
 });
