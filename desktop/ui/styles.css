@@ -11750,6 +11750,7 @@ body.tp-cinema-active .sidebar .drive-status.connected {
   to { clip-path: inset(0 0 0 0); opacity: 1; }
 }
 .cue-vi.animate-reveal { animation: dpTextReveal 360ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both; }
+.provisional-tag { opacity: 0.7; }
 @media (prefers-reduced-motion: reduce) {
   .live-pulse-dot,
   .shimmer-bar,

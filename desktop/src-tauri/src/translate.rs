@@ -15,6 +15,18 @@ static PLAYHEADS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
 
 pub(crate) fn set_playhead(video_id: &str, ms: u64) {
     PLAYHEADS.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_owned(), ms);
+    let prefix = format!("{video_id}::");
+    for (key, batch) in ACTIVE_TRANSLATE_BATCHES.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+        if key.starts_with(&prefix) {
+            if batch.playhead_at_start.is_some_and(|start| seek_requires_replan(start, Some(ms))) {
+                batch.invalidated = true;
+                batch.provisional.clear();
+                batch.provisional_version += 1;
+            } else if batch.playhead_at_start.is_none() {
+                batch.playhead_at_start = Some(ms);
+            }
+        }
+    }
 }
 pub(crate) fn get_playhead(video_id: &str) -> Option<u64> {
     PLAYHEADS.lock().unwrap_or_else(|e| e.into_inner()).get(video_id).copied()
@@ -264,6 +276,7 @@ pub async fn apply_ocr_text(
         "",
         Some(bundle.title.as_str()),
         false,
+        None,
         None,
     )
     .await?
@@ -1966,6 +1979,7 @@ struct TranslationMemory {
     glossary: Vec<(String, String)>,
     cast: BTreeMap<String, String>,
     scene_note: String,
+    stream_unsupported: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl TranslationMemory {
@@ -1978,6 +1992,7 @@ impl TranslationMemory {
                 .collect(),
             cast: bundle.cast.clone(),
             scene_note: bundle.scene_note.clone(),
+            stream_unsupported: Default::default(),
         }
     }
 
@@ -2329,7 +2344,8 @@ async fn translate_indexed_subset(
     prev_context: &str,
     title: Option<&str>,
     strict_retry: bool,
-    memory: Option<&mut TranslationMemory>,
+    mut memory: Option<&mut TranslationMemory>,
+    active_batch: Option<&ActiveBatchGuard>,
 ) -> Result<Vec<(usize, String)>, String> {
     let prompt = build_translation_prompt(
         cfg,
@@ -2339,7 +2355,10 @@ async fn translate_indexed_subset(
         strict_retry,
         memory.is_some(),
     );
-    let reply = call_llm(cfg, &prompt).await?;
+    let reply = match (active_batch, memory.as_deref_mut()) {
+        (Some(batch), Some(memory)) => call_translation_stream(cfg, &prompt, batch, &memory.stream_unsupported, None).await?,
+        _ => call_llm(cfg, &prompt).await?,
+    };
     let trimmed = reply.trim();
     if let (Some(obj_start), Some(obj_end)) = (trimmed.find('{'), trimmed.rfind('}')) {
         let arr_start = trimmed.find('[');
@@ -2422,6 +2441,7 @@ async fn translate_batch_exact(
     title: Option<&str>,
     memory: &mut TranslationMemory,
     speaker_hints: Option<&[String]>,
+    active_batch: &ActiveBatchGuard,
 ) -> Result<(), String> {
     let items: Vec<IndexedSubtitleLine> = batch
         .iter()
@@ -2448,18 +2468,17 @@ async fn translate_batch_exact(
         })
         .collect();
 
-    if let Ok(pairs) =
-        translate_indexed_subset(cfg, &items, prev_context, title, false, Some(memory)).await
-    {
-        for (idx, tr) in pairs {
-            if idx < batch.len() {
-                batch[idx].translated = tr;
-            }
+    let pairs = match translate_indexed_subset(cfg, &items, prev_context, title, false, Some(memory), Some(active_batch)).await {
+        Ok(pairs) => pairs,
+        Err(_) => {
+            active_batch.update(Vec::new());
+            translate_indexed_subset(cfg, &items, prev_context, title, false, Some(memory), Some(active_batch)).await?
         }
-    } else {
-        // Propagate hard API errors (e.g. 429 / auth)
-        let _ =
-            translate_indexed_subset(cfg, &items, prev_context, title, false, Some(memory)).await?;
+    };
+    for (idx, tr) in pairs {
+        if idx < batch.len() {
+            batch[idx].translated = tr;
+        }
     }
 
     for round in 0..2 {
@@ -2480,7 +2499,7 @@ async fn translate_batch_exact(
         let chunk_size = missing.len().min(max_chunk).max(1);
         for sub in missing.chunks(chunk_size) {
             if let Ok(pairs) =
-                translate_indexed_subset(cfg, sub, prev_context, title, true, None).await
+                translate_indexed_subset(cfg, sub, prev_context, title, true, None, None).await
             {
                 for (idx, tr) in pairs {
                     if idx < batch.len() && !tr.trim().is_empty() {
@@ -2550,6 +2569,7 @@ async fn translate_cue_batches<F: Fn(TranslateEvent)>(
             title_opt,
             &mut batch_memory,
             hint_slice,
+            &_batch_guard,
         )
         .await?;
         if let Some(current) = get_playhead(video_id) {
@@ -3886,7 +3906,7 @@ where
         for batch in pending_raw.chunks_mut(TRANSLATE_BATCH_SIZE) {
             let prev_context = build_prev_context(&translated_all, &memory);
             let _batch_guard = register_active_batch(video_id, &config.target_lang, active_run_id, batch);
-            match translate_batch_exact(config, batch, &prev_context, title_opt, &mut memory, None).await {
+            match translate_batch_exact(config, batch, &prev_context, title_opt, &mut memory, None, &_batch_guard).await {
                 Ok(()) => {
                     for cue in batch.iter_mut() {
                         if cue.translated.trim().is_empty() {
@@ -4182,6 +4202,7 @@ where
                 title_opt,
                 &mut memory,
                 hint_slice,
+                &_batch_guard,
             )
             .await
             {
@@ -5395,6 +5416,486 @@ async fn call_llm(config: &AppConfig, prompt: &str) -> Result<String, String> {
     Err(last_err)
 }
 
+fn complete_stream_lines(text: &str) -> Vec<(usize, String)> {
+    let bytes = text.as_bytes();
+    let Some(root) = bytes.iter().position(|byte| *byte == b'{') else { return Vec::new() };
+    let mut stack = Vec::new();
+    let mut string_start = None;
+    let mut escaped = false;
+    let mut lines_depth = None;
+    let mut object_start = None;
+    let mut result = Vec::new();
+    let mut index = root;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(start) = string_start {
+            if escaped { escaped = false; }
+            else if byte == b'\\' { escaped = true; }
+            else if byte == b'"' {
+                string_start = None;
+                if stack.len() == 1 && lines_depth.is_none()
+                    && serde_json::from_slice::<String>(&bytes[start..=index]).ok().as_deref() == Some("lines")
+                {
+                    let mut next = index + 1;
+                    while next < bytes.len() && bytes[next].is_ascii_whitespace() { next += 1; }
+                    if bytes.get(next) == Some(&b':') {
+                        next += 1;
+                        while next < bytes.len() && bytes[next].is_ascii_whitespace() { next += 1; }
+                        if bytes.get(next) == Some(&b'[') {
+                            stack.push(b'[');
+                            lines_depth = Some(stack.len());
+                            index = next;
+                        }
+                    }
+                }
+            }
+        } else {
+            match byte {
+                b'"' => string_start = Some(index),
+                b'{' | b'[' => {
+                    if byte == b'{' && lines_depth == Some(stack.len()) { object_start = Some(index); }
+                    stack.push(byte);
+                }
+                b'}' | b']' => {
+                    if stack.pop() != Some(if byte == b'}' { b'{' } else { b'[' }) { break; }
+                    if byte == b'}' && lines_depth == Some(stack.len()) {
+                        if let Some(start) = object_start.take() {
+                            if let Ok(item) = serde_json::from_slice::<IndexedSubtitleLine>(&bytes[start..=index]) {
+                                let translated = strip_speaker_hint_prefix(&item.t);
+                                if !translated.is_empty() { result.push((item.i, translated)); }
+                            }
+                        }
+                    }
+                    if lines_depth.is_some_and(|depth| stack.len() < depth) { break; }
+                }
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    result
+}
+
+async fn read_translation_sse(mut response: reqwest::Response, initial: Vec<u8>, gemini: bool, batch: &ActiveBatchGuard) -> Result<String, String> {
+    let mut bytes = initial;
+    let mut event = Vec::new();
+    let mut text = String::new();
+    let mut finished = false;
+    let mut eof = false;
+    loop {
+        while let Some(end) = bytes.iter().position(|byte| *byte == b'\n') {
+            let mut line: Vec<u8> = bytes.drain(..=end).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') { line.pop(); }
+            if line.is_empty() {
+                if event.is_empty() { continue; }
+                let data = std::str::from_utf8(&event).map_err(|error| error.to_string())?;
+                if data.trim() == "[DONE]" { finished = true; event.clear(); continue; }
+                let value: Value = serde_json::from_str(data).map_err(|error| format!("Invalid stream event: {error}"))?;
+                if !value["error"].is_null() {
+                    let code = value["error"]["code"].as_u64().unwrap_or(0);
+                    return Err(format!("LLM HTTP {code}: {}", value["error"]));
+                }
+                if gemini {
+                    if let Some(parts) = value["candidates"][0]["content"]["parts"].as_array() {
+                        for part in parts {
+                            if let Some(fragment) = part["text"].as_str() { text.push_str(fragment); }
+                        }
+                    }
+                    finished |= value["candidates"][0]["finishReason"].as_str().is_some();
+                } else {
+                    if let Some(fragment) = value["choices"][0]["delta"]["content"].as_str() { text.push_str(fragment); }
+                    finished |= !value["choices"][0]["finish_reason"].is_null();
+                }
+                batch.update(complete_stream_lines(&text));
+                event.clear();
+            } else if let Some(data) = line.strip_prefix(b"data:") {
+                if !event.is_empty() { event.push(b'\n'); }
+                event.extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+            }
+        }
+        if eof { break; }
+        match response.chunk().await.map_err(|error| format!("Stream interrupted: {error}"))? {
+            Some(chunk) => bytes.extend_from_slice(&chunk),
+            None => {
+                eof = true;
+                bytes.extend_from_slice(b"\n\n");
+            }
+        }
+    }
+    if !finished { return Err("Stream interrupted before completion".to_string()); }
+    Ok(text)
+}
+
+async fn call_translation_stream(config: &AppConfig, prompt: &str, batch: &ActiveBatchGuard, unsupported: &std::sync::Mutex<std::collections::HashSet<String>>, endpoint_override: Option<&str>) -> Result<String, String> {
+    let (base, key, model) = active_ai_creds(config);
+    let service = format!("{}\n{}\n{}", config.ai_provider, base, model);
+    if unsupported.lock().unwrap_or_else(|error| error.into_inner()).contains(&service) {
+        return call_llm(config, prompt).await;
+    }
+    let model = if model.is_empty() { "gemini-3.8-flash" } else { &model };
+    let gemini = config.ai_provider == "gemini";
+    if gemini && key.is_empty() { return Err("Gemini API Key is required (configure in AI & Translate)".to_string()); }
+    let endpoint = if let Some(endpoint) = endpoint_override {
+        endpoint.to_string()
+    } else if gemini {
+        format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse")
+    } else {
+        let base = if base.is_empty() { if config.ai_provider == "ollama" { "http://localhost:11434/v1" } else { "https://api.openai.com/v1" } } else { &base };
+        format!("{}/chat/completions", base.trim_end_matches('/'))
+    };
+    let mut payload = if gemini {
+        let mut generation = json!({"temperature": 0.3});
+        if config.gemini_thinking_budget >= 0 { generation["thinkingConfig"] = json!({"thinkingBudget": config.gemini_thinking_budget}); }
+        json!({"contents":[{"parts":[{"text":prompt}]}],"generationConfig":generation,"safetySettings":[
+            {"category":"HARM_CATEGORY_HARASSMENT","threshold":"BLOCK_NONE"},
+            {"category":"HARM_CATEGORY_HATE_SPEECH","threshold":"BLOCK_NONE"},
+            {"category":"HARM_CATEGORY_SEXUALLY_EXPLICIT","threshold":"BLOCK_NONE"},
+            {"category":"HARM_CATEGORY_DANGEROUS_CONTENT","threshold":"BLOCK_NONE"}]})
+    } else {
+        json!({"model":model,"stream":true,"messages":[{"role":"system","content":"You are an expert movie subtitle translator. Follow output format instructions strictly."},{"role":"user","content":prompt}],"temperature":0.3})
+    };
+    let client = reqwest::Client::new();
+    let delays = [1500_u64, 3000, 6000];
+    let mut attempt = 0;
+    loop {
+        batch.update(Vec::new());
+        let mut request = client.post(&endpoint).json(&payload);
+        if gemini { request = request.header("x-goog-api-key", &key); }
+        else if !key.is_empty() { request = request.bearer_auth(&key); }
+        let mut response = request.send().await.map_err(|error| format!("LLM request failed ({endpoint}): {error}"))?;
+        let status = response.status();
+        let is_sse = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|header| header.to_str().ok()).is_some_and(|header| header.to_ascii_lowercase().contains("text/event-stream"));
+        let mut initial = Vec::new();
+        if status.is_success() && !is_sse {
+            while initial.len() < 5 {
+                match response.chunk().await.map_err(|error| error.to_string())? {
+                    Some(chunk) => initial.extend_from_slice(&chunk),
+                    None => break,
+                }
+            }
+        }
+        let result = if status.is_success() && (is_sse || initial.starts_with(b"data:")) {
+            read_translation_sse(response, initial, gemini, batch).await
+        } else {
+            initial.extend_from_slice(&response.bytes().await.map_err(|error| error.to_string())?);
+            let body = String::from_utf8(initial).map_err(|error| error.to_string())?;
+            let lower = body.to_ascii_lowercase();
+            if !status.is_success() && !gemini && config.ai_provider != "ollama" && is_temperature_error(status, &body) && payload.get("temperature").is_some() {
+                payload.as_object_mut().unwrap().remove("temperature"); continue;
+            }
+            if !status.is_success() && gemini && status.as_u16() == 400 && lower.contains("thinking") && payload["generationConfig"].get("thinkingConfig").is_some() {
+                payload["generationConfig"].as_object_mut().unwrap().remove("thinkingConfig"); continue;
+            }
+            if !status.is_success() && matches!(status.as_u16(), 400 | 404 | 405 | 422 | 501)
+                && (lower.contains("stream") || matches!(status.as_u16(), 404 | 405 | 501)) {
+                unsupported.lock().unwrap_or_else(|error| error.into_inner()).insert(service.clone());
+                return call_llm(config, prompt).await;
+            }
+            if !status.is_success() { Err(format!("{} HTTP {status}: {body}", if gemini { "Gemini" } else { "LLM" })) }
+            else {
+                let value: Value = serde_json::from_str(&body).map_err(|error| error.to_string())?;
+                let text = if gemini { value["candidates"][0]["content"]["parts"][0]["text"].as_str() } else { value["choices"][0]["message"]["content"].as_str() };
+                let text = text.ok_or("Invalid non-streaming response")?.to_string();
+                unsupported.lock().unwrap_or_else(|error| error.into_inner()).insert(service.clone());
+                Ok(text)
+            }
+        };
+        match result {
+            Err(error) if (error.contains("HTTP 429") || error.contains("HTTP 503")) && attempt < delays.len() => {
+                batch.update(Vec::new());
+                tokio::time::sleep(std::time::Duration::from_millis(delays[attempt])).await;
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+#[test]
+fn stream_lines_wait_for_complete_objects_and_handle_escapes() {
+    let text = r#"```json
+{"glossary":{"x":"[{}]"},"lines":[{"i":0,"t":"[Nam · A] Xin \"chào\"\\n nhé"},{"i":1,"t":"\u0110ược {rồi}"},{"i":2,"t":"chưa"#;
+    assert_eq!(complete_stream_lines(text), vec![(0, "Xin \"chào\"\\n nhé".to_string()), (1, "Được {rồi}".to_string())]);
+}
+
+#[test]
+fn seek_invalidates_provisional_until_batch_drops() {
+    let video_id = "stream-seek-test";
+    let cue: SubtitleCue = serde_json::from_value(json!({"startMs":1,"endMs":2,"original":"hello","translated":""})).unwrap();
+    set_playhead(video_id, 1);
+    let guard = register_active_batch(video_id, "Vietnamese", Some("run"), &[cue]);
+    guard.update(vec![(0, "Xin chào".into())]);
+    set_playhead(video_id, 70_001);
+    set_playhead(video_id, 1);
+    guard.update(vec![(0, "stale".into())]);
+    let batches = ACTIVE_TRANSLATE_BATCHES.lock().unwrap();
+    let active = batches.get(&guard.key).unwrap();
+    assert!(active.invalidated && active.provisional.is_empty());
+    drop(batches);
+    drop(guard);
+    clear_playhead(video_id);
+}
+
+#[tokio::test]
+async fn cancelled_stream_drops_its_batch() {
+    let cue: SubtitleCue = serde_json::from_value(json!({"startMs":1,"endMs":2,"original":"hello","translated":""})).unwrap();
+    let guard = register_active_batch("stream-cancel-test", "Vietnamese", Some("run"), &[cue]);
+    let key = guard.key.clone();
+    guard.update(vec![(0, "Xin chào".into())]);
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        std::future::pending::<()>().await;
+    });
+    tokio::task::yield_now().await;
+    task.abort();
+    let _ = task.await;
+    assert!(!ACTIVE_TRANSLATE_BATCHES.lock().unwrap().contains_key(&key));
+}
+
+#[tokio::test]
+async fn translate_batch_retries_interrupted_stream_and_clears_provisional() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let cue: SubtitleCue = serde_json::from_value(json!({"startMs":1,"endMs":2,"original":"Hello there","translated":""})).unwrap();
+    let guard = register_active_batch("retry-interrupted-test", "Vietnamese", Some("run"), &[cue.clone()]);
+    let key = guard.key.clone();
+    let server = tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8192];
+            let _ = socket.read(&mut request).await.unwrap();
+            if index == 1 { assert!(ACTIVE_TRANSLATE_BATCHES.lock().unwrap().get(&key).unwrap().provisional.is_empty()); }
+            let text = if index == 0 { "{\"lines\":[{\"i\":0,\"t\":\"Cũ\"}" } else { "{\"lines\":[{\"i\":0,\"t\":\"Xin chào bạn\"}]}" };
+            let body = format!("data: {}\n\n{}", json!({"choices":[{"delta":{"content":text}}]}), if index == 1 { "data: [DONE]\n\n" } else { "" });
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+    });
+    let mut config = AppConfig::default();
+    config.ai_provider = "openai".into();
+    config.ai_profiles.clear();
+    config.ai_base_url = format!("http://{address}");
+    config.ai_api_key.clear();
+    let mut cues = vec![cue];
+    translate_batch_exact(&config, &mut cues, "", None, &mut TranslationMemory::default(), None, &guard).await.unwrap();
+    assert_eq!(cues[0].translated, "Xin chào bạn");
+    server.await.unwrap();
+}
+
+async fn stream_accepts_unterminated_last_event(content_type: &str) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for ending in ["data: [DONE]", "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"hello\"}}}}]}}\n\n{ending}");
+        let content_type = content_type.to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        });
+        let mut config = AppConfig::default();
+        config.ai_provider = "openai".into();
+        config.ai_profiles.clear();
+        config.ai_base_url = format!("http://{address}");
+        config.ai_api_key.clear();
+        let cue: SubtitleCue = serde_json::from_value(json!({"startMs":1,"endMs":2,"original":"hello","translated":""})).unwrap();
+        let guard = register_active_batch("stream-no-newline", "Vietnamese", Some("run"), &[cue]);
+        let unsupported = std::sync::Mutex::new(std::collections::HashSet::new());
+        assert_eq!(call_translation_stream(&config, "test", &guard, &unsupported, None).await.unwrap(), "hello");
+        assert!(unsupported.lock().unwrap().is_empty());
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn stream_accepts_unterminated_last_event_with_sse_type() {
+    stream_accepts_unterminated_last_event("text/event-stream").await;
+}
+
+#[tokio::test]
+async fn stream_accepts_wrong_content_type() {
+    stream_accepts_unterminated_last_event("application/json").await;
+}
+
+#[tokio::test]
+async fn stream_sse_loopback_handles_split_utf8_and_requires_end() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let cue: SubtitleCue = serde_json::from_value(json!({"startMs":1,"endMs":2,"original":"hello","translated":""})).unwrap();
+    for (gemini, finished, stream_error) in [(false, true, false), (false, false, false), (true, true, false), (false, false, true)] {
+        let guard = register_active_batch("stream-test", "Vietnamese", Some("run"), &[cue.clone()]);
+        let fragment = "{\"lines\":[{\"i\":0,\"t\":\"Xin chào\"}";
+        let event = if gemini {
+            json!({"candidates":[{"content":{"parts":[{"text":fragment}]}}]})
+        } else {
+            json!({"choices":[{"delta":{"content":fragment},"finish_reason":null}]})
+        };
+        let ending = if stream_error {
+            format!("data: {}\n\n", json!({"error":{"code":503,"message":"unavailable"}}))
+        } else if finished {
+            if gemini { format!("data: {}\n\n", json!({"candidates":[{"finishReason":"STOP"}]})) }
+            else { "data: [DONE]\n\n".to_string() }
+        } else { String::new() };
+        let body = format!("data: {event}\n\n{ending}");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+            for byte in body.bytes() { socket.write_all(&[byte]).await.unwrap(); }
+        });
+        let response = reqwest::get(format!("http://{address}/")).await.unwrap();
+        let result = read_translation_sse(response, Vec::new(), gemini, &guard).await;
+        assert_eq!(result.is_ok(), finished);
+        if stream_error { assert!(result.unwrap_err().contains("HTTP 503")); }
+        assert_eq!(ACTIVE_TRANSLATE_BATCHES.lock().unwrap().get(&guard.key).unwrap().provisional.get(&0).map(String::as_str), Some("Xin chào"));
+        server.await.unwrap();
+        drop(guard);
+        assert!(!ACTIVE_TRANSLATE_BATCHES.lock().unwrap().contains_key(&active_batch_key("stream-test", "Vietnamese")));
+    }
+}
+
+#[tokio::test]
+async fn stream_refusal_falls_back_once_per_run() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut streams = Vec::new();
+        let mut temperatures = Vec::new();
+        for index in 0..10 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut buffer = [0; 4096];
+                let count = socket.read(&mut buffer).await.unwrap();
+                if count == 0 { break; }
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]);
+                    let length = headers.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").and_then(|value| value.trim().parse::<usize>().ok())).unwrap_or(0);
+                    if request.len() >= end + 4 + length { break; }
+                }
+            }
+            let text = String::from_utf8(request).unwrap();
+            let streamed = text.contains("\"stream\":true");
+            streams.push(streamed);
+            temperatures.push(text.contains("\"temperature\""));
+            let (status, content_type, body) = match index {
+                0 => ("400 Bad Request", "application/json", r#"{"error":{"message":"stream unsupported"}}"#),
+                5 => ("400 Bad Request", "application/json", r#"{"error":{"message":"temperature unsupported"}}"#),
+                7 => ("429 Too Many Requests", "application/json", r#"{"error":{"message":"rate limit"}}"#),
+                8 => ("503 Service Unavailable", "application/json", r#"{"error":{"message":"busy"}}"#),
+                9 => ("200 OK", "text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"complete\"}}]}\n\ndata: [DONE]\n\n"),
+                _ => ("200 OK", "application/json", r#"{"choices":[{"message":{"content":"complete"}}]}"#),
+            };
+            socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+        (streams, temperatures)
+    });
+    let mut config = AppConfig::default();
+    config.ai_provider = "openai".into();
+    config.ai_profiles.clear();
+    config.ai_base_url = format!("http://{address}");
+    config.ai_api_key.clear();
+    let cue: SubtitleCue = serde_json::from_value(json!({"startMs":1,"endMs":2,"original":"hello","translated":""})).unwrap();
+    let guard = register_active_batch("stream-fallback-test", "Vietnamese", Some("run"), &[cue]);
+    let unsupported = std::sync::Mutex::new(std::collections::HashSet::new());
+    assert_eq!(call_translation_stream(&config, "test", &guard, &unsupported, None).await.unwrap(), "complete");
+    assert_eq!(call_translation_stream(&config, "test", &guard, &unsupported, None).await.unwrap(), "complete");
+    config.ai_model = "second-model".into();
+    assert_eq!(call_translation_stream(&config, "test", &guard, &unsupported, None).await.unwrap(), "complete");
+    assert_eq!(call_translation_stream(&config, "test", &guard, &unsupported, None).await.unwrap(), "complete");
+    config.ai_model = "temperature-model".into();
+    assert_eq!(call_translation_stream(&config, "test", &guard, &unsupported, None).await.unwrap(), "complete");
+    config.ai_model = "retry-model".into();
+    assert_eq!(call_translation_stream(&config, "test", &guard, &unsupported, None).await.unwrap(), "complete");
+    let (streams, temperatures) = server.await.unwrap();
+    assert_eq!(streams, vec![true, false, false, true, false, true, true, true, true, true]);
+    assert!(temperatures[5] && !temperatures[6]);
+}
+
+#[tokio::test]
+async fn stream_publishes_before_completion() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let cue: SubtitleCue = serde_json::from_value(json!({"startMs":1,"endMs":2,"original":"hello","translated":""})).unwrap();
+    let guard = std::sync::Arc::new(register_active_batch("stream-progress-test", "Vietnamese", Some("run"), &[cue]));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let first = format!("data: {}\n\n", json!({"choices":[{"delta":{"content":"{\"lines\":[{\"i\":0,\"t\":\"Xin chào\"}"}}]}));
+    let last = format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":{"content":"]}"}}]}));
+    let length = first.len() + last.len();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        let _ = socket.read(&mut request).await.unwrap();
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\n\r\n{first}").as_bytes()).await.unwrap();
+        wait.await.unwrap();
+        socket.write_all(last.as_bytes()).await.unwrap();
+    });
+    let response = reqwest::get(format!("http://{address}/")).await.unwrap();
+    let reader_guard = guard.clone();
+    let reader = tokio::spawn(async move { read_translation_sse(response, Vec::new(), false, &reader_guard).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if ACTIVE_TRANSLATE_BATCHES.lock().unwrap().get(&guard.key).unwrap().provisional.get(&0).is_some() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    assert!(!reader.is_finished());
+    release.send(()).unwrap();
+    assert_eq!(reader.await.unwrap().unwrap(), "{\"lines\":[{\"i\":0,\"t\":\"Xin chào\"}]}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn gemini_stream_retries_without_thinking() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut thinking = Vec::new();
+        for index in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut buffer = [0; 4096];
+                let count = socket.read(&mut buffer).await.unwrap();
+                if count == 0 { break; }
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]);
+                    let length = headers.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").and_then(|value| value.trim().parse::<usize>().ok())).unwrap_or(0);
+                    if request.len() >= end + 4 + length { break; }
+                }
+            }
+            thinking.push(String::from_utf8(request).unwrap().contains("thinkingConfig"));
+            let (status, content_type, body) = if index == 0 {
+                ("400 Bad Request", "application/json", r#"{"error":{"message":"thinking unsupported"}}"#)
+            } else {
+                ("200 OK", "text/event-stream", "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"complete\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+            };
+            socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+        thinking
+    });
+    let mut config = AppConfig::default();
+    config.ai_provider = "gemini".into();
+    config.ai_profiles.clear();
+    config.ai_api_key = "fake-key".into();
+    config.gemini_thinking_budget = 128;
+    let cue: SubtitleCue = serde_json::from_value(json!({"startMs":1,"endMs":2,"original":"hello","translated":""})).unwrap();
+    let guard = register_active_batch("gemini-thinking-test", "Vietnamese", Some("run"), &[cue]);
+    let unsupported = std::sync::Mutex::new(std::collections::HashSet::new());
+    assert_eq!(call_translation_stream(&config, "test", &guard, &unsupported, Some(&format!("http://{address}/"))).await.unwrap(), "complete");
+    assert_eq!(server.await.unwrap(), vec![true, false]);
+}
+
 fn active_ai_creds(config: &AppConfig) -> (String, String, String) {
     let prof = config.ai_profiles.get(&config.ai_provider);
     let base_url = prof
@@ -6179,6 +6680,7 @@ where
             Some(title),
             &mut memory,
             None,
+            &_batch_guard,
         )
         .await?;
         for cue in chunk.iter_mut() {
@@ -7170,6 +7672,8 @@ pub struct TranslationDetailRequest {
     pub raw_cursor: Option<String>,
     #[serde(default)]
     pub bundle_cursor: Option<String>,
+    #[serde(default)]
+    pub provisional_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -7191,6 +7695,10 @@ struct ActiveTranslateBatch {
     seq: u64,
     run_id: Option<String>,
     cues: Vec<(u64, String)>,
+    provisional: BTreeMap<usize, String>,
+    provisional_version: u64,
+    playhead_at_start: Option<u64>,
+    invalidated: bool,
 }
 
 static ACTIVE_BATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -7208,6 +7716,21 @@ fn active_batch_key(video_id: &str, target_lang: &str) -> String {
 struct ActiveBatchGuard {
     key: String,
     seq: u64,
+    video_id: String,
+}
+
+impl ActiveBatchGuard {
+    fn update(&self, lines: Vec<(usize, String)>) {
+        let mut batches = ACTIVE_TRANSLATE_BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(batch) = batches.get_mut(&self.key).filter(|batch| batch.seq == self.seq) {
+            let moved = batch.invalidated || batch.playhead_at_start.is_some_and(|start| seek_requires_replan(start, get_playhead(&self.video_id)));
+            let next: BTreeMap<_, _> = lines.into_iter().filter(|(index, _)| !moved && *index < batch.cues.len()).collect();
+            if batch.provisional != next {
+                batch.provisional = next;
+                batch.provisional_version += 1;
+            }
+        }
+    }
 }
 
 impl Drop for ActiveBatchGuard {
@@ -7242,9 +7765,13 @@ fn register_active_batch(
             seq,
             run_id: run_id.map(str::to_owned),
             cues,
+            provisional: BTreeMap::new(),
+            provisional_version: 0,
+            playhead_at_start: get_playhead(video_id),
+            invalidated: false,
         },
     );
-    ActiveBatchGuard { key, seq }
+    ActiveBatchGuard { key, seq, video_id: video_id.to_string() }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -7310,6 +7837,17 @@ pub struct TranslationDetailResponse {
     pub meta: TranslationDetailMeta,
     pub cues: Vec<JobCueRow>,
     pub signs: Vec<JobSignRow>,
+    pub provisional_cursor: String,
+    pub provisional_only: bool,
+    pub provisional: Vec<ProvisionalCue>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionalCue {
+    pub start_ms: u64,
+    pub original: String,
+    pub translated: String,
 }
 
 fn stat_cursor(path: &Path) -> Option<String> {
@@ -7476,6 +8014,9 @@ pub fn read_translation_detail_snapshot(
             meta: base_meta,
             cues: Vec::new(),
             signs: Vec::new(),
+            provisional_cursor: "none".into(),
+            provisional_only: false,
+            provisional: Vec::new(),
         });
     };
 
@@ -7493,7 +8034,8 @@ pub fn read_translation_detail_snapshot(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
-            .filter(|b| run_id_matches(b.run_id.as_deref(), ctx))
+            .filter(|b| !b.invalidated && run_id_matches(b.run_id.as_deref(), ctx)
+                && !b.playhead_at_start.is_some_and(|start| seek_requires_replan(start, get_playhead(video_id))))
             .cloned()
     };
 
@@ -7505,6 +8047,10 @@ pub fn read_translation_detail_snapshot(
         None => (None, None),
     };
     let expected_batch_seq = active_batch.as_ref().map(|b| b.seq);
+    let provisional_cursor = active_batch.as_ref().map(|batch| format!("{}:{}", batch.seq, batch.provisional_version)).unwrap_or_else(|| "none".into());
+    let provisional: Vec<ProvisionalCue> = active_batch.as_ref().map(|batch| batch.provisional.iter().filter_map(|(index, translated)| {
+        batch.cues.get(*index).map(|(start_ms, original)| ProvisionalCue { start_ms: *start_ms, original: original.clone(), translated: translated.clone() })
+    }).collect()).unwrap_or_default();
 
     let raw_match = cursor_matches_stat(req.raw_cursor.as_deref(), raw_stat.as_deref(), true);
     let bundle_match = req_batch_seq == expected_batch_seq
@@ -7516,7 +8062,7 @@ pub fn read_translation_detail_snapshot(
 
     if raw_match && bundle_match {
         return Ok(TranslationDetailResponse {
-            unchanged: true,
+            unchanged: req.provisional_cursor.as_deref().is_none_or(|cursor| cursor == provisional_cursor),
             raw_cursor: req.raw_cursor.clone().unwrap_or_else(|| "none".to_string()),
             bundle_cursor: req
                 .bundle_cursor
@@ -7525,6 +8071,9 @@ pub fn read_translation_detail_snapshot(
             meta: base_meta,
             cues: Vec::new(),
             signs: Vec::new(),
+            provisional_cursor,
+            provisional_only: true,
+            provisional,
         });
     }
 
@@ -7739,6 +8288,9 @@ pub fn read_translation_detail_snapshot(
         meta,
         cues,
         signs,
+        provisional_cursor,
+        provisional_only: false,
+        provisional,
     })
 }
 
@@ -10074,6 +10626,7 @@ mod version_label_tests {
             &dir,
             &ctx,
             &TranslationDetailRequest {
+                provisional_cursor: None,
                 job_id: "job_test".into(),
                 raw_cursor: None,
                 bundle_cursor: None,
@@ -10094,6 +10647,7 @@ mod version_label_tests {
             &dir,
             &ctx,
             &TranslationDetailRequest {
+                provisional_cursor: None,
                 job_id: "job_test".into(),
                 raw_cursor: Some(first.raw_cursor),
                 bundle_cursor: Some(first.bundle_cursor),
@@ -10154,6 +10708,7 @@ mod version_label_tests {
             &dir,
             &queued_ctx,
             &TranslationDetailRequest {
+                provisional_cursor: None,
                 job_id: "job_test".into(),
                 raw_cursor: None,
                 bundle_cursor: None,
@@ -10172,6 +10727,7 @@ mod version_label_tests {
             &dir,
             &err_ctx,
             &TranslationDetailRequest {
+                provisional_cursor: None,
                 job_id: "job_test".into(),
                 raw_cursor: None,
                 bundle_cursor: None,
@@ -10206,6 +10762,7 @@ mod version_label_tests {
             &dir,
             &queued_ctx,
             &TranslationDetailRequest {
+                provisional_cursor: None,
                 job_id: "job_test".into(),
                 raw_cursor: None,
                 bundle_cursor: None,
@@ -10231,6 +10788,7 @@ mod version_label_tests {
             &dir,
             &retran_ctx,
             &TranslationDetailRequest {
+                provisional_cursor: None,
                 job_id: "job_test".into(),
                 raw_cursor: None,
                 bundle_cursor: None,
@@ -10247,6 +10805,7 @@ mod version_label_tests {
             &dir,
             &retry_ctx,
             &TranslationDetailRequest {
+                provisional_cursor: None,
                 job_id: "job_test".into(),
                 raw_cursor: None,
                 bundle_cursor: None,
@@ -10344,6 +10903,7 @@ mod version_label_tests {
                 &dir,
                 &ctx_a,
                 &TranslationDetailRequest {
+                    provisional_cursor: None,
                     job_id: "job_a".into(),
                     raw_cursor: None,
                     bundle_cursor: None,
@@ -10363,6 +10923,7 @@ mod version_label_tests {
                 &dir,
                 &ctx_a,
                 &TranslationDetailRequest {
+                    provisional_cursor: None,
                     job_id: "job_a".into(),
                     raw_cursor: Some(snap1.raw_cursor.clone()),
                     bundle_cursor: Some(snap1.bundle_cursor.clone()),
@@ -10371,6 +10932,26 @@ mod version_label_tests {
             .unwrap();
             assert!(snap2.unchanged);
 
+            _guard.update(vec![(0, "Xin chào".into())]);
+            let delta = read_translation_detail_snapshot(
+                &dir, &ctx_a,
+                &TranslationDetailRequest {
+                    job_id: "job_a".into(),
+                    raw_cursor: Some(snap1.raw_cursor.clone()),
+                    bundle_cursor: Some(snap1.bundle_cursor.clone()),
+                    provisional_cursor: Some(snap1.provisional_cursor.clone()),
+                },
+            ).unwrap();
+            assert!(!delta.unchanged);
+            assert!(delta.provisional_only && delta.cues.is_empty() && delta.signs.is_empty());
+            assert_eq!(delta.provisional[0].translated, "Xin chào");
+            assert_eq!(delta.provisional[0].start_ms, 3000);
+
+            let replacement = register_active_batch(vid, "Vietnamese", Some("run-a"), &[c2.clone()]);
+            _guard.update(vec![(0, "stale".into())]);
+            assert!(ACTIVE_TRANSLATE_BATCHES.lock().unwrap().get(&replacement.key).unwrap().provisional.is_empty());
+            drop(replacement);
+
             // Terminal status must NOT show translating cues.
             let mut done_ctx = ctx_a.clone();
             done_ctx.status = "done".into();
@@ -10378,6 +10959,7 @@ mod version_label_tests {
                 &dir,
                 &done_ctx,
                 &TranslationDetailRequest {
+                    provisional_cursor: None,
                     job_id: "job_a".into(),
                     raw_cursor: None,
                     bundle_cursor: None,
@@ -10393,6 +10975,7 @@ mod version_label_tests {
             &dir,
             &ctx_a,
             &TranslationDetailRequest {
+                provisional_cursor: None,
                 job_id: "job_a".into(),
                 raw_cursor: None,
                 bundle_cursor: None,

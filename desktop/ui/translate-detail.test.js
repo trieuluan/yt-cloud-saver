@@ -2,6 +2,30 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const TranslateDetail = require('./translate-detail.js');
 
+test('provisional snapshots preserve rows and do not count as final', () => {
+  const st = TranslateDetail.createState();
+  st.open = true;
+  st.activeJobId = 'job';
+  TranslateDetail.applySnapshot(st, { rawCursor: 'r', bundleCursor: 'b', provisionalCursor: '1:0', provisional: [], meta: { jobId: 'job', translatedCueCount: 0 }, cues: [
+    { idx: 1, startMs: 1, original: 'Hello', translated: '', state: 'pending', translating: true },
+    { idx: 2, startMs: 2, original: 'Wait', translated: '', state: 'pending', translating: true },
+  ], signs: [] });
+  const oldCues = st.cues;
+  const delta = { provisionalOnly: true, provisionalCursor: '1:1', provisional: [{ startMs: 1, original: 'Hello', translated: 'Xin chào' }] };
+  assert.equal(TranslateDetail.applySnapshot(st, delta), true);
+  assert.notEqual(st.cues, oldCues);
+  const updatedCues = st.cues;
+  assert.equal(TranslateDetail.applySnapshot(st, delta), false);
+  assert.equal(st.cues, updatedCues);
+  assert.equal(st.cues[0].provisional, 'Xin chào');
+  assert.equal(st.cues[0].state, 'pending');
+  assert.equal(st.meta.translatedCueCount, 0);
+  assert.equal(TranslateDetail.computeFrontierTarget(st.cues).index, 0);
+  assert.equal(st.cues.length, 2);
+  st.cues[1].provisional = 'Đợi đã';
+  assert.equal(TranslateDetail.computeFrontierTarget(st.cues).index, 1);
+});
+
 test('applySnapshot skips unchanged payloads and replaces snapshot when cursor changes', () => {
   const st = TranslateDetail.createState();
   st.open = true;
@@ -393,6 +417,25 @@ test('error jump button cycles failed cues separately, translating cues reveal c
 
   assert.equal(scrollEl.innerHTML.includes('is-just-translated'), false);
   assert.equal(scrollEl.innerHTML.includes('Đang dịch AI · Lô #2991–#2993'), true);
+  let toolbarWrites = 0;
+  let toolbarHtml = toolbarEl.innerHTML;
+  Object.defineProperty(toolbarEl, 'innerHTML', { get: () => toolbarHtml, set: (value) => { toolbarWrites += 1; toolbarHtml = value; } });
+  const delta = { provisionalOnly: true, provisionalCursor: '1:1', provisional: [{ startMs: cues[2990].startMs, original: cues[2990].original, translated: 'Bản tạm' }] };
+  const previousCues = ctrl.state.cues;
+  ctrl.applySnapshot(delta);
+  assert.notEqual(ctrl.state.cues, previousCues);
+  assert.equal(toolbarWrites, 0);
+  assert.match(scrollEl.innerHTML, /animate-reveal/);
+  ctrl.renderAll();
+  assert.match(scrollEl.innerHTML, /animate-reveal/);
+  const previousToken = ctrl.beginPoll();
+  ctrl.openJob({ id: 'other', kind: 'translate', status: 'downloading' }, { focusClose: false });
+  const nextToken = ctrl.beginPoll();
+  ctrl.finishPoll(previousToken, null, false);
+  assert.equal(ctrl.state.pollInFlight, true);
+  ctrl.finishPoll(nextToken, null, false);
+  ctrl.openJob({ id: 'job_3k', kind: 'translate', status: 'downloading', title: '3k Video' }, { focusClose: false });
+  ctrl.applySnapshot({ rawCursor: '1:1', bundleCursor: '1:2@b1', meta: { jobId: 'job_3k', rawCueCount: 3000, translatedCueCount: 2988, translatingCueCount: 3, activeBatchStartIdx: 2991, activeBatchEndIdx: 2993, failedCueCount: 2 }, cues, signs: [] });
   assert.equal(toolbarEl.innerHTML.includes('2 lỗi · Tới #19'), true);
   const renderedRows = (scrollEl.innerHTML.match(/class="cue-row /g) || []).length;
   assert.ok(renderedRows > 0 && renderedRows <= 30, `expected bounded DOM rows (<=30), got ${renderedRows}`);
@@ -432,6 +475,37 @@ test('error jump button cycles failed cues separately, translating cues reveal c
   assert.equal(scrollEl.innerHTML.includes('Vừa dịch'), true);
   assert.equal(scrollEl.innerHTML.includes('animate-reveal'), true);
 });
+
+test('provisional animation survives repeated renders without restarting', () => {
+  const { ctrl, scrollEl } = createProvisionalTestController();
+  ctrl.applySnapshot({ provisionalOnly: true, provisionalCursor: '1:1', provisional: [{ startMs: 1, original: 'Hello', translated: 'Xin chào' }] });
+  assert.match(scrollEl.innerHTML, /animate-reveal/);
+  ctrl.renderAll();
+  assert.match(scrollEl.innerHTML, /animate-reveal/);
+});
+
+test('provisional updates do not replace search toolbar', () => {
+  const { ctrl, toolbarEl } = createProvisionalTestController();
+  let writes = 0;
+  let html = toolbarEl.innerHTML;
+  Object.defineProperty(toolbarEl, 'innerHTML', { get: () => html, set: (value) => { writes += 1; html = value; } });
+  ctrl.applySnapshot({ provisionalOnly: true, provisionalCursor: '1:1', provisional: [{ startMs: 1, original: 'Hello', translated: 'Xin chào' }] });
+  assert.equal(writes, 0);
+});
+
+function createProvisionalTestController() {
+  const makeEl = () => ({
+    innerHTML: '', scrollTop: 0, clientHeight: 420,
+    classList: { add() {}, remove() {}, contains() { return false; } },
+    addEventListener() {}, querySelectorAll() { return []; }, querySelector() { return null; },
+  });
+  const panelEl = makeEl(), scrimEl = makeEl(), headEl = makeEl(), tabsBarEl = makeEl();
+  const toolbarEl = makeEl(), colHeadEl = makeEl(), scrollEl = makeEl(), jumpBtnEl = makeEl(), footEl = makeEl();
+  const ctrl = TranslateDetail.createController({ panelEl, scrimEl, headEl, tabsBarEl, toolbarEl, colHeadEl, scrollEl, jumpBtnEl, footEl });
+  ctrl.openJob({ id: 'animation', kind: 'translate', status: 'downloading' }, { focusClose: false });
+  ctrl.applySnapshot({ rawCursor: 'r', bundleCursor: 'b', meta: { jobId: 'animation', rawCueCount: 1, translatedCueCount: 0 }, cues: [{ idx: 1, startMs: 1, endMs: 2, original: 'Hello', translated: '', state: 'pending', translating: true }], signs: [] });
+  return { ctrl, toolbarEl, scrollEl };
+}
 
 test('dashboard updates do not rebuild an unchanged cue table', () => {
   const makeEl = () => ({
@@ -635,3 +709,51 @@ for (const autoScroll of [true, false]) {
     });
   }
 }
+
+test('provisional updates preserve the manual scroll anchor', () => {
+  const makeEl = () => ({
+    innerHTML: '', scrollTop: 0, clientHeight: 393,
+    classList: { add() {}, remove() {} }, listeners: {},
+    addEventListener(event, handler) { this.listeners[event] = handler; },
+    querySelectorAll() { return []; }, querySelector() { return null; },
+  });
+  const scrollEl = makeEl();
+  let html = '', rows = [];
+  scrollEl.firstElementChild = { style: {} };
+  scrollEl.lastElementChild = { style: {} };
+  Object.defineProperty(scrollEl, 'innerHTML', {
+    get() { return html; },
+    set(value) {
+      html = value;
+      scrollEl.firstElementChild.style.height = `${value.match(/^<div style="height:([\d.]+)px"/)?.[1] || 0}px`;
+      rows = [...value.matchAll(/<div class="cue-row [^"]*" data-cue-idx="(\d+)">([\s\S]*?)(?=<div class="cue-row |<div style="height:[\d.]+px"><\/div>$)/g)].map((match) => ({
+        idx: Number(match[1]), offsetHeight: match[2].includes('provisional-tag') ? 120 : 70,
+      }));
+    },
+  });
+  scrollEl.querySelectorAll = (selector) => selector === '.cue-row' ? rows : [];
+  const controller = TranslateDetail.createController({ panelEl: makeEl(), headEl: makeEl(), tabsBarEl: makeEl(), toolbarEl: makeEl(), colHeadEl: makeEl(), scrollEl, jumpBtnEl: makeEl(), footEl: makeEl() });
+  const cues = Array.from({ length: 100 }, (_, index) => ({ idx: index + 1, startMs: index * 3000, original: `Cue ${index + 1}`, state: 'pending', translating: true }));
+  controller.openJob({ id: 'provisional-anchor', kind: 'translate', status: 'downloading' }, { focusClose: false });
+  controller.applySnapshot({ meta: { jobId: 'provisional-anchor' }, cues, signs: [] });
+  controller.state.autoScroll = false;
+  scrollEl.scrollTop = 1400;
+  scrollEl.listeners.scroll();
+  const visible = () => {
+    let top = parseFloat(scrollEl.firstElementChild.style.height) - scrollEl.scrollTop;
+    for (const row of rows) {
+      if (top + row.offsetHeight > 0) return { idx: row.idx, offset: top };
+      top += row.offsetHeight;
+    }
+    assert.fail('viewport has no rendered row');
+  };
+  const before = visible();
+  const selected = cues.slice(before.idx - 1, before.idx + 3);
+  controller.applySnapshot({ provisionalOnly: true, provisionalCursor: '1:1', provisional: selected.slice(0, 1).map((cue) => ({ ...cue, translated: 'Bản tạm' })) });
+  controller.applySnapshot({ provisionalOnly: true, provisionalCursor: '1:4', provisional: selected.map((cue) => ({ ...cue, translated: 'Bản tạm' })) });
+  const after = visible();
+  assert.equal(after.idx, before.idx);
+  assert.ok(Math.abs(after.offset - before.offset) <= 2, JSON.stringify({ before, after }));
+  assert.equal((html.match(/provisional-tag/g) || []).length, 4);
+  controller.close({ restoreFocus: false });
+});

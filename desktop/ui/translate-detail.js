@@ -23,9 +23,12 @@ const TranslateDetail = (() => {
 
   const computeFrontierTarget = (items = []) => {
     if (!Array.isArray(items) || !items.length) return { mode: 'bottom', index: 0 };
-    const trIdx = items.findIndex((c) => Boolean(c?.translating));
+    const trIdx = items.findIndex((c) => Boolean(c?.translating) && !c?.provisional);
     if (trIdx >= 0) {
       return { mode: 'translating', index: Math.max(0, trIdx - 1) };
+    }
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      if (items[index]?.translating) return { mode: 'translating', index };
     }
     let lastDone = -1;
     for (let i = items.length - 1; i >= 0; i -= 1) {
@@ -94,6 +97,9 @@ const TranslateDetail = (() => {
     matchedSub: null,
     rawCursor: null,
     bundleCursor: null,
+    provisionalCursor: null,
+    provisional: new Map(),
+    animatedProvisional: new Map(),
     meta: null,
     cues: [],
     signs: [],
@@ -124,6 +130,22 @@ const TranslateDetail = (() => {
     if (resp.unchanged) {
       return false;
     }
+    const previousProvisional = st.provisional || new Map();
+    if (Array.isArray(resp.provisional)) {
+      st.provisional = new Map(resp.provisional.map((cue) => [cueIdentityKey(cue), cue.translated]));
+      st.provisionalCursor = resp.provisionalCursor || 'none';
+    }
+    if (resp.provisionalOnly) {
+      let changed = false;
+      const cues = st.cues.map((cue) => {
+        const provisional = st.provisional.get(cueIdentityKey(cue)) || '';
+        if (cue.provisional === provisional) return cue;
+        changed = true;
+        return { ...cue, provisional };
+      });
+      if (changed) st.cues = cues;
+      return changed;
+    }
     const prevRawCount = st.cues.length;
     const prevTrCount = st.meta?.translatedCueCount
       ?? st.cues.filter((c) => c.state === 'final' || c.state === 'passthrough').length;
@@ -138,6 +160,7 @@ const TranslateDetail = (() => {
     st.bundleCursor = resp.bundleCursor || 'none';
     st.meta = resp.meta || st.meta;
     st.cues = Array.isArray(resp.cues) ? resp.cues : [];
+    for (const cue of st.cues) cue.provisional = st.provisional.get(cueIdentityKey(cue)) || '';
     st.signs = Array.isArray(resp.signs) ? resp.signs : [];
 
     const nowMs = Date.now();
@@ -149,7 +172,7 @@ const TranslateDetail = (() => {
         for (const c of st.cues) {
           if (c.state === 'final' || c.state === 'passthrough') {
             const prev = prevStates.get(cueIdentityKey(c));
-            if (prev === 'pending' || prev === undefined && prevRawCount > 0) {
+            if ((prev === 'pending' || prev === undefined && prevRawCount > 0) && previousProvisional.get(cueIdentityKey(c)) !== c.translated) {
               st.justTranslatedUntil.set(cueIdentityKey(c), nowMs + 1400);
             }
           }
@@ -620,6 +643,7 @@ const TranslateDetail = (() => {
       const batchStart = state.meta?.activeBatchStartIdx;
       const batchEnd = state.meta?.activeBatchEndIdx;
 
+      let revealOrder = 0;
       const rowsHtml = v.items.slice(first, last).map((c) => {
         const isDone = c.state === 'final' || c.state === 'passthrough';
         const isFailed = c.state === 'failed';
@@ -643,10 +667,18 @@ const TranslateDetail = (() => {
         } else if (isFailed) {
           bodyCell = `<span class="cue-failed-tag">${ICONS.alert}<span>Lỗi dịch · tạm giữ chữ gốc</span></span><div class="cue-failed-hint">Bấm Thử lại Dịch ở trên để dịch bù</div>`;
         } else if (isTranslating) {
-          const rangeText = c.idx === batchStart && batchEnd && batchEnd >= batchStart
-            ? (batchStart === batchEnd ? ` · Lô #${batchStart}` : ` · Lô #${batchStart}–#${batchEnd}`)
-            : '';
-          bodyCell = `<div class="cue-translating-line"><span class="translating-pill"><span class="live-pulse-dot"></span>Đang dịch AI${escapeHtml(rangeText)}</span><span class="shimmer-bar${c.idx % 2 === 0 ? ' short' : ''}"></span></div>`;
+          if (c.provisional) {
+            const key = cueIdentityKey(c);
+            if (!state.animatedProvisional.has(key)) state.animatedProvisional.set(key, nowMs + Math.min(revealOrder++ * 25, 500));
+            const elapsed = nowMs - state.animatedProvisional.get(key);
+            const reveal = elapsed < 360;
+            bodyCell = `<div class="cue-vi-row"><span class="just-tag provisional-tag">Tạm dịch</span><div class="cue-vi${reveal ? ' animate-reveal' : ''}"${reveal ? ` style="animation-delay:${-elapsed}ms"` : ''}>${escapeHtml(c.provisional)}</div></div>`;
+          } else {
+            const rangeText = c.idx === batchStart && batchEnd && batchEnd >= batchStart
+              ? (batchStart === batchEnd ? ` · Lô #${batchStart}` : ` · Lô #${batchStart}–#${batchEnd}`)
+              : '';
+            bodyCell = `<div class="cue-translating-line"><span class="translating-pill"><span class="live-pulse-dot"></span>Đang dịch AI${escapeHtml(rangeText)}</span><span class="shimmer-bar${c.idx % 2 === 0 ? ' short' : ''}"></span></div>`;
+          }
         } else {
           bodyCell = '<span class="cue-pending-pill">Chờ tới lượt</span>';
         }
@@ -746,11 +778,14 @@ const TranslateDetail = (() => {
         return;
       }
       virtualView.skipDeltaOnce = true;
-      scrollEl.scrollTop = virtualView.offsets[target.index] || 0;
+      const inset = state.provisional.size ? (scrollEl.clientHeight || 420) * 0.6 : 0;
+      const index = inset && target.mode === 'translating' && virtualView.items[target.index]?.provisional
+        ? Math.min(target.index + 1, virtualView.items.length - 1) : target.index;
+      scrollEl.scrollTop = Math.max(0, (virtualView.offsets[index] || 0) - inset);
       renderVirtualWindow(true);
       if (virtualView.calibrated) {
         virtualView.skipDeltaOnce = true;
-        scrollEl.scrollTop = virtualView.offsets[target.index] || 0;
+        scrollEl.scrollTop = Math.max(0, (virtualView.offsets[index] || 0) - inset);
         renderVirtualWindow(true);
       }
     };
@@ -1077,6 +1112,9 @@ const TranslateDetail = (() => {
         tableSignature = null;
         state.rawCursor = null;
         state.bundleCursor = null;
+        state.provisionalCursor = null;
+        state.provisional = new Map();
+        state.animatedProvisional = new Map();
         state.meta = null;
         state.cues = [];
         state.signs = [];
@@ -1096,6 +1134,7 @@ const TranslateDetail = (() => {
         // Re-opened via retry/rerun on the same job id: resume polling.
         state.finalSyncDone = false;
         state.pendingFinalSync = false;
+        state.pollInFlight = false;
         state.syncEpoch += 1;
       } else if (nextTerminal && !prevTerminal) {
         state.finalSyncDone = false;
@@ -1125,6 +1164,7 @@ const TranslateDetail = (() => {
           // Retry / re-run reusing the same job id: resume normal polling.
           state.finalSyncDone = false;
           state.pendingFinalSync = false;
+          state.pollInFlight = false;
           state.syncEpoch += 1;
         }
         const targetLang = found.configSnapshot?.targetLang || found.quality || '';
@@ -1288,21 +1328,23 @@ const TranslateDetail = (() => {
         jobId: state.activeJobId,
         rawCursor: state.rawCursor,
         bundleCursor: state.bundleCursor,
+        provisionalCursor: state.provisionalCursor,
         wasTerminal: isTerminalStatus(state.jobSnapshot?.status),
         epoch: state.syncEpoch,
       };
     };
 
     const finishPoll = (token, resp, ok = true) => {
-      state.pollInFlight = false;
       if (!token || !state.open || state.activeJobId !== token.jobId || state.syncEpoch !== token.epoch) {
         return { followUp: false, changed: false };
       }
+      state.pollInFlight = false;
       let changed = false;
       if (ok && resp) {
         changed = applySnapshot(state, resp);
         if (changed) {
-          renderAll(!state.autoScroll);
+          if (resp.provisionalOnly) renderTable(buildViewModel(state), !state.autoScroll);
+          else renderAll(!state.autoScroll);
           scheduleTranslatedExpiry();
         }
         if (token.wasTerminal) {
@@ -1322,7 +1364,8 @@ const TranslateDetail = (() => {
       applySnapshot: (resp) => {
         const changed = applySnapshot(state, resp);
         if (changed) {
-          renderAll(!state.autoScroll);
+          if (resp.provisionalOnly) renderTable(buildViewModel(state), !state.autoScroll);
+          else renderAll(!state.autoScroll);
           scheduleTranslatedExpiry();
         }
         return changed;

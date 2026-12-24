@@ -4563,7 +4563,7 @@ const detailCtrl = typeof TranslateDetail !== 'undefined'
   : null;
 
 async function pollDetailSnapshot() {
-  if (!detailCtrl) return;
+  if (!detailCtrl || document.hidden) return;
   const token = detailCtrl.beginPoll();
   if (!token) return;
   let resp = null;
@@ -4574,6 +4574,7 @@ async function pollDetailSnapshot() {
         jobId: token.jobId,
         rawCursor: token.rawCursor,
         bundleCursor: token.bundleCursor,
+        provisionalCursor: token.provisionalCursor,
       },
     });
     ok = true;
@@ -4630,6 +4631,11 @@ setInterval(refreshLibraryMeta, 4000);
 
 loadState();
 setInterval(loadState, 2000);
+setInterval(() => {
+  if (!document.hidden && detailCtrl?.state.open && detailCtrl.state.cues.some((cue) => cue.translating)) {
+    void pollDetailSnapshot();
+  }
+}, 450);
 
 const themeButtons = document.querySelectorAll('[data-theme-preset]');
 function selectThemePreset(theme) {
