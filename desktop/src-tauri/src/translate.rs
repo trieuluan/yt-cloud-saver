@@ -1362,6 +1362,8 @@ struct RawCuesCache {
     total_duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    segment_hints: BTreeMap<usize, Vec<String>>,
     cues: Vec<SubtitleCue>,
 }
 
@@ -1398,6 +1400,28 @@ fn save_raw_cache_full(
     total_duration_ms: Option<u64>,
     run_id: Option<&str>,
 ) -> Result<(), String> {
+    save_raw_cache_full_with_hints(data_dir, video_id, source, ocr_engine, hardsub_box, signs, cues,
+        partial, completed_chunks, total_chunks, media_fingerprint, scanned_ms, total_duration_ms, run_id, &BTreeMap::new())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_raw_cache_full_with_hints(
+    data_dir: &Path,
+    video_id: &str,
+    source: &str,
+    ocr_engine: Option<String>,
+    hardsub_box: Option<crate::ocr::HardsubBox>,
+    signs: &[crate::ocr::SignCue],
+    cues: &[SubtitleCue],
+    partial: bool,
+    completed_chunks: usize,
+    total_chunks: usize,
+    media_fingerprint: Option<&str>,
+    scanned_ms: Option<u64>,
+    total_duration_ms: Option<u64>,
+    run_id: Option<&str>,
+    segment_hints: &BTreeMap<usize, Vec<String>>,
+) -> Result<(), String> {
     let _guard = RAW_CACHE_LOCK.lock().map_err(|e| e.to_string())?;
     let path = raw_cache_path(data_dir, video_id);
     if let Some(parent) = path.parent() {
@@ -1416,6 +1440,7 @@ fn save_raw_cache_full(
         scanned_ms,
         total_duration_ms,
         run_id: run_id.map(str::to_owned),
+        segment_hints: segment_hints.clone(),
         cues: cues.to_vec(),
     };
     let json = serde_json::to_vec_pretty(&cache).map_err(|e| e.to_string())?;
@@ -3725,6 +3750,12 @@ fn split_pending_cues_from_checkpoint(
 ) -> (Vec<SubtitleCue>, Vec<SubtitleCue>) {
     let mut done: Vec<_> = translated_cues.iter().filter(|cue| cue.user_edited || matches!(cue.state, CueState::Final | CueState::Passthrough)).cloned().collect();
     dedupe_checkpoint_cues(&mut done);
+    for translated in &mut done {
+        if let Some(raw) = raw_cues.iter().find(|raw| raw.start_ms == translated.start_ms
+            && crate::ocr::pipeline::char_similarity(&raw.original, &translated.original) >= 0.80) {
+            translated.end_ms = translated.end_ms.max(raw.end_ms);
+        }
+    }
     let mut remaining = Vec::new();
     for raw in raw_cues {
         let raw_norm = normalize_checkpoint_text(&raw.original);
@@ -3741,6 +3772,27 @@ fn split_pending_cues_from_checkpoint(
     }
     remaining.sort_by_key(|cue| cue.start_ms);
     (done, remaining)
+}
+
+fn pending_ocr_signs(raw: &[crate::ocr::SignCue], done: &[crate::ocr::SignCue]) -> Vec<crate::ocr::SignCue> {
+    raw.iter().filter(|sign| !done.iter().any(|translated| {
+        (!translated.translated.trim().is_empty() || translated.review_status != crate::ocr::SignReviewStatus::Approved)
+            && normalize_checkpoint_text(&sign.original) == normalize_checkpoint_text(&translated.original)
+            && sign.start_ms <= translated.end_ms.saturating_add(1200)
+            && translated.start_ms <= sign.end_ms.saturating_add(1200)
+            && (sign.x_pct - translated.x_pct).abs() <= 14.0 && (sign.y_pct - translated.y_pct).abs() <= 16.0
+    })).cloned().collect()
+}
+
+fn next_ocr_pair<T>(work: &mut std::collections::VecDeque<T>, next_scan: &mut usize, total: usize) -> Option<(Option<T>, Option<usize>)> {
+    if *next_scan >= total && work.is_empty() { return None; }
+    let scan = (*next_scan < total && work.len() <= 1).then_some(*next_scan);
+    if scan.is_some() { *next_scan += 1; }
+    Some((work.pop_front(), scan))
+}
+
+async fn join_ocr_pair<S: std::future::Future, T: std::future::Future>(scan: S, translate: T) -> (S::Output, T::Output) {
+    tokio::join!(scan, translate)
 }
 
 pub fn failed_cue_ranges(cues: &[SubtitleCue]) -> Vec<std::ops::Range<usize>> {
@@ -3797,6 +3849,22 @@ where
             return Err(err);
         }
     };
+
+    run_progressive_ocr_prepared(data_dir, bin_dir, config, ffmpeg, url, video_id, title, tmp_dir,
+        force_ocr, allow_auto_skip_same_lang, local_media_path, active_run_id, translation_failed, on_event, session,
+        #[cfg(test)] None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_progressive_ocr_prepared<F>(
+    data_dir: &Path, bin_dir: &Path, config: &AppConfig, ffmpeg: &Path, url: &str, video_id: &str,
+    title: &str, tmp_dir: &Path, force_ocr: bool, allow_auto_skip_same_lang: bool, local_media_path: Option<&Path>,
+    active_run_id: Option<&str>, translation_failed: &mut bool, on_event: &F, session: crate::ocr::pipeline::OcrVideoSession,
+    #[cfg(test)] test_ops: Option<&ocr_lookahead_tests::FakeOps>,
+) -> Result<Option<ExtractedRawBundle>, String>
+where F: Fn(TranslateEvent),
+{
+    use std::sync::atomic::Ordering;
 
     if session.probe_has_target_hardsub && allow_auto_skip_same_lang && !force_ocr {
         let _ = fs::remove_dir_all(tmp_dir);
@@ -3864,7 +3932,7 @@ where
         .as_ref()
         .map(TranslationMemory::from_bundle)
         .unwrap_or_default();
-    let (mut translated_all, mut pending_raw) = if let Some(ref partial) = existing_partial {
+    let (mut translated_all, pending_raw) = if let Some(ref partial) = existing_partial {
         split_pending_cues_from_checkpoint(&raw_all, &partial.cues)
     } else {
         (Vec::new(), raw_all.clone())
@@ -3873,7 +3941,7 @@ where
         .as_ref()
         .is_some_and(|r| r.source.contains("whisper"));
     let mut translate_error: Option<String> = None;
-    let mut last_progress = 0;
+    let last_progress = if !translated_all.is_empty() { 20 } else if start_seg_idx > 0 && !raw_all.is_empty() { 18 } else { 0 };
     let title_opt = (!title.trim().is_empty()).then_some(title);
     let safe_title = if title.trim().is_empty() {
         video_id.to_string()
@@ -3901,404 +3969,186 @@ where
             total_duration_ms,
         ));
     }
-    if !pending_raw.is_empty() {
+    let mut raw_signs = signs_all.clone();
+    signs_all = existing_partial.as_ref().map(|bundle| bundle.signs.clone()).unwrap_or_default();
+    let pending_signs = pending_ocr_signs(&raw_signs, &signs_all);
+    signs_all.retain(|sign| !sign.translated.trim().is_empty() || sign.review_status != crate::ocr::SignReviewStatus::Approved);
+    let mut segment_hints = existing_raw.as_ref().map(|raw| raw.segment_hints.clone()).unwrap_or_default();
+    let mut work = std::collections::VecDeque::new();
+    let segment_for = |time_ms: u64| session.segments.iter().rposition(|(start, _)| (*start * 1000.0).round() as u64 <= time_ms).unwrap_or(0);
+    for index in 0..start_seg_idx {
+        let all_segment_cues: Vec<_> = raw_all.iter().filter(|cue| segment_for(cue.start_ms) == index).collect();
+        let cues: Vec<_> = pending_raw.iter().filter(|cue| segment_for(cue.start_ms) == index).cloned().collect();
+        let hints = segment_hints.get(&index).map(|hints| cues.iter().map(|cue| {
+            all_segment_cues.iter().position(|raw| raw.start_ms == cue.start_ms && raw.original == cue.original)
+                .and_then(|position| hints.get(position)).cloned().unwrap_or_default()
+        }).collect::<Vec<String>>());
+        let signs: Vec<_> = pending_signs.iter().filter(|sign| segment_for(sign.start_ms) == index).cloned().collect();
+        if !cues.is_empty() || !signs.is_empty() {
+            work.push_back((index, cues, signs, hints));
+        }
+    }
+    let progress = std::sync::atomic::AtomicU8::new(last_progress);
+    let emit = |mut event: TranslateEvent| {
+        event.progress = event.progress.max(progress.fetch_max(event.progress, Ordering::Relaxed));
+        on_event(event);
+    };
+    let mut next_scan = start_seg_idx;
+    while let Some((current, scan_index)) = next_ocr_pair(&mut work, &mut next_scan, session.segments.len()) {
         let src_label = if any_gap_fill { "hardsub-ocr+whisper" } else { "hardsub-ocr" };
-        for batch in pending_raw.chunks_mut(TRANSLATE_BATCH_SIZE) {
-            let prev_context = build_prev_context(&translated_all, &memory);
-            let _batch_guard = register_active_batch(video_id, &config.target_lang, active_run_id, batch);
-            match translate_batch_exact(config, batch, &prev_context, title_opt, &mut memory, None, &_batch_guard).await {
-                Ok(()) => {
+        let scan = async {
+            let Some(seg_idx) = scan_index else { return None; };
+            let (seg_start_sec, seg_len_sec) = session.segments[seg_idx];
+            let scan_pct = 18 + (((seg_idx * 78) / total_segs) as u8).min(78);
+            let mut event = TranslateEvent::stage(scan_pct, "process", "recognizing", "ocr", format!("Scanning Hardsub ({engine_name}) segment {}/{total_segs}...", seg_idx + 1));
+            event.track = Some("ocr");
+            event.track_state = Some("running");
+            emit(event);
+            #[cfg(test)]
+            let scan_result = if let Some(fake) = test_ops {
+                fake.scan(seg_idx).await
+            } else {
+                crate::ocr::pipeline::scan_video_ocr_segment(data_dir, ffmpeg, config, &session, tmp_dir, seg_idx, seg_start_sec, seg_len_sec, scan_pct, &emit).await
+            };
+            #[cfg(not(test))]
+            let scan_result = crate::ocr::pipeline::scan_video_ocr_segment(data_dir, ffmpeg, config, &session, tmp_dir, seg_idx, seg_start_sec, seg_len_sec, scan_pct, &emit).await;
+            let (mut seg_cues, seg_signs) = match scan_result {
+                Ok(result) => result,
+                Err(error) => {
+                    let source = if passthrough_target_hardsub { "hardsub-ocr-target" } else if any_gap_fill { "hardsub-ocr+whisper" } else { "hardsub-ocr" };
+                    let scanned_ms = ((seg_start_sec * 1000.0).round() as u64).min(total_duration_ms.unwrap_or(u64::MAX));
+                    raw_cache_checkpoint(save_raw_cache_full_with_hints(data_dir, video_id, source, Some(engine_name.clone()), hardsub_box.clone(),
+                        &raw_signs, &raw_all, true, seg_idx, total_segs, Some(&fingerprint), Some(scanned_ms), total_duration_ms, active_run_id, &segment_hints));
+                    return Some(Err(error));
+                }
+            };
+            if let (Some(previous), Some(first)) = (raw_all.last_mut(), seg_cues.first()) {
+                if first.start_ms <= previous.end_ms.saturating_add(350)
+                    && crate::ocr::pipeline::char_similarity(&previous.original, &first.original) >= 0.80 {
+                    previous.end_ms = previous.end_ms.max(first.end_ms);
+                    seg_cues.remove(0);
+                }
+            }
+            let (speaker_hints, gap_used) = if let Some(ref audio) = audio_source {
+                postprocess_ocr_segment_audio(data_dir, bin_dir, config, ffmpeg, audio, tmp_dir, seg_idx,
+                    seg_start_sec, seg_len_sec, &mut seg_cues, &mut speaker_tracker, &yamnet_session, &mut gap_failure).await
+            } else { (None, false) };
+            any_gap_fill |= gap_used;
+            if let Some(ref hints) = speaker_hints { segment_hints.insert(seg_idx, hints.clone()); }
+            raw_all.extend(seg_cues.iter().cloned());
+            dedupe_checkpoint_cues(&mut raw_all);
+            raw_signs.extend(seg_signs.iter().cloned());
+            let seg_end_ms = (((seg_start_sec + seg_len_sec) * 1000.0).round() as u64).min(total_duration_ms.unwrap_or(u64::MAX));
+            let source = if passthrough_target_hardsub { "hardsub-ocr-target" } else if any_gap_fill { "hardsub-ocr+whisper" } else { "hardsub-ocr" };
+            raw_cache_checkpoint(save_raw_cache_full_with_hints(data_dir, video_id, source, Some(engine_name.clone()), hardsub_box.clone(),
+                &raw_signs, &raw_all, seg_idx + 1 < total_segs, seg_idx + 1, total_segs, Some(&fingerprint), Some(seg_end_ms), total_duration_ms, active_run_id, &segment_hints));
+            let mut completed = TranslateEvent::milestone(scan_pct, "process", Some("ocr"), "ocr_complete", &raw_all, total_duration_ms);
+            completed.cue_end_ms = Some(seg_end_ms);
+            emit(completed);
+            if seg_idx + 1 == total_segs {
+                emit(TranslateEvent::track_done(scan_pct, "ocr", &raw_all, total_duration_ms));
+            } else {
+                emit(TranslateEvent::track_waiting(scan_pct, "ocr"));
+            }
+            Some(Ok((seg_idx, seg_cues, seg_signs, speaker_hints)))
+        };
+        let translate = async {
+            let Some((seg_idx, mut seg_cues, mut seg_signs, speaker_hints)) = current else {
+                if translate_error.is_none() { emit(TranslateEvent::track_waiting(18, "translate")); }
+                return;
+            };
+            if translate_error.is_some() { return; }
+            let tr_pct = 20 + (((seg_idx * 75) / total_segs) as u8).min(77);
+            let mut event = TranslateEvent::stage(tr_pct, "process", "translating", "translate", format!("Translating OCR segment {}/{total_segs}...", seg_idx + 1));
+            event.track = Some("translate");
+            event.track_state = Some("running");
+            emit(event);
+            if passthrough_target_hardsub {
+                for cue in &mut seg_cues { cue.translated = cue.original.clone(); cue.state = CueState::Passthrough; }
+                translated_all.extend(seg_cues);
+                dedupe_checkpoint_cues(&mut translated_all);
+                signs_all.clear();
+            } else {
+                if !seg_signs.is_empty() {
+                    #[cfg(test)]
+                    let result = if let Some(fake) = test_ops { fake.translate_signs(&mut seg_signs).await } else { translate_signs_and_enrich_glossary(config, &mut seg_signs, title_opt, &mut memory).await };
+                    #[cfg(not(test))]
+                    let result = translate_signs_and_enrich_glossary(config, &mut seg_signs, title_opt, &mut memory).await;
+                    if let Err(error) = result {
+                        emit(TranslateEvent::track_error(tr_pct, "translate", &error, format!("Translation paused on error: {error}")));
+                        translate_error = Some(error);
+                        return;
+                    }
+                    signs_all.extend(seg_signs);
+                    crate::ocr::signs::dedupe_and_merge_signs(&mut signs_all);
+                    let mut bundle = SubtitleBundle {
+                        schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
+                        ocr_review_history: Vec::new(), video_id: video_id.to_string(), title: safe_title.clone(), target_lang: config.target_lang.clone(), source: src_label.to_string(), ocr_engine: Some(engine_name.clone()), hardsub_box, partial: true,
+                        glossary: memory.to_glossary_map(), cast: memory.cast.clone(), speaker_overrides: BTreeMap::new(), scene_note: memory.scene_note.clone(), signs: signs_all.clone(), run_id: active_run_id.map(str::to_owned), cues: translated_all.clone(),
+                    };
+                    cache_checkpoint(data_dir, &mut bundle);
+                }
+                for (batch_index, batch) in seg_cues.chunks_mut(TRANSLATE_BATCH_SIZE).enumerate() {
+                    let context = build_prev_context(&translated_all, &memory);
+                    let hints = speaker_hints.as_deref().map(|all| {
+                        let start = (batch_index * TRANSLATE_BATCH_SIZE).min(all.len());
+                        &all[start..(start + batch.len()).min(all.len())]
+                    });
+                    let guard = register_active_batch(video_id, &config.target_lang, active_run_id, batch);
+                    #[cfg(test)]
+                    let result = if let Some(fake) = test_ops { fake.translate_batch(batch, &context, hints).await } else { translate_batch_exact(config, batch, &context, title_opt, &mut memory, hints, &guard).await };
+                    #[cfg(not(test))]
+                    let result = translate_batch_exact(config, batch, &context, title_opt, &mut memory, hints, &guard).await;
+                    if let Err(error) = result {
+                        emit(TranslateEvent::track_error(tr_pct, "translate", &error, format!("Translation paused on error: {error}")));
+                        translate_error = Some(error);
+                        return;
+                    }
                     for cue in batch.iter_mut() {
-                        if cue.translated.trim().is_empty() {
-                            cue.state = CueState::Failed;
-                            cue.translated = cue.original.clone();
-                        } else { cue.state = CueState::Final; }
+                        if cue.translated.trim().is_empty() { cue.state = CueState::Failed; cue.translated = cue.original.clone(); }
+                        else { cue.state = CueState::Final; }
                         translated_all.push(cue.clone());
                     }
                     dedupe_checkpoint_cues(&mut translated_all);
-                    let mut partial_bundle = SubtitleBundle {
+                    let mut bundle = SubtitleBundle {
                         schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
-                        ocr_review_history: Vec::new(),
-                        video_id: video_id.to_string(),
-                        title: safe_title.clone(),
-                        target_lang: config.target_lang.clone(),
-                        source: src_label.to_string(),
-                        ocr_engine: Some(engine_name.clone()),
-                        hardsub_box,
-                        partial: true,
-                        glossary: memory.to_glossary_map(),
-                        cast: memory.cast.clone(),
-                        speaker_overrides: BTreeMap::new(),
-                        scene_note: memory.scene_note.clone(),
-                        signs: signs_all.clone(),
-                        run_id: active_run_id.map(str::to_owned),
-                        cues: translated_all.clone(),
+                        ocr_review_history: Vec::new(), video_id: video_id.to_string(), title: safe_title.clone(), target_lang: config.target_lang.clone(), source: src_label.to_string(), ocr_engine: Some(engine_name.clone()), hardsub_box, partial: true,
+                        glossary: memory.to_glossary_map(), cast: memory.cast.clone(), speaker_overrides: BTreeMap::new(), scene_note: memory.scene_note.clone(), signs: signs_all.clone(), run_id: active_run_id.map(str::to_owned), cues: translated_all.clone(),
                     };
-                    cache_checkpoint(data_dir, &mut partial_bundle);
-                    on_event(TranslateEvent::milestone(
-                        22,
-                        "process",
-                        Some("translate"),
-                        "translation_complete",
-                        &translated_all,
-                        total_duration_ms,
-                    ));
-                }
-                Err(tr_err) => {
-                    on_event(TranslateEvent::track_error(
-                        22,
-                        "translate",
-                        &tr_err,
-                        format!("Translation paused on error: {tr_err}"),
-                    ));
-                    translate_error = Some(tr_err);
-                    break;
+                    cache_checkpoint(data_dir, &mut bundle);
+                    emit(TranslateEvent::milestone(tr_pct, "process", Some("translate"), "translation_complete", &translated_all, total_duration_ms));
                 }
             }
+            emit(TranslateEvent::track_waiting(tr_pct, "translate"));
+        };
+        let (scanned, ()) = join_ocr_pair(scan, translate).await;
+        for translated in &mut translated_all {
+            if let Some(raw) = raw_all.iter().find(|raw| raw.start_ms == translated.start_ms && crate::ocr::pipeline::char_similarity(&raw.original, &translated.original) >= 0.80) {
+                translated.end_ms = translated.end_ms.max(raw.end_ms);
+            }
+        }
+        let scan_error = match scanned {
+            Some(Ok(segment)) => { work.push_back(segment); None }
+            Some(Err(error)) => Some(error),
+            None => None,
+        };
+        if !translated_all.is_empty() || !signs_all.is_empty() {
+            let source = if passthrough_target_hardsub { "hardsub-ocr-target" } else if any_gap_fill { "hardsub-ocr+whisper" } else { "hardsub-ocr" };
+            let mut bundle = SubtitleBundle {
+                schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
+                ocr_review_history: Vec::new(), video_id: video_id.to_string(), title: safe_title.clone(), target_lang: config.target_lang.clone(), source: source.to_string(), ocr_engine: Some(engine_name.clone()), hardsub_box,
+                partial: scan_error.is_some() || !work.is_empty() || next_scan < session.segments.len() || translate_error.is_some() || gap_failure.is_some(),
+                glossary: memory.to_glossary_map(), cast: memory.cast.clone(), speaker_overrides: BTreeMap::new(), scene_note: memory.scene_note.clone(), signs: signs_all.clone(), run_id: active_run_id.map(str::to_owned), cues: translated_all.clone(),
+            };
+            cache_checkpoint(data_dir, &mut bundle);
+        }
+        if let Some(error) = scan_error {
+            emit(TranslateEvent::track_error(progress.load(Ordering::Relaxed), "ocr", &error, &error));
+            if translate_error.is_none() { emit(TranslateEvent::track_waiting(progress.load(Ordering::Relaxed), "translate")); }
+            return Err(error);
         }
     }
-
-    for (seg_idx, &(seg_start_sec, seg_len_sec)) in session.segments.iter().enumerate().skip(start_seg_idx) {
-        let scan_pct = monotonic_progress(
-            &mut last_progress,
-            18 + (((seg_idx * 78) / total_segs) as u8).min(78),
-        );
-        on_event(TranslateEvent::stage(
-            scan_pct,
-            "process",
-            "recognizing",
-            "ocr",
-            format!(
-                "Scanning Hardsub ({engine_name}) segment {}/{total_segs}...",
-                seg_idx + 1
-            ),
-        ));
-
-        let (mut seg_cues, mut seg_signs) = match crate::ocr::pipeline::scan_video_ocr_segment(
-            data_dir,
-            ffmpeg,
-            config,
-            &session,
-            tmp_dir,
-            seg_idx,
-            seg_start_sec,
-            seg_len_sec,
-            scan_pct,
-            on_event,
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(ocr_err) => {
-                // Single-track error policy (B5c): OCR error puts OCR in error and holds translate in waiting.
-                let src_label = if any_gap_fill {
-                    "hardsub-ocr+whisper"
-                } else {
-                    "hardsub-ocr"
-                };
-                let err_scanned = ((seg_start_sec * 1000.0).round() as u64)
-                    .min(total_duration_ms.unwrap_or(u64::MAX));
-                raw_cache_checkpoint(save_raw_cache_full(
-                    data_dir,
-                    video_id,
-                    src_label,
-                    Some(engine_name.clone()),
-                    hardsub_box.clone(),
-                    &signs_all,
-                    &raw_all,
-                    true,
-                    seg_idx,
-                    total_segs,
-                    Some(&fingerprint),
-                    Some(err_scanned),
-                    total_duration_ms,
-                    active_run_id,
-                ));
-                on_event(TranslateEvent::track_error(
-                    scan_pct, "ocr", &ocr_err, &ocr_err,
-                ));
-                on_event(TranslateEvent::track_waiting(scan_pct, "translate"));
-                return Err(ocr_err);
-            }
-        };
-
-        // Seamlessly merge a subtitle cue that straddles the segment boundary
-        if let (Some(prev_last), Some(first_new)) = (raw_all.last_mut(), seg_cues.first()) {
-            if first_new.start_ms <= prev_last.end_ms + 350
-                && crate::ocr::pipeline::char_similarity(&prev_last.original, &first_new.original)
-                    >= 0.80
-            {
-                prev_last.end_ms = prev_last.end_ms.max(first_new.end_ms);
-                if let Some(tr_last) = translated_all.last_mut() {
-                    if tr_last.start_ms == prev_last.start_ms {
-                        tr_last.end_ms = tr_last.end_ms.max(first_new.end_ms);
-                    }
-                }
-                seg_cues.remove(0);
-            }
-        }
-
-        let latest_cfg = config;
-        let (speaker_hints, seg_gap_used) = if let Some(ref aud_path) = audio_source {
-            postprocess_ocr_segment_audio(
-                data_dir,
-                bin_dir,
-                &latest_cfg,
-                ffmpeg,
-                aud_path,
-                tmp_dir,
-                seg_idx,
-                seg_start_sec,
-                seg_len_sec,
-                &mut seg_cues,
-                &mut speaker_tracker,
-                &yamnet_session,
-                &mut gap_failure,
-            )
-            .await
-        } else {
-            (None, false)
-        };
-        if seg_gap_used {
-            any_gap_fill = true;
-        }
-
-        let src_label = if any_gap_fill {
-            "hardsub-ocr+whisper"
-        } else {
-            "hardsub-ocr"
-        };
-
-        raw_all.extend(seg_cues.iter().cloned());
-        dedupe_checkpoint_cues(&mut raw_all);
-        let seg_sign_offset = signs_all.len();
-        signs_all.extend(seg_signs.iter().cloned());
-
-        let seg_end_ms = (((seg_start_sec + seg_len_sec) * 1000.0).round() as u64)
-            .min(total_duration_ms.unwrap_or(u64::MAX));
-        raw_cache_checkpoint(save_raw_cache_full(
-            data_dir,
-            video_id,
-            src_label,
-            Some(engine_name.clone()),
-            hardsub_box.clone(),
-            &signs_all,
-            &raw_all,
-            seg_idx + 1 < total_segs,
-            seg_idx + 1,
-            total_segs,
-            Some(&fingerprint),
-            Some(seg_end_ms),
-            total_duration_ms,
-            active_run_id,
-        ));
-
-        on_event(TranslateEvent::milestone(
-            scan_pct,
-            "process",
-            Some("ocr"),
-            "ocr_complete",
-            &raw_all,
-            total_duration_ms,
-        ));
-
-        if translate_error.is_some() {
-            // Single-track error policy (B5c): translate already errored; OCR keeps scanning & checkpointing.
-            continue;
-        }
-
-        let tr_pct = monotonic_progress(
-            &mut last_progress,
-            (scan_pct + (38 / (total_segs as u8).max(1)).max(2)).min(97),
-        );
-
-        if passthrough_target_hardsub {
-            for cue in seg_cues.iter_mut() {
-                cue.translated = cue.original.clone();
-                cue.state = CueState::Passthrough;
-                translated_all.push(cue.clone());
-            }
-            dedupe_checkpoint_cues(&mut translated_all);
-            signs_all.clear();
-            let is_final_seg = seg_idx + 1 >= total_segs;
-            let mut partial_bundle = SubtitleBundle {
-                schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
-                ocr_review_history: Vec::new(),
-                video_id: video_id.to_string(),
-                title: safe_title.clone(),
-                target_lang: latest_cfg.target_lang.clone(),
-                source: "hardsub-ocr-target".to_string(),
-                ocr_engine: Some(engine_name.clone()),
-                hardsub_box,
-                partial: !is_final_seg,
-                glossary: memory.to_glossary_map(),
-                cast: memory.cast.clone(),
-                speaker_overrides: BTreeMap::new(),
-                scene_note: memory.scene_note.clone(),
-                signs: Vec::new(),
-                run_id: active_run_id.map(str::to_owned),
-                cues: translated_all.clone(),
-            };
-            cache_checkpoint(data_dir, &mut partial_bundle);
-            on_event(TranslateEvent::milestone(
-                tr_pct,
-                "process",
-                Some("translate"),
-                "translation_complete",
-                &translated_all,
-                total_duration_ms,
-            ));
-            continue;
-        }
-
-        on_event(TranslateEvent::stage(
-            tr_pct,
-            "process",
-            "translating",
-            "translate",
-            format!(
-                "Translating OCR segment {}/{total_segs} ({tr_pct}%)...",
-                seg_idx + 1
-            ),
-        ));
-
-        if !seg_signs.is_empty() {
-            if let Err(tr_err) = translate_signs_and_enrich_glossary(
-                &latest_cfg,
-                &mut seg_signs,
-                title_opt,
-                &mut memory,
-            )
-            .await
-            {
-                on_event(TranslateEvent::track_error(
-                    tr_pct,
-                    "translate",
-                    &tr_err,
-                    format!("Translation paused on error: {tr_err}"),
-                ));
-                translate_error = Some(tr_err);
-                continue;
-            }
-            // Replace the exact slice pushed for this segment, then deduplicate boundary signs
-            let slice_end = (seg_sign_offset + seg_signs.len()).min(signs_all.len());
-            signs_all.splice(seg_sign_offset..slice_end, seg_signs.into_iter());
-        }
-        crate::ocr::signs::dedupe_and_merge_signs(&mut signs_all);
-
-        let seg_cues_len = seg_cues.len();
-        for (b_idx, batch) in seg_cues.chunks_mut(TRANSLATE_BATCH_SIZE).enumerate() {
-            let prev_context = build_prev_context(&translated_all, &memory);
-            let hint_slice = speaker_hints.as_deref().map(|all| {
-                let start = b_idx * TRANSLATE_BATCH_SIZE;
-                let end = (start + batch.len()).min(all.len());
-                &all[start.min(all.len())..end]
-            });
-            let _batch_guard = register_active_batch(video_id, &latest_cfg.target_lang, active_run_id, batch);
-            if let Err(tr_err) = translate_batch_exact(
-                &latest_cfg,
-                batch,
-                &prev_context,
-                title_opt,
-                &mut memory,
-                hint_slice,
-                &_batch_guard,
-            )
-            .await
-            {
-                on_event(TranslateEvent::track_error(
-                    tr_pct,
-                    "translate",
-                    &tr_err,
-                    format!("Translation paused on error: {tr_err}"),
-                ));
-                translate_error = Some(tr_err);
-                break;
-            }
-            for cue in batch.iter_mut() {
-                if cue.translated.trim().is_empty() {
-                    cue.state = CueState::Failed;
-                    cue.translated = cue.original.clone();
-                } else { cue.state = CueState::Final; }
-                translated_all.push(cue.clone());
-            }
-            dedupe_checkpoint_cues(&mut translated_all);
-
-            let is_final_seg_and_batch =
-                seg_idx + 1 >= total_segs && (b_idx + 1) * TRANSLATE_BATCH_SIZE >= seg_cues_len;
-            let mut partial_bundle = SubtitleBundle {
-                schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
-                ocr_review_history: Vec::new(),
-                video_id: video_id.to_string(),
-                title: safe_title.clone(),
-                target_lang: latest_cfg.target_lang.clone(),
-                source: src_label.to_string(),
-                ocr_engine: Some(engine_name.clone()),
-                hardsub_box,
-                partial: !is_final_seg_and_batch || gap_failure.is_some(),
-                glossary: memory.to_glossary_map(),
-                cast: memory.cast.clone(),
-                speaker_overrides: BTreeMap::new(),
-                scene_note: memory.scene_note.clone(),
-                signs: signs_all.clone(),
-                run_id: active_run_id.map(str::to_owned),
-                cues: translated_all.clone(),
-            };
-            cache_checkpoint(data_dir, &mut partial_bundle);
-            on_event(TranslateEvent::milestone(
-                tr_pct,
-                "process",
-                Some("translate"),
-                "translation_complete",
-                &translated_all,
-                total_duration_ms,
-            ));
-        }
-
-        if translate_error.is_some() {
-            continue;
-        }
-
-        // Even if a segment had only signs and 0 dialogue cues, persist partial bundle
-        if seg_cues.is_empty() && !signs_all.is_empty() {
-            let mut partial_bundle = SubtitleBundle {
-                schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
-                ocr_review_history: Vec::new(),
-                video_id: video_id.to_string(),
-                title: safe_title.clone(),
-                target_lang: latest_cfg.target_lang.clone(),
-                source: src_label.to_string(),
-                ocr_engine: Some(engine_name.clone()),
-                hardsub_box,
-                partial: seg_idx + 1 < total_segs,
-                glossary: memory.to_glossary_map(),
-                cast: memory.cast.clone(),
-                speaker_overrides: BTreeMap::new(),
-                scene_note: memory.scene_note.clone(),
-                signs: signs_all.clone(),
-                run_id: active_run_id.map(str::to_owned),
-                cues: translated_all.clone(),
-            };
-            cache_checkpoint(data_dir, &mut partial_bundle);
-        }
-
-        // Ensure progress jumps >= 22% right after Segment 0 so Extension immediately renders live!
-        let done_seg_pct = monotonic_progress(
-            &mut last_progress,
-            (22 + (((seg_idx + 1) * 75) / total_segs) as u8).min(98),
-        );
-        on_event(TranslateEvent::stage(
-            done_seg_pct,
-            "process",
-            "translating",
-            "translate",
-            format!(
-                "Live ready: segment {}/{total_segs} translated ({} lines)",
-                seg_idx + 1,
-                translated_all.len()
-            ),
-        ));
-    }
+    let last_progress = progress.load(Ordering::Relaxed);
 
     on_event(TranslateEvent::track_done(
         last_progress.max(95),
@@ -4307,29 +4157,12 @@ where
         total_duration_ms,
     ));
 
+    let source = if passthrough_target_hardsub { "hardsub-ocr-target" } else if any_gap_fill { "hardsub-ocr+whisper" } else { "hardsub-ocr" };
+    raw_cache_checkpoint(save_raw_cache_full_with_hints(data_dir, video_id, source, Some(engine_name.clone()), hardsub_box.clone(),
+        &raw_signs, &raw_all, false, total_segs, total_segs,
+        Some(&fingerprint), total_duration_ms, total_duration_ms, active_run_id, &segment_hints));
     if let Some(tr_err) = translate_error.or(gap_failure) {
         *translation_failed = true;
-        let src_label = if any_gap_fill {
-            "hardsub-ocr+whisper"
-        } else {
-            "hardsub-ocr"
-        };
-        raw_cache_checkpoint(save_raw_cache_full(
-            data_dir,
-            video_id,
-            src_label,
-            Some(engine_name.clone()),
-            hardsub_box.clone(),
-            &signs_all,
-            &raw_all,
-            false,
-            total_segs,
-            total_segs,
-            Some(&fingerprint),
-            total_duration_ms,
-            total_duration_ms,
-            active_run_id,
-        ));
         return Err(tr_err);
     }
 
@@ -4358,6 +4191,418 @@ where
         signs: signs_all,
         memory,
     }))
+}
+
+
+#[cfg(test)]
+mod ocr_lookahead_tests {
+    use super::*;
+    use std::future::{poll_fn, Future};
+    use std::sync::{Arc, Mutex};
+    use std::task::Poll;
+    use tokio::sync::oneshot;
+
+    tokio::task_local! { pub(super) static RESUME_OPS: Arc<FakeOps>; }
+
+    type ScanResult = Result<(Vec<SubtitleCue>, Vec<crate::ocr::SignCue>), String>;
+    pub(super) struct FakeOps {
+        scans: Mutex<BTreeMap<usize, oneshot::Receiver<ScanResult>>>,
+        batches: Mutex<std::collections::VecDeque<oneshot::Receiver<Result<(), String>>>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeOps {
+        pub(super) async fn scan(&self, index: usize) -> ScanResult {
+            self.calls.lock().unwrap().push(format!("scan:{index}"));
+            let receiver = self.scans.lock().unwrap().remove(&index).unwrap();
+            receiver.await.unwrap()
+        }
+
+        pub(super) async fn translate_signs(&self, signs: &mut [crate::ocr::SignCue]) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("signs:{}", signs[0].original));
+            for sign in signs { sign.translated = format!("dịch {}", sign.original); }
+            Ok(())
+        }
+
+        pub(super) async fn translate_batch(&self, batch: &mut [SubtitleCue], context: &str, _hints: Option<&[String]>) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("batch:{}:{context}", batch[0].original));
+            let receiver = self.batches.lock().unwrap().pop_front().unwrap();
+            receiver.await.unwrap()?;
+            for cue in batch { cue.translated = format!("dịch {}", cue.original); }
+            Ok(())
+        }
+    }
+
+    fn cue(start: u64, end: u64, text: &str, translated: bool) -> SubtitleCue {
+        SubtitleCue { start_ms: start, end_ms: end, original: text.into(), translated: if translated { "dịch".into() } else { String::new() }, state: if translated { CueState::Final } else { CueState::Pending }, user_edited: false, id: String::new(), version: 0, speaker: None, ocr_review: None }
+    }
+
+    fn sign(start: u64, text: &str, translated: &str) -> crate::ocr::SignCue {
+        serde_json::from_value(serde_json::json!({"startMs":start,"endMs":start+500,"original":text,"translated":translated,"xPct":20.0,"yPct":30.0,"wPct":10.0,"hPct":5.0,"fgHex":"#fff","bgHex":"#000","solidPlate":false,"fontStyle":"sans"})).unwrap()
+    }
+
+    fn session() -> crate::ocr::pipeline::OcrVideoSession {
+        crate::ocr::pipeline::OcrVideoSession {
+            video_path: PathBuf::new(), video_id: "lookahead".into(), engine_name: "fake".into(),
+            locked_roi: crate::ocr::LockedRoiInfo { y_top: 0.75, height: 0.2, hardsub_box: crate::ocr::HardsubBox { bottom_pct: 5.0, height_pct: 20.0 } },
+            segments: vec![(0.0, 1.0), (1.0, 1.0), (2.0, 1.0)], duration_ms: Some(3000), probe_has_target_hardsub: false, probe_has_han: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn lookahead_pipeline_checkpoints_then_cancel_and_resume() {
+        let root = std::env::temp_dir().join(format!("lookahead-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let mut config = AppConfig::default();
+        config.use_speaker_diarization = false;
+        config.ocr_gap_fill_whisper = false;
+        config.ocr_suggestions = false;
+        let (scan0_tx, scan0_rx) = oneshot::channel();
+        let (scan1_tx, scan1_rx) = oneshot::channel();
+        let (batch0_tx, batch0_rx) = oneshot::channel();
+        let fake = FakeOps { scans: Mutex::new(BTreeMap::from([(0, scan0_rx), (1, scan1_rx)])), batches: Mutex::new(std::collections::VecDeque::from([batch0_rx])), calls: Mutex::new(Vec::new()) };
+        let events = Mutex::new(Vec::new());
+        let on_event = |event| events.lock().unwrap().push(event);
+        let mut failed = false;
+        let tmp1 = root.join("tmp1");
+        {
+            let mut run = Box::pin(run_progressive_ocr_prepared(&root, &root, &config, &root, "", "lookahead", "test", &tmp1, true, false, None, None, &mut failed, &on_event, session(), Some(&fake)));
+            poll_fn(|cx| { assert!(run.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+            scan0_tx.send(Ok((vec![cue(900, 1000, "boundary", false)], vec![sign(100, "first sign", "")]))).unwrap();
+            poll_fn(|cx| { assert!(run.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+            assert!(fake.calls.lock().unwrap().iter().any(|call| call == "scan:1"));
+            assert!(fake.calls.lock().unwrap().iter().any(|call| call.starts_with("batch:boundary:")));
+            scan1_tx.send(Ok((vec![cue(1000, 1150, "boundary", false), cue(1200, 1300, "next", false)], vec![sign(1100, "second sign", "")]))).unwrap();
+            poll_fn(|cx| { assert!(run.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+            let raw = load_raw_cache(&root, "lookahead").unwrap();
+            assert_eq!(raw.completed_chunks, 2);
+            assert_eq!(raw.cues[0].end_ms, 1150);
+            assert_eq!(raw.signs.len(), 2);
+            assert!(!fake.calls.lock().unwrap().iter().any(|call| call == "scan:2"));
+            let bundle = load_cached_subtitles(&root, "lookahead", &config.target_lang).unwrap();
+            assert_eq!(bundle.signs.len(), 1);
+            assert_eq!(bundle.signs[0].translated, "dịch first sign");
+        }
+        let before = fs::read(raw_cache_path(&root, "lookahead")).unwrap();
+        let event_count = events.lock().unwrap().len();
+        assert!(batch0_tx.send(Ok(())).is_err());
+        assert_eq!(fs::read(raw_cache_path(&root, "lookahead")).unwrap(), before);
+        assert_eq!(events.lock().unwrap().len(), event_count);
+
+        let (scan2_tx, scan2_rx) = oneshot::channel();
+        let (batch1_tx, batch1_rx) = oneshot::channel();
+        let (batch2_tx, batch2_rx) = oneshot::channel();
+        let resumed = FakeOps { scans: Mutex::new(BTreeMap::from([(2, scan2_rx)])), batches: Mutex::new(std::collections::VecDeque::from([batch1_rx, batch2_rx])), calls: Mutex::new(Vec::new()) };
+        let tmp2 = root.join("tmp2");
+        let mut run = Box::pin(run_progressive_ocr_prepared(&root, &root, &config, &root, "", "lookahead", "test", &tmp2, true, false, None, None, &mut failed, &on_event, session(), Some(&resumed)));
+        poll_fn(|cx| { assert!(run.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        assert!(!resumed.calls.lock().unwrap().iter().any(|call| call == "scan:2"));
+        batch1_tx.send(Ok(())).unwrap();
+        poll_fn(|cx| { assert!(run.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        assert!(resumed.calls.lock().unwrap().iter().any(|call| call == "scan:2"));
+        scan2_tx.send(Ok((Vec::new(), Vec::new()))).unwrap();
+        batch2_tx.send(Ok(())).unwrap();
+        let bundle = run.await.unwrap().unwrap();
+        assert_eq!(bundle.cues.len(), 2);
+        assert_eq!(bundle.cues[0].end_ms, 1150);
+        assert_eq!(bundle.signs.len(), 2);
+        let calls = resumed.calls.lock().unwrap();
+        assert!(!calls.iter().any(|call| call == "scan:0" || call == "scan:1" || call == "signs:first sign"));
+        assert_eq!(calls.iter().filter(|call| call.starts_with("batch:")).count(), 2);
+        assert_eq!(calls.iter().filter(|call| *call == "signs:second sign").count(), 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lookahead_pipeline_single_segment_passthrough_and_empty() {
+        for (passthrough, empty) in [(false, false), (true, false), (false, true)] {
+            let root = std::env::temp_dir().join(format!("lookahead-single-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            let mut config = AppConfig::default();
+            config.use_speaker_diarization = false;
+            config.ocr_gap_fill_whisper = false;
+            config.ocr_suggestions = false;
+            let (scan_tx, scan_rx) = oneshot::channel();
+            scan_tx.send(Ok((if empty { vec![] } else { vec![cue(100, 500, "hello", false)] }, vec![]))).unwrap();
+            let mut batches = std::collections::VecDeque::new();
+            if !passthrough && !empty {
+                let (batch_tx, batch_rx) = oneshot::channel();
+                batch_tx.send(Ok(())).unwrap();
+                batches.push_back(batch_rx);
+            }
+            let fake = FakeOps { scans: Mutex::new(BTreeMap::from([(0, scan_rx)])), batches: Mutex::new(batches), calls: Mutex::new(Vec::new()) };
+            let mut one = session();
+            one.segments.truncate(1);
+            one.duration_ms = Some(1000);
+            one.probe_has_target_hardsub = passthrough;
+            let mut failed = false;
+            let tmp = root.join("tmp");
+            let result = run_progressive_ocr_prepared(&root, &root, &config, &root, "", "lookahead", "test", &tmp, true, false, None, None, &mut failed, &|_| {}, one, Some(&fake)).await;
+            if empty {
+                assert!(result.is_err());
+            } else {
+                let bundle = result.unwrap().unwrap();
+                assert_eq!(bundle.cues.len(), 1);
+                assert_eq!(bundle.cues[0].translated, if passthrough { "hello" } else { "dịch hello" });
+                assert_eq!(fake.calls.lock().unwrap().iter().filter(|call| call.starts_with("batch:")).count(), usize::from(!passthrough));
+                if passthrough {
+                    assert_eq!(load_raw_cache(&root, "lookahead").unwrap().source, "hardsub-ocr-target");
+                    let resumed = translate_video_subtitles_inner(&root, &root, &config, "", "lookahead", "test", false, None, |_| {}).await.unwrap();
+                    assert_eq!(resumed.cues[0].state, CueState::Passthrough);
+                }
+            }
+            assert!(!failed);
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn lookahead_pipeline_f_translation_error_keeps_scanning() {
+        let root = std::env::temp_dir().join(format!("lookahead-f-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let mut config = AppConfig::default();
+        config.use_speaker_diarization = false; config.ocr_gap_fill_whisper = false; config.ocr_suggestions = false;
+        let (scan0_tx, scan0_rx) = oneshot::channel();
+        let (scan1_tx, scan1_rx) = oneshot::channel();
+        let (scan2_tx, scan2_rx) = oneshot::channel();
+        let (batch_tx, batch_rx) = oneshot::channel();
+        scan0_tx.send(Ok((vec![cue(100, 200, "first", false)], Vec::new()))).unwrap();
+        batch_tx.send(Err("AI failed".into())).unwrap();
+        let fake = FakeOps { scans: Mutex::new(BTreeMap::from([(0, scan0_rx), (1, scan1_rx), (2, scan2_rx)])), batches: Mutex::new(std::collections::VecDeque::from([batch_rx])), calls: Mutex::new(Vec::new()) };
+        let events = Mutex::new(Vec::<TranslateEvent>::new());
+        let on_event = |event| events.lock().unwrap().push(event);
+        let mut failed = false;
+        let tmp = root.join("tmp");
+        let mut run = Box::pin(run_progressive_ocr_prepared(&root, &root, &config, &root, "", "lookahead", "test", &tmp, true, false, None, None, &mut failed, &on_event, session(), Some(&fake)));
+        poll_fn(|cx| { assert!(run.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        assert!(!fake.calls.lock().unwrap().iter().any(|call| call == "scan:2"));
+        scan1_tx.send(Ok((vec![cue(1100, 1200, "second", false)], Vec::new()))).unwrap();
+        poll_fn(|cx| { assert!(run.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        assert!(fake.calls.lock().unwrap().iter().any(|call| call == "scan:2"));
+        scan2_tx.send(Ok((vec![cue(2100, 2200, "third", false)], Vec::new()))).unwrap();
+        assert_eq!(run.await.err().unwrap(), "AI failed");
+        assert!(failed);
+        let raw = load_raw_cache(&root, "lookahead").unwrap();
+        assert_eq!(raw.completed_chunks, 3);
+        assert_eq!(raw.cues.len(), 3);
+        assert!(!raw.partial);
+        let events = events.lock().unwrap();
+        let error = events.iter().position(|event| event.track == Some("translate") && event.track_state == Some("error")).unwrap();
+        assert!(!events[error + 1..].iter().any(|event| event.track == Some("translate") && event.track_state != Some("error")));
+        assert!(events.windows(2).all(|pair| pair[0].progress <= pair[1].progress));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn completed_ocr_resumes_without_video_after_failure_or_last_batch_cancel() {
+        for cancel in [false, true] {
+            let root = std::env::temp_dir().join(format!("resume-complete-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            let mut config = AppConfig::default();
+            config.use_speaker_diarization = false; config.ocr_gap_fill_whisper = false; config.ocr_suggestions = false;
+            let mut scans = BTreeMap::new();
+            for index in 0..3 {
+                let (tx, rx) = oneshot::channel();
+                tx.send(Ok((vec![cue(index as u64 * 1000 + 100, index as u64 * 1000 + 200, &format!("cue{index}"), false)], vec![sign(index as u64 * 1000 + 100, ["alpha", "mercury", "zeppelin"][index], "")]))).unwrap();
+                scans.insert(index, rx);
+            }
+            let (first_tx, first_rx) = oneshot::channel();
+            let (second_tx, second_rx) = oneshot::channel();
+            let (last_tx, last_rx) = oneshot::channel();
+            first_tx.send(Ok(())).unwrap();
+            second_tx.send(if cancel { Ok(()) } else { Err("AI failed".into()) }).unwrap();
+            let fake = FakeOps { scans: Mutex::new(scans), batches: Mutex::new(std::collections::VecDeque::from([first_rx, second_rx, last_rx])), calls: Mutex::new(Vec::new()) };
+            let mut failed = false;
+            let tmp = root.join("tmp");
+            {
+                let mut run = Box::pin(run_progressive_ocr_prepared(&root, &root, &config, &root, "", "lookahead", "test", &tmp, true, false, None, None, &mut failed, &|_| {}, session(), Some(&fake)));
+                if cancel {
+                    poll_fn(|cx| { assert!(run.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+                    assert!(fake.calls.lock().unwrap().iter().any(|call| call.starts_with("batch:cue2:")));
+                } else {
+                    assert_eq!(run.await.err().unwrap(), "AI failed");
+                }
+            }
+            drop(last_tx);
+            let raw = load_raw_cache(&root, "lookahead").unwrap();
+            assert!(!raw.partial);
+            assert_eq!(raw.completed_chunks, 3);
+            let (resume_tx, resume_rx) = oneshot::channel();
+            resume_tx.send(Ok(())).unwrap();
+            let resumed = Arc::new(FakeOps { scans: Mutex::new(BTreeMap::new()), batches: Mutex::new(std::collections::VecDeque::from([resume_rx])), calls: Mutex::new(Vec::new()) });
+            let result = RESUME_OPS.scope(resumed.clone(), translate_video_subtitles_inner(&root, &root, &config, "", "lookahead", "test", false, None, |_| {})).await.unwrap();
+            assert_eq!(result.cues.len(), 3);
+            assert_eq!(result.signs.len(), 3);
+            assert!(result.cues.iter().all(|cue| !cue.translated.is_empty()));
+            assert!(result.signs.iter().all(|sign| !sign.translated.is_empty()));
+            let calls = resumed.calls.lock().unwrap();
+            assert!(!calls.iter().any(|call| call.starts_with("scan:") || call == "signs:alpha" || call == "signs:mercury"));
+            assert_eq!(calls.iter().filter(|call| *call == "signs:zeppelin").count(), usize::from(!cancel));
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn lookahead_pipeline_g_ocr_error_waits_for_saved_translation() {
+        let root = std::env::temp_dir().join(format!("lookahead-g-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let mut config = AppConfig::default();
+        config.use_speaker_diarization = false; config.ocr_gap_fill_whisper = false; config.ocr_suggestions = false;
+        let (scan0_tx, scan0_rx) = oneshot::channel();
+        let (scan1_tx, scan1_rx) = oneshot::channel();
+        let (batch_tx, batch_rx) = oneshot::channel();
+        scan0_tx.send(Ok((vec![cue(100, 200, "first", false)], Vec::new()))).unwrap();
+        scan1_tx.send(Err("OCR failed".into())).unwrap();
+        let fake = FakeOps { scans: Mutex::new(BTreeMap::from([(0, scan0_rx), (1, scan1_rx)])), batches: Mutex::new(std::collections::VecDeque::from([batch_rx])), calls: Mutex::new(Vec::new()) };
+        let events = Mutex::new(Vec::<TranslateEvent>::new());
+        let on_event = |event| events.lock().unwrap().push(event);
+        let mut failed = false;
+        let tmp = root.join("tmp");
+        let mut run = Box::pin(run_progressive_ocr_prepared(&root, &root, &config, &root, "", "lookahead", "test", &tmp, true, false, None, None, &mut failed, &on_event, session(), Some(&fake)));
+        poll_fn(|cx| { assert!(run.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        assert!(!events.lock().unwrap().iter().any(|event| event.track == Some("ocr") && event.track_state == Some("error")));
+        batch_tx.send(Ok(())).unwrap();
+        assert_eq!(run.await.err().unwrap(), "OCR failed");
+        let raw = load_raw_cache(&root, "lookahead").unwrap();
+        assert_eq!(raw.completed_chunks, 1);
+        let bundle = load_cached_subtitles(&root, "lookahead", &config.target_lang).unwrap();
+        assert!(bundle.partial);
+        assert_eq!(bundle.cues[0].translated, "dịch first");
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| event.track == Some("ocr") && event.track_state == Some("error")));
+        assert_eq!(events.last().unwrap().track, Some("translate"));
+        assert_eq!(events.last().unwrap().track_state, Some("waiting"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lookahead_pipeline_c_ai_calls_and_context_remain_ordered() {
+        let root = std::env::temp_dir().join(format!("lookahead-c-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let mut config = AppConfig::default();
+        config.use_speaker_diarization = false; config.ocr_gap_fill_whisper = false; config.ocr_suggestions = false;
+        let mut scans = BTreeMap::new();
+        let mut batches = std::collections::VecDeque::new();
+        for index in 0..3 {
+            let (scan_tx, scan_rx) = oneshot::channel();
+            scan_tx.send(Ok((vec![cue(index as u64 * 1000 + 100, index as u64 * 1000 + 300, &format!("line {index}"), false)], vec![sign(index as u64 * 1000 + 100, &format!("sign {index}"), "")]))).unwrap();
+            scans.insert(index, scan_rx);
+            let (batch_tx, batch_rx) = oneshot::channel();
+            batch_tx.send(Ok(())).unwrap();
+            batches.push_back(batch_rx);
+        }
+        let fake = FakeOps { scans: Mutex::new(scans), batches: Mutex::new(batches), calls: Mutex::new(Vec::new()) };
+        let mut failed = false;
+        let tmp = root.join("tmp");
+        let bundle = run_progressive_ocr_prepared(&root, &root, &config, &root, "", "lookahead", "test", &tmp, true, false, None, None, &mut failed, &|_| {}, session(), Some(&fake)).await.unwrap().unwrap();
+        assert_eq!(bundle.cues.len(), 3);
+        let calls = fake.calls.lock().unwrap();
+        let ai_calls: Vec<_> = calls.iter().filter(|call| call.starts_with("signs:") || call.starts_with("batch:")).collect();
+        assert_eq!(ai_calls.len(), 6);
+        for index in 0..3 {
+            assert_eq!(*ai_calls[index * 2], format!("signs:sign {index}"));
+            assert!(ai_calls[index * 2 + 1].starts_with(&format!("batch:line {index}:")));
+        }
+        assert!(ai_calls[3].contains("dịch line 0"));
+        assert!(ai_calls[5].contains("dịch line 1"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lookahead_a_b_scan_starts_while_translating_and_third_waits() {
+        let mut work = std::collections::VecDeque::from([0]);
+        let mut next = 1;
+        let (current, scan) = next_ocr_pair(&mut work, &mut next, 3).unwrap();
+        assert_eq!((current, scan), (Some(0), Some(1)));
+        let (scan_started_tx, mut scan_started_rx) = oneshot::channel();
+        let (tr_started_tx, mut tr_started_rx) = oneshot::channel();
+        let (scan_done_tx, scan_done_rx) = oneshot::channel();
+        let (tr_done_tx, tr_done_rx) = oneshot::channel();
+        let mut pair = Box::pin(join_ocr_pair(async { scan_started_tx.send(()).unwrap(); scan_done_rx.await.unwrap(); 1 }, async { tr_started_tx.send(()).unwrap(); tr_done_rx.await.unwrap(); }));
+        poll_fn(|cx| { assert!(pair.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        assert!(scan_started_rx.try_recv().is_ok());
+        assert!(tr_started_rx.try_recv().is_ok());
+        scan_done_tx.send(()).unwrap();
+        poll_fn(|cx| { assert!(pair.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        assert_eq!(next, 2);
+        tr_done_tx.send(()).unwrap();
+        let (scanned, ()) = pair.await;
+        work.push_back(scanned);
+        assert_eq!(next_ocr_pair(&mut work, &mut next, 3), Some((Some(1), Some(2))));
+    }
+
+    #[tokio::test]
+    async fn lookahead_c_translation_order_and_call_count() {
+        let mut work = std::collections::VecDeque::new();
+        let mut next = 0;
+        let mut calls = Vec::new();
+        while let Some((current, scan)) = next_ocr_pair(&mut work, &mut next, 3) {
+            let (scanned, translated) = join_ocr_pair(async { scan }, async { current }).await;
+            if let Some(index) = translated { calls.push(index); }
+            if let Some(index) = scanned { work.push_back(index); }
+        }
+        assert_eq!(calls, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn lookahead_d_boundary_cue_restored_from_raw() {
+        let (done, pending) = split_pending_cues_from_checkpoint(&[cue(10, 50, "same", false), cue(60, 70, "next", false)], &[cue(10, 30, "same", true)]);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].end_ms, 50);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].original, "next");
+    }
+
+    #[test]
+    fn lookahead_e_resume_pending_cues_and_signs_without_rescan() {
+        let raw = vec![cue(0, 10, "one", false), cue(20, 30, "two", false)];
+        let (done, pending) = split_pending_cues_from_checkpoint(&raw, &[cue(0, 10, "one", true)]);
+        assert_eq!((done.len(), pending.len()), (1, 1));
+        let pending_signs = pending_ocr_signs(&[sign(0, "one", ""), sign(20, "two", "")], &[sign(0, "one", "translated"), sign(20, "two", "")]);
+        assert_eq!(pending_signs.len(), 1);
+        assert_eq!(pending_signs[0].original, "two");
+        let mut work = std::collections::VecDeque::from([0, 1]);
+        let mut next = 2;
+        assert_eq!(next_ocr_pair(&mut work, &mut next, 3), Some((Some(0), None)));
+        assert_eq!(next_ocr_pair(&mut work, &mut next, 3), Some((Some(1), Some(2))));
+    }
+
+    #[tokio::test]
+    async fn lookahead_f_translation_failure_does_not_cancel_scan() {
+        let (scan, translation) = join_ocr_pair(async { Ok::<_, &str>(1) }, async { Err::<(), _>("translation") }).await;
+        assert_eq!(scan, Ok(1));
+        assert_eq!(translation, Err("translation"));
+        let mut work = std::collections::VecDeque::from([scan.unwrap()]);
+        let mut next = 2;
+        assert_eq!(next_ocr_pair(&mut work, &mut next, 3), Some((Some(1), Some(2))));
+    }
+
+    #[tokio::test]
+    async fn lookahead_g_ocr_failure_waits_for_translation() {
+        let (finish_tx, finish_rx) = oneshot::channel();
+        let mut pair = Box::pin(join_ocr_pair(async { Err::<(), _>("ocr") }, async { finish_rx.await.unwrap(); "saved" }));
+        poll_fn(|cx| { assert!(pair.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        finish_tx.send(()).unwrap();
+        let (scan, translated) = pair.await;
+        assert_eq!(scan, Err("ocr"));
+        assert_eq!(translated, "saved");
+    }
+
+    #[tokio::test]
+    async fn lookahead_h_cancel_drops_both_before_writes() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (scan_tx, scan_rx) = oneshot::channel::<()>();
+        let (tr_tx, tr_rx) = oneshot::channel::<()>();
+        {
+            let scan_writes = writes.clone();
+            let tr_writes = writes.clone();
+            let mut pair = Box::pin(join_ocr_pair(async move { if scan_rx.await.is_ok() { scan_writes.lock().unwrap().push("raw"); } }, async move { if tr_rx.await.is_ok() { tr_writes.lock().unwrap().push("bundle"); } }));
+            poll_fn(|cx| { assert!(pair.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        }
+        assert!(scan_tx.send(()).is_err());
+        assert!(tr_tx.send(()).is_err());
+        assert!(writes.lock().unwrap().is_empty());
+    }
 }
 
 fn reset_ocr_evidence_for_scan(data_dir: &Path, video_id: &str, resume: bool, enabled: bool) {
@@ -6486,7 +6731,14 @@ where
 
     let (source, ocr_engine, hardsub_box, cues, mut signs, mut extracted_memory) =
         match load_raw_cache(data_dir, video_id) {
-            Some(raw) if !raw.partial => {
+            Some(mut raw) if !raw.partial => {
+                if raw.source == "hardsub-ocr-target" {
+                    if allow_auto_skip_same_lang {
+                        return Err(format!("{ALREADY_TARGET_LANG_PREFIX}Video đã có sẵn phụ đề ngôn ngữ đích trên hình — không cần dịch AI"));
+                    }
+                    for cue in &mut raw.cues { cue.translated = cue.original.clone(); cue.state = CueState::Passthrough; }
+                    raw.signs.clear();
+                }
                 emit(TranslateEvent::stage(
                     50,
                     "prepare",
@@ -6627,22 +6879,28 @@ where
         return Ok(bundle);
     }
 
-    if let Some(ref b) = existing_partial {
+    let mut pending_signs = if let Some(ref b) = existing_partial {
         extracted_memory = TranslationMemory::from_bundle(b);
-        if !b.signs.is_empty() {
-            signs = b.signs.clone();
-        }
-    }
+        let pending = pending_ocr_signs(&signs, &b.signs);
+        signs = b.signs.iter().filter(|sign| !sign.translated.trim().is_empty() || sign.review_status != crate::ocr::SignReviewStatus::Approved).cloned().collect();
+        pending
+    } else { std::mem::take(&mut signs) };
     let (mut translated_all, mut remaining) = if let Some(ref b) = existing_partial {
         split_pending_cues_from_checkpoint(&cues, &b.cues)
     } else {
         (Vec::new(), cues.clone())
     };
+    if source == "hardsub-ocr-target" {
+        translated_all.append(&mut remaining);
+        signs.clear();
+        pending_signs.clear();
+    }
 
     let mut memory = extracted_memory;
 
     // Translate on-screen signs & character nameplates FIRST so Glossary has exact character names
-    if signs.iter().any(|s| s.review_status == crate::ocr::SignReviewStatus::Approved && s.translated.is_empty()) {
+    let translate_pending_signs = pending_signs.iter().any(|s| s.review_status == crate::ocr::SignReviewStatus::Approved && s.translated.is_empty());
+    if translate_pending_signs {
         emit(TranslateEvent::stage(
             53,
             "process",
@@ -6650,11 +6908,25 @@ where
             "translate",
             format!(
                 "Translating {} on-screen signs & character names...",
-                signs.len()
+                pending_signs.len()
             ),
         ));
-        translate_signs_and_enrich_glossary(&latest_cfg, &mut signs, Some(title), &mut memory)
-            .await?;
+        #[cfg(test)]
+        let fake = ocr_lookahead_tests::RESUME_OPS.try_with(Clone::clone).ok();
+        #[cfg(test)]
+        if let Some(fake) = fake { fake.translate_signs(&mut pending_signs).await?; }
+        else { translate_signs_and_enrich_glossary(&latest_cfg, &mut pending_signs, Some(title), &mut memory).await?; }
+        #[cfg(not(test))]
+        translate_signs_and_enrich_glossary(&latest_cfg, &mut pending_signs, Some(title), &mut memory).await?;
+    }
+    signs.extend(pending_signs);
+    if translate_pending_signs {
+        let mut bundle = SubtitleBundle {
+            schema_version: 0, rev: 0, media_fingerprint: String::new(), source_fp: String::new(), config_fp: String::new(), model_version: String::new(), prompt_version: String::new(), coverage: Vec::new(), raw_coverage: Vec::new(),
+            ocr_review_history: Vec::new(), video_id: video_id.to_string(), title: title.to_string(), target_lang: latest_cfg.target_lang.clone(), source: source.clone(), ocr_engine: ocr_engine.clone(), hardsub_box,
+            partial: true, glossary: memory.to_glossary_map(), cast: memory.cast.clone(), speaker_overrides: BTreeMap::new(), scene_note: memory.scene_note.clone(), signs: signs.clone(), run_id: active_run_id.map(str::to_owned), cues: translated_all.clone(),
+        };
+        cache_checkpoint(data_dir, &mut bundle);
     }
 
     let resume_from = translated_all.len();
@@ -6673,6 +6945,15 @@ where
         ));
         let prev_context = build_prev_context(&translated_all, &memory);
         let _batch_guard = register_active_batch(video_id, &latest_cfg.target_lang, active_run_id, chunk);
+        #[cfg(test)]
+        let fake = ocr_lookahead_tests::RESUME_OPS.try_with(Clone::clone).ok();
+        #[cfg(test)]
+        if let Some(fake) = fake { fake.translate_batch(chunk, &prev_context, None).await?; } else {
+        translate_batch_exact(
+            &latest_cfg, chunk, &prev_context, Some(title), &mut memory, None, &_batch_guard,
+        ).await?;
+        }
+        #[cfg(not(test))]
         translate_batch_exact(
             &latest_cfg,
             chunk,

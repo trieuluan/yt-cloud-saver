@@ -2,6 +2,60 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const TranslateDetail = require('./translate-detail.js');
 
+test('OCR progress labels follow track and job state', () => {
+  const makeEl = () => ({
+    innerHTML: '', scrollTop: 0, clientHeight: 420,
+    classList: { add() {}, remove() {}, contains() { return false; } },
+    addEventListener() {}, querySelectorAll() { return []; }, querySelector() { return null; },
+  });
+  for (const [status, trackState, expected] of [
+    ['downloading', 'running', 'OCR đang quét đoạn 2/3'],
+    ['downloading', 'waiting', 'OCR xong 1/3 đoạn · đang chờ dịch'],
+    ['done', 'done', 'Hoàn tất quét nguồn'],
+    ['error', 'error', 'Lỗi quét nguồn'],
+    ['cancelled', 'running', 'Đã dừng ở đoạn 2/3'],
+  ]) {
+    const headEl = makeEl();
+    const ctrl = TranslateDetail.createController({ panelEl: makeEl(), headEl, tabsBarEl: makeEl(), toolbarEl: makeEl(), colHeadEl: makeEl(), scrollEl: makeEl(), jumpBtnEl: makeEl(), footEl: makeEl() });
+    ctrl.openJob({ id: 'ocr-label', kind: 'translate', status, tracks: [{ id: 'ocr', state: trackState }] }, { focusClose: false });
+    ctrl.applySnapshot({ meta: { jobId: 'ocr-label', rawCueCount: 1, completedChunks: 1, totalChunks: 3 }, cues: [{ idx: 1, startMs: 1, original: 'A', state: 'pending' }], signs: [] });
+    assert.ok(headEl.innerHTML.includes(expected), `${status}/${trackState}`);
+    ctrl.close({ restoreFocus: false });
+  }
+});
+
+test('detail progress animates only active tracks', () => {
+  const makeEl = () => ({ innerHTML: '', scrollTop: 0, clientHeight: 420, classList: { add() {}, remove() {} }, addEventListener() {}, querySelectorAll() { return []; }, querySelector() { return null; } });
+  for (const [status, scan, translation, expected] of [
+    ['downloading', 'running', 'running', 2], ['downloading', 'waiting', 'running', 1],
+    ['downloading', 'running', 'waiting', 1], ['downloading', 'waiting', 'waiting', 0],
+    ['cancelled', 'running', 'running', 0], ['error', 'running', 'running', 0], ['done', 'running', 'running', 0],
+  ]) {
+    const headEl = makeEl();
+    const ctrl = TranslateDetail.createController({ panelEl: makeEl(), headEl, tabsBarEl: makeEl(), toolbarEl: makeEl(), colHeadEl: makeEl(), scrollEl: makeEl(), jumpBtnEl: makeEl(), footEl: makeEl() });
+    ctrl.openJob({ id: 'activity', kind: 'translate', status, tracks: [{ id: 'ocr', state: scan }, { id: 'translate', state: translation }] }, { focusClose: false });
+    assert.equal((headEl.innerHTML.match(/progress-running/g) || []).length, expected, `${status}/${scan}/${translation}`);
+    ctrl.close({ restoreFocus: false });
+  }
+});
+
+test('detail preparation and Whisper translation animate the active lane', () => {
+  const makeEl = () => ({ innerHTML: '', scrollTop: 0, clientHeight: 420, classList: { add() {}, remove() {} }, addEventListener() {}, querySelectorAll() { return []; }, querySelector() { return null; } });
+  const headEl = makeEl();
+  const ctrl = TranslateDetail.createController({ panelEl: makeEl(), headEl, tabsBarEl: makeEl(), toolbarEl: makeEl(), colHeadEl: makeEl(), scrollEl: makeEl(), jumpBtnEl: makeEl(), footEl: makeEl() });
+  ctrl.openJob({ id: 'prepare', kind: 'translate', status: 'downloading', phase: 'prepare', tracks: [] }, { focusClose: false });
+  assert.match(headEl.innerHTML, /dp-lane-bar fill-ocr progress-running/);
+  ctrl.close({ restoreFocus: false });
+  ctrl.openJob({ id: 'whisper', kind: 'translate', status: 'downloading', tracks: [{ id: 'whisper', state: 'running' }] }, { focusClose: false });
+  ctrl.applySnapshot({ meta: { jobId: 'whisper', translatingCueCount: 1 }, cues: [], signs: [] });
+  assert.match(headEl.innerHTML, /dp-lane-bar fill-whisper"/);
+  assert.match(headEl.innerHTML, /dp-lane-bar fill-translate progress-running/);
+  ctrl.applySnapshot({ meta: { jobId: 'whisper', translatingCueCount: 0 }, cues: [], signs: [] });
+  assert.match(headEl.innerHTML, /dp-lane-bar fill-whisper progress-running/);
+  assert.doesNotMatch(headEl.innerHTML, /dp-lane-bar fill-translate progress-running/);
+  ctrl.close({ restoreFocus: false });
+});
+
 test('provisional snapshots preserve rows and do not count as final', () => {
   const st = TranslateDetail.createState();
   st.open = true;

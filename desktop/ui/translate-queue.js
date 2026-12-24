@@ -420,10 +420,19 @@ const TranslateQueue = (() => {
     return { active, queuedAndError, done };
   };
 
+  const syncProgressAnimations = (root) => {
+    for (const bar of root?.querySelectorAll?.('.progress-running') || []) {
+      for (const animation of bar.getAnimations?.({ subtree: true }) || []) {
+        if (animation.animationName === 'barFlow') animation.startTime = 0;
+      }
+    }
+  };
+
   return {
     SORTS,
     STAGE_CODE_LABELS,
     statusKey,
+    syncProgressAnimations,
     statusMeta,
     cloudConfigError,
     sortJobs,

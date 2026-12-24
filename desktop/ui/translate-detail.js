@@ -293,7 +293,7 @@ const TranslateDetail = (() => {
           ? 'error'
           : status === 'cancelled'
             ? 'cancelled'
-            : scanTrack?.state === 'running' || procPhase?.status === 'active'
+            : scanTrack?.state === 'running' || (!scanTrack && procPhase?.status === 'active')
               ? 'active'
               : 'pending',
     });
@@ -340,7 +340,6 @@ const TranslateDetail = (() => {
         laneCls: 'is-done',
         sub: 'Đã quét xong toàn bộ thời lượng video',
         fill: 'fill-done',
-        indeterminate: false,
       };
     } else if (scanTrack?.state === 'done') {
       scanLane = {
@@ -350,7 +349,6 @@ const TranslateDetail = (() => {
         laneCls: 'is-done',
         sub: `Đã lưu an toàn ${formatNum(rawCount)} cue gốc & ${formatNum(st.signs.length)} chữ cảnh`,
         fill: 'fill-done',
-        indeterminate: false,
       };
     } else if (scanTrack?.state === 'error') {
       scanLane = {
@@ -360,7 +358,6 @@ const TranslateDetail = (() => {
         laneCls: 'is-error',
         sub: scanTrack?.error?.message || job.error || 'Quá trình quét nguồn gặp lỗi',
         fill: 'fill-error',
-        indeterminate: false,
       };
     } else if (status === 'cancelled') {
       const segText = totalChunks > 0 ? `ở đoạn ${Math.min(totalChunks, completedChunks + 1)}/${totalChunks}` : '';
@@ -371,24 +368,32 @@ const TranslateDetail = (() => {
         laneCls: '',
         sub: rawCount > 0 ? `Đã lưu tạm ${formatNum(rawCount)} cue gốc` : 'Chưa có câu thoại được lưu',
         fill: 'fill-cancel',
-        indeterminate: false,
+      };
+    } else if (!isWhisperOnly && scanTrack?.state === 'waiting' && completedChunks > 0 && totalChunks > 0) {
+      scanLane = {
+        label: `OCR xong ${completedChunks}/${totalChunks} đoạn · đang chờ dịch`,
+        val: totalDurationMs ? `${formatTime(scannedMs)} / ${formatTime(totalDurationMs)}` : formatTime(scannedMs),
+        pct: scanPct,
+        laneCls: '',
+        sub: `Xong ${completedChunks} đoạn · ${formatNum(rawCount)} cue · ${formatNum(st.signs.length)} chữ cảnh`,
+        fill: 'fill-ocr',
       };
     } else if (rawCount === 0) {
       const curSeg = totalChunks > 0 ? `Đoạn 1/${totalChunks}` : 'Đoạn mở đầu';
+      const scanningOcr = (status === 'downloading' || status === 'uploading') && !isWhisperOnly && scanTrack?.state === 'running' && totalChunks > 0;
       scanLane = {
-        label: status === 'queued' ? 'Đang chờ tới lượt' : `Thăm dò · ${curSeg}`,
+        label: status === 'queued' ? 'Đang chờ tới lượt' : scanningOcr ? `OCR đang quét đoạn ${Math.min(totalChunks, completedChunks + 1)}/${totalChunks}` : `Thăm dò · ${curSeg}`,
         val: totalDurationMs ? `00:00 / ${formatTime(totalDurationMs)}` : '00:00',
         pct: 0,
         laneCls: '',
         sub: status === 'queued' ? 'Tác vụ đang xếp hàng chờ chạy' : 'Đang quét đoạn mở đầu (chưa có câu thoại)',
         fill: isWhisperOnly ? 'fill-whisper' : 'fill-ocr',
-        indeterminate: status !== 'queued',
       };
     } else {
       const curChunk = totalChunks > 0 ? Math.min(totalChunks, completedChunks + 1) : 0;
       const lbl = isWhisperOnly
         ? (totalChunks > 0 ? `Whisper chunk ${curChunk}/${totalChunks}` : 'Đang chép Whisper')
-        : (totalChunks > 0 ? `OCR segment ${curChunk}/${totalChunks}` : 'Đang quét nguồn');
+        : (totalChunks > 0 ? `OCR đang quét đoạn ${curChunk}/${totalChunks}` : 'Đang quét nguồn');
       scanLane = {
         label: lbl,
         val: totalDurationMs ? `${formatTime(scannedMs)} / ${formatTime(totalDurationMs)}` : formatTime(scannedMs),
@@ -398,7 +403,6 @@ const TranslateDetail = (() => {
           ? `Xong ${completedChunks} phần (${formatNum(rawCount)} cue)`
           : `Xong ${completedChunks} đoạn · ${formatNum(rawCount)} cue · ${formatNum(st.signs.length)} chữ cảnh`,
         fill: isWhisperOnly ? 'fill-whisper' : 'fill-ocr',
-        indeterminate: false,
       };
     }
 
@@ -552,6 +556,8 @@ const TranslateDetail = (() => {
       cloudNote: isCloud ? 'Bước 2/3 của tác vụ Lưu Cloud · Bấm Huỷ sẽ dừng cả tải, phụ đề và upload Drive' : '',
       cancelLabel: isCloud ? 'Huỷ lưu Cloud' : 'Huỷ',
       isActive: status === 'downloading' || status === 'uploading' || status === 'queued',
+      scanRunning: (status === 'downloading' || status === 'uploading') && ((!scanTrack && job.phase === 'prepare') || (scanTrack?.state === 'running' && !(isWhisperOnly && translatingCount > 0))),
+      translateRunning: (status === 'downloading' || status === 'uploading') && (trTrack?.state === 'running' || (isWhisperOnly && whTrack?.state === 'running' && translatingCount > 0)),
       badgeText,
       badgeTone,
       sourceInfo,
@@ -848,7 +854,7 @@ const TranslateDetail = (() => {
               <span class="dp-lane-label">${escapeHtml(vm.scanLane.label)}</span>
               <span class="dp-lane-val">${escapeHtml(vm.scanLane.val)}</span>
             </div>
-            <div class="dp-lane-bar"><span class="${vm.scanLane.fill}${vm.scanLane.indeterminate ? ' is-indet' : ''}" style="${vm.scanLane.indeterminate ? '' : `width:${vm.scanLane.pct}%`}"></span></div>
+            <div class="dp-lane-bar ${vm.scanLane.fill}${vm.scanRunning ? ' progress-running' : ''}"><span class="${vm.scanLane.fill}" style="width:${vm.scanLane.pct}%"></span></div>
             <div class="dp-lane-sub" title="${escapeHtml(vm.scanLane.sub)}">${escapeHtml(vm.scanLane.sub)}</div>
           </div>
           <div class="dp-lane ${vm.trLane.laneCls}">
@@ -856,12 +862,13 @@ const TranslateDetail = (() => {
               <span class="dp-lane-label">${escapeHtml(vm.trLane.label)}</span>
               <span class="dp-lane-val">${escapeHtml(vm.trLane.val)}</span>
             </div>
-            <div class="dp-lane-bar"><span class="${vm.trLane.fill}" style="width:${vm.trLane.pct}%"></span></div>
+            <div class="dp-lane-bar ${vm.trLane.fill}${vm.translateRunning ? ' progress-running' : ''}"><span class="${vm.trLane.fill}" style="width:${vm.trLane.pct}%"></span></div>
             <div class="dp-lane-sub" title="${escapeHtml(vm.trLane.sub)}">${escapeHtml(vm.trLane.sub)}</div>
           </div>
         </div>
         ${bannerHtml}
       `;
+      if (typeof TranslateQueue !== 'undefined') TranslateQueue.syncProgressAnimations?.(headEl);
     };
 
     const renderTabs = () => {

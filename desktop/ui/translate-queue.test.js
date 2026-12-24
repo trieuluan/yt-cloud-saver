@@ -1,5 +1,13 @@
 const assert = require('node:assert/strict');
 const TranslateQueue = require('./translate-queue.js');
+{
+  const flow = { animationName: 'barFlow', startTime: 91 };
+  const other = { animationName: 'other', startTime: 91 };
+  const bar = { getAnimations: () => [flow, other] };
+  TranslateQueue.syncProgressAnimations({ querySelectorAll: () => [bar] });
+  assert.equal(flow.startTime, 0);
+  assert.equal(other.startTime, 91);
+}
 assert.equal(TranslateQueue.cloudConfigError('Invalid cloud destination. Open Cloud & Settings to pick a folder.'), 'Đích cloud không hợp lệ. Mở Cloud & Cài đặt để chọn thư mục.');
 assert.ok(TranslateQueue.cloudConfigError("Cloud remote 'gdrive:' is not configured. Open Cloud & Settings and click Connect."));
 assert.ok(TranslateQueue.cloudConfigError("Google Drive ('gdrive:') chưa đăng nhập. Mở Cloud & Cài đặt để kết nối lại."));

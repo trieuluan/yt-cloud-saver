@@ -395,11 +395,13 @@ impl TranslationState {
                 //   tracks[translate] is held in "waiting" state (cannot translate missing frames).
                 // - Once a track is in "error", unrelated progress events do not clear its error state until retry.
                 if let Some(state_str) = event.track_state {
-                    track.state = Some(state_str.into());
-                    if state_str == "error" {
-                        track.error = event.track_error.clone();
-                    } else {
-                        track.error = None;
+                    if track.state.as_deref() != Some("error") || state_str == "error" {
+                        track.state = Some(state_str.into());
+                        if state_str == "error" {
+                            track.error = event.track_error.clone();
+                        } else {
+                            track.error = None;
+                        }
                     }
                 } else if event.phase == "complete" {
                     if track.state.as_deref() != Some("error") {
@@ -838,6 +840,18 @@ fn map_translate_event_to_cloud_stage(event: &TranslateEvent) -> &'static str {
         "sub_preparing"
     } else {
         "sub_translating"
+    }
+}
+
+fn waiting_stage(tracks: &[TranslationTrack]) -> (&'static str, &'static str) {
+    if tracks.iter().any(|track| track.id == "translate" && track.state.as_deref() == Some("running")) {
+        ("translating", "Translating...")
+    } else if tracks.iter().any(|track| track.id == "ocr" && track.state.as_deref() == Some("running")) {
+        ("recognizing", "Scanning Hardsub...")
+    } else if tracks.iter().any(|track| track.id == "whisper" && track.state.as_deref() == Some("running")) {
+        ("transcribing", "Transcribing audio...")
+    } else {
+        ("preparing", "Waiting...")
     }
 }
 
@@ -2492,6 +2506,31 @@ if [ -f "$(dirname "$0")/fail" ]; then exit 1; fi
         assert!(retried.speed_text.is_none());
         assert!(retried.stage_text.is_empty());
         fs::remove_dir_all(&m.data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiting_events_report_other_active_track_for_translate_and_cloud() {
+        for cloud in [false, true] {
+            let m = manager();
+            let mut job = fixture();
+            job.kind = if cloud { "cloud" } else { "translate" }.into();
+            job.status = "downloading".into();
+            job.steps = Some(vec!["ocr".into(), "translate".into()]);
+            m.inner.lock().await.jobs.push(job);
+            let mut ocr = TranslateEvent::stage(20, "process", "recognizing", "ocr", "Scanning...");
+            ocr.track = Some("ocr");
+            let mut translate = TranslateEvent::stage(30, "process", "translating", "translate", "Translating...");
+            translate.track = Some("translate");
+            let events = [ocr, translate, TranslateEvent::track_waiting(40, "ocr")];
+            for event in events {
+                if cloud { m.update_cloud_subtitle_progress("test", &event).await; }
+                else { m.update_translation("test", event).await; }
+            }
+            let job = m.get("test").await.unwrap();
+            assert_eq!(job.stage_code.as_deref(), Some(if cloud { "sub_translating" } else { "translating" }));
+            assert_eq!(job.stage_text, "Translating...");
+            fs::remove_dir_all(&m.data_dir).unwrap();
+        }
     }
 
     #[test]
@@ -4754,13 +4793,15 @@ impl JobManager {
             job.steps = Some(translation.steps);
             job.providers = Some(translation.providers);
             let allow_noise = job.config_snapshot.as_ref().is_some_and(|s| s.ocr_suggestions);
-            let stage_code = if event.stage_code == "analyzing_noise" && !allow_noise {
+            let stage_code = if event.step == "track_waiting" {
+                waiting_stage(job.tracks.as_deref().unwrap_or_default()).0
+            } else if event.stage_code == "analyzing_noise" && !allow_noise {
                 "recognizing"
             } else {
                 event.stage_code
             };
             job.stage_code = Some(stage_code.into());
-            job.stage_text = event.stage_text.clone();
+            job.stage_text = if event.step == "track_waiting" { waiting_stage(job.tracks.as_deref().unwrap_or_default()).1.into() } else { event.stage_text.clone() };
             job.updated_at = Utc::now().to_rfc3339();
             self.persist_locked(&state.jobs);
         }
@@ -4818,8 +4859,14 @@ impl JobManager {
             job.step = Some("2/3".into());
             job.progress = p;
             job.phase_progress = job.phase_progress.max(p);
-            job.stage_code = Some(map_translate_event_to_cloud_stage(event).into());
-            if !event.stage_text.trim().is_empty() {
+            if event.step == "track_waiting" {
+                let (stage, text) = waiting_stage(job.tracks.as_deref().unwrap_or_default());
+                job.stage_code = Some(match stage { "translating" => "sub_translating", "recognizing" => "sub_ocr", "transcribing" => "sub_whisper", _ => "sub_preparing" }.into());
+                job.stage_text = text.into();
+            } else {
+                job.stage_code = Some(map_translate_event_to_cloud_stage(event).into());
+            }
+            if event.step != "track_waiting" && !event.stage_text.trim().is_empty() {
                 job.stage_text = event.stage_text.clone();
             }
             job.updated_at = Utc::now().to_rfc3339();

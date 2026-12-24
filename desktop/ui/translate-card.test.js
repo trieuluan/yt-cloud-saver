@@ -9,6 +9,28 @@ const context = { SubtitleSource, SubtitleStatus: require('./subtitle-status.js'
 vm.createContext(context);
 vm.runInContext(card, context);
 const job = { id: 'x', title: 'test', status: 'downloading', phase: 'process', phases: [{id:'prepare',status:'done'},{id:'process',status:'active'},{id:'complete',status:'pending'}], tracks: [{id:'ocr',processedMs:490000,totalMs:900000},{id:'translate',processedMs:320000,totalMs:900000}], providers:{ocr:'Apple Vision',translate:'Gemini'}, configSnapshot:{ocrSuggestions:false} };
+test('only running tracks animate, including preparation and zero percent', () => {
+  const base = { ...job, tracks: [{ id: 'ocr', state: 'running', processedMs: 0, totalMs: 100 }, { id: 'translate', state: 'waiting', processedMs: 0, totalMs: 100 }] };
+  for (const [status, ocr, translate, expected] of [
+    ['downloading', 'running', 'running', ['ocr', 'translate']],
+    ['downloading', 'waiting', 'running', ['translate']],
+    ['downloading', 'running', 'waiting', ['ocr']],
+    ['downloading', 'running', 'error', ['ocr']],
+    ['cancelled', 'running', 'running', []],
+    ['done', 'running', 'running', []],
+    ['error', 'running', 'running', []],
+  ]) {
+    const html = context.renderTranslateCard({ ...base, status, tracks: [{ ...base.tracks[0], state: ocr }, { ...base.tracks[1], state: translate }] });
+    for (const track of ['ocr', 'translate']) {
+      assert.equal(html.includes(`translate-track ${track} progress-running`), expected.includes(track), `${status}/${track}`);
+    }
+    assert.match(html, /aria-valuenow="0"/);
+  }
+  const prep = context.renderTranslateCard({ ...base, phase: 'prepare', phases: [{ id: 'prepare', status: 'active' }] });
+  assert.match(prep, /translate-track ocr progress-running/);
+  const whisper = context.renderTranslateCard({ ...base, tracks: [{ id: 'whisper', state: 'running', processedMs: 0, totalMs: 100 }] });
+  assert.match(whisper, /translate-track whisper progress-running/);
+});
 test('track, retry, cancellation and noise', () => {
   let html = context.renderTranslateCard(job);
   assert.match(html, /OCR 8:10 \/ 15:00 · Dịch 5:20 \/ 15:00/);
