@@ -432,3 +432,206 @@ test('error jump button cycles failed cues separately, translating cues reveal c
   assert.equal(scrollEl.innerHTML.includes('Vừa dịch'), true);
   assert.equal(scrollEl.innerHTML.includes('animate-reveal'), true);
 });
+
+test('dashboard updates do not rebuild an unchanged cue table', () => {
+  const makeEl = () => ({
+    innerHTML: '', scrollTop: 0, clientHeight: 420,
+    classList: { add() {}, remove() {} },
+    addEventListener() {}, querySelectorAll() { return []; }, querySelector() { return null; },
+  });
+  const scrollEl = makeEl();
+  const controller = TranslateDetail.createController({
+    panelEl: makeEl(), headEl: makeEl(), tabsBarEl: makeEl(), toolbarEl: makeEl(),
+    colHeadEl: makeEl(), scrollEl, jumpBtnEl: makeEl(), footEl: makeEl(),
+  });
+  const job = { id: 'stable', kind: 'translate', status: 'downloading' };
+  controller.openJob(job, { focusClose: false });
+  controller.applySnapshot({ cues: [{ idx: 1, startMs: 0, original: 'A', state: 'pending' }], signs: [] });
+  scrollEl.innerHTML = 'unchanged DOM';
+  controller.syncFromDashboard([job]);
+  assert.equal(scrollEl.innerHTML, 'unchanged DOM');
+});
+
+test('manual virtual scroll anchors the visible cue across updates and removed cues', async () => {
+  const makeEl = () => ({
+    innerHTML: '', scrollTop: 0, clientHeight: 393,
+    classList: { add() {}, remove() {} }, listeners: {},
+    addEventListener(event, handler) { this.listeners[event] = handler; },
+    querySelectorAll() { return []; }, querySelector() { return null; },
+  });
+  const scrollEl = makeEl();
+  let html = '';
+  let rows = [];
+  scrollEl.firstElementChild = { style: {} };
+  scrollEl.lastElementChild = { style: {} };
+  Object.defineProperty(scrollEl, 'innerHTML', {
+    get() { return html; },
+    set(value) {
+      html = value;
+      const spacer = value.match(/^<div style="height:([\d.]+)px"/);
+      scrollEl.firstElementChild.style.height = `${spacer ? spacer[1] : 0}px`;
+      rows = [...value.matchAll(/<div class="cue-row [^"]*" data-cue-idx="(\d+)">([\s\S]*?)(?=<div class="cue-row |<div style="height:[\d.]+px"><\/div>$)/g)].map((match) => ({
+        idx: Number(match[1]), offsetHeight: 68 + Number(match[1]) % 5 * 13 + (match[2].includes('LONG_TRANSLATION') ? 120 : 0) + (match[2].includes('just-tag') ? 20 : 0),
+      }));
+    },
+  });
+  scrollEl.querySelectorAll = (selector) => selector === '.cue-row' ? rows : [];
+  const controller = TranslateDetail.createController({
+    panelEl: makeEl(), headEl: makeEl(), tabsBarEl: makeEl(), toolbarEl: makeEl(),
+    colHeadEl: makeEl(), scrollEl, jumpBtnEl: makeEl(), footEl: makeEl(),
+  });
+  const job = { id: 'anchor', kind: 'translate', status: 'downloading' };
+  let cues = Array.from({ length: 1300 }, (_, index) => ({
+    idx: index + 1, startMs: index * 3000, original: `Cue ${index + 1}`, state: 'pending',
+  }));
+  const snapshot = () => controller.applySnapshot({ meta: { jobId: 'anchor' }, cues, signs: [] });
+  const visible = () => {
+    let top = parseFloat(scrollEl.firstElementChild.style.height) - scrollEl.scrollTop;
+    for (const row of rows) {
+      if (top + row.offsetHeight > 0) return { idx: row.idx, offset: top };
+      top += row.offsetHeight;
+    }
+    assert.fail('viewport has no rendered row');
+  };
+  const same = (before, after) => {
+    assert.equal(after.idx, before.idx);
+    assert.ok(Math.abs(after.offset - before.offset) <= 2, `${JSON.stringify({ before, after })}`);
+  };
+  controller.openJob(job, { focusClose: false });
+  snapshot();
+  scrollEl.listeners.wheel();
+  scrollEl.scrollTop = 250;
+  const beforeScroll = visible();
+  scrollEl.listeners.scroll();
+  same(beforeScroll, visible());
+  scrollEl.scrollTop = 600 * 94 + 17;
+  scrollEl.listeners.scroll();
+  const before = visible();
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  controller.syncFromDashboard([job]);
+  same(before, visible());
+  scrollEl.listeners.wheel();
+  cues = cues.map((cue) => cue.idx >= before.idx - 3 && cue.idx <= before.idx + 1
+    ? { ...cue, state: 'final', translated: 'LONG_TRANSLATION' } : cue);
+  snapshot();
+  same(before, visible());
+  assert.doesNotMatch(scrollEl.innerHTML, /just-tag/);
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.match(scrollEl.innerHTML, /just-tag/);
+  same(before, visible());
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  assert.doesNotMatch(scrollEl.innerHTML, /just-tag/);
+  same(before, visible());
+  cues = [...cues, { idx: 1301, startMs: 1300 * 3000, original: 'New', state: 'pending' }];
+  snapshot();
+  same(before, visible());
+  cues = cues.filter((cue) => cue.idx !== before.idx);
+  snapshot();
+  const nearest = visible();
+  assert.equal(nearest.idx, before.idx - 1);
+  assert.ok(Math.abs(nearest.offset - before.offset) <= 2);
+  controller.close({ restoreFocus: false });
+});
+
+test('frontier render clears skipDeltaOnce even without height changes', () => {
+  const makeEl = () => ({
+    innerHTML: '', scrollTop: 0, clientHeight: 393,
+    classList: { add() {}, remove() {} }, listeners: {},
+    addEventListener(event, handler) { this.listeners[event] = handler; },
+    querySelectorAll() { return []; }, querySelector() { return null; },
+  });
+  const scrollEl = makeEl();
+  let rows = [];
+  scrollEl.firstElementChild = { style: {} };
+  scrollEl.lastElementChild = { style: {} };
+  Object.defineProperty(scrollEl, 'innerHTML', {
+    set(value) {
+      scrollEl.firstElementChild.style.height = `${value.match(/^<div style="height:([\d.]+)px"/)?.[1] || 0}px`;
+      rows = [...value.matchAll(/data-cue-idx="(\d+)"/g)].map((match) => ({
+        idx: Number(match[1]), offsetHeight: Number(match[1]) <= 11 ? 66 : 120,
+      }));
+    },
+  });
+  scrollEl.querySelectorAll = () => rows;
+  const controller = TranslateDetail.createController({
+    panelEl: makeEl(), headEl: makeEl(), tabsBarEl: makeEl(), toolbarEl: makeEl(),
+    colHeadEl: makeEl(), scrollEl, jumpBtnEl: makeEl(), footEl: makeEl(),
+  });
+  controller.openJob({ id: 'skip', kind: 'translate', status: 'downloading' }, { focusClose: false });
+  controller.applySnapshot({ meta: { jobId: 'skip' }, signs: [], cues: Array.from({ length: 100 }, (_, index) => ({ idx: index + 1, startMs: index * 1000, original: String(index), state: 'pending' })) });
+  scrollEl.listeners.wheel();
+  scrollEl.scrollTop = 800;
+  scrollEl.listeners.scroll();
+  let offset = parseFloat(scrollEl.firstElementChild.style.height) - scrollEl.scrollTop;
+  const row = rows.find((item) => {
+    if (offset + item.offsetHeight > 0) return true;
+    offset += item.offsetHeight;
+    return false;
+  });
+  assert.equal(row?.idx, 13);
+  assert.equal(offset, -8);
+  controller.close({ restoreFocus: false });
+});
+
+for (const autoScroll of [true, false]) {
+  for (const action of ['tab', 'search']) {
+    test(`${action} reset follows frontier only when auto-scroll is ${autoScroll ? 'enabled' : 'disabled'}`, () => {
+      const makeEl = () => ({
+        innerHTML: '', scrollTop: 0, clientHeight: 420,
+        classList: { add() {}, remove() {} }, listeners: {},
+        addEventListener(event, handler) { this.listeners[event] = handler; },
+        querySelectorAll() { return []; }, querySelector() { return null; },
+      });
+      const tabsBarEl = makeEl();
+      const toolbarEl = makeEl();
+      const scrollEl = makeEl();
+      const controller = TranslateDetail.createController({
+        panelEl: makeEl(), headEl: makeEl(), tabsBarEl, toolbarEl,
+        colHeadEl: makeEl(), scrollEl, jumpBtnEl: makeEl(), footEl: makeEl(),
+      });
+      controller.openJob({ id: 'tab-search', kind: 'translate', status: 'downloading' }, { focusClose: false });
+      controller.applySnapshot({
+        meta: { jobId: 'tab-search' },
+        cues: Array.from({ length: 100 }, (_, index) => ({
+          idx: index + 1, startMs: index * 1000, original: `Cue ${index + 1}`,
+          state: 'pending', translating: index === 80,
+        })),
+        signs: [{ startMs: 0, original: 'Sign', kind: 'narrative' }],
+      });
+      controller.state.autoScroll = autoScroll;
+      const tab = (name) => tabsBarEl.listeners.click({
+        target: { closest: () => ({ getAttribute: () => name }) },
+      });
+      const search = (value) => toolbarEl.listeners.input({ target: { id: 'dpSearchInput', value } });
+      const expectPosition = () => {
+        if (autoScroll) {
+          assert.equal(scrollEl.scrollTop, 79 * 66);
+          assert.match(scrollEl.innerHTML, /data-cue-idx="81"/);
+        } else assert.equal(scrollEl.scrollTop, 0);
+      };
+      if (action === 'tab') {
+        tab('signs');
+        assert.equal(scrollEl.scrollTop, 0);
+        tab('cues');
+      } else {
+        search('#10');
+        assert.equal(scrollEl.scrollTop, 0);
+        search('');
+      }
+      expectPosition();
+      if (autoScroll) {
+        scrollEl.getBoundingClientRect = () => ({ top: 0, bottom: 420 });
+        scrollEl.querySelector = () => ({ getBoundingClientRect: () => ({ top: 800, bottom: 850 }) });
+        if (action === 'tab') {
+          tab('signs');
+          tab('cues');
+        } else {
+          search('#10');
+          search('');
+        }
+        assert.equal(scrollEl.scrollTop, 79 * 66 + 800);
+      }
+      controller.close({ restoreFocus: false });
+    });
+  }
+}

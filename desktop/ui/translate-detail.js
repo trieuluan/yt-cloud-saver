@@ -556,6 +556,12 @@ const TranslateDetail = (() => {
   }) => {
     const state = createState();
     let virtualView = null;
+    let tableSignature = null;
+    let translatedTimer = null;
+    let wheelTimer = null;
+    let wheelActive = false;
+    let pendingTableRender = false;
+    let pendingExpiry = false;
 
     const filterCues = () => {
       const q = state.search.trim().toLowerCase();
@@ -601,7 +607,7 @@ const TranslateDetail = (() => {
 
     const renderVirtualWindow = (force = false) => {
       const v = virtualView;
-      if (!v || !v.items.length || !scrollEl) return;
+      if (!v?.items?.length || !scrollEl) return;
       const top = scrollEl.scrollTop || 0;
       const h = scrollEl.clientHeight || 420;
       const first = Math.max(0, cueOffsetIndex(v.offsets, top) - 4);
@@ -669,13 +675,12 @@ const TranslateDetail = (() => {
       scrollEl.innerHTML = `<div style="height:${v.offsets[first]}px"></div>${rowsHtml}${eosHtml}<div style="height:${v.offsets[v.items.length] - v.offsets[last]}px"></div>`;
 
       const anchor = cueOffsetIndex(v.offsets, top);
-      let delta = 0;
+      const anchorOffset = v.offsets[anchor];
       let changed = false;
       scrollEl.querySelectorAll('.cue-row').forEach((row, i) => {
         const pos = first + i;
-        const measured = row.offsetHeight;
-        if (measured > 0 && Math.abs(v.heights[pos] - measured) > 0.5) {
-          if (pos < anchor) delta += measured - v.heights[pos];
+        const measured = row.getBoundingClientRect?.().height || row.offsetHeight;
+        if (measured > 0 && Math.abs(v.heights[pos] - measured) > 0.01) {
           v.heights[pos] = measured;
           changed = true;
         }
@@ -697,15 +702,30 @@ const TranslateDetail = (() => {
         for (let i = 0; i < v.items.length; i += 1) {
           v.offsets[i + 1] = v.offsets[i] + v.heights[i];
         }
-        if (delta !== 0 && !v.skipDeltaOnce) scrollEl.scrollTop = top + delta;
-        v.skipDeltaOnce = false;
+        const delta = v.offsets[anchor] - anchorOffset;
         if (scrollEl.firstElementChild) scrollEl.firstElementChild.style.height = `${v.offsets[first]}px`;
         if (scrollEl.lastElementChild) scrollEl.lastElementChild.style.height = `${v.offsets[v.items.length] - v.offsets[last]}px`;
+        if (delta !== 0 && !v.skipDeltaOnce) scrollEl.scrollTop = top + delta;
+      }
+      v.skipDeltaOnce = false;
+    };
+
+    const scheduleTranslatedExpiry = () => {
+      clearTimeout(translatedTimer);
+      const now = Date.now();
+      const next = Math.min(...Array.from(state.justTranslatedUntil.values()).filter((expiry) => expiry > now));
+      if (Number.isFinite(next)) {
+        translatedTimer = setTimeout(() => {
+          if (!state.open) return;
+          if (wheelActive) pendingExpiry = true;
+          else renderVirtualWindow(true);
+          scheduleTranslatedExpiry();
+        }, Math.max(0, next - now));
       }
     };
 
     const scrollToFrontier = () => {
-      if (!virtualView || !virtualView.items.length || !scrollEl) return;
+      if (!virtualView?.items?.length || !scrollEl) return;
       const target = computeFrontierTarget(virtualView.items);
       if (target.mode === 'bottom') {
         const viewH = scrollEl.clientHeight || 420;
@@ -876,7 +896,19 @@ const TranslateDetail = (() => {
 
     const renderTable = (vm, preserveScroll = false) => {
       if (!colHeadEl || !scrollEl) return;
+      const signature = [state.activeTab, state.search, state.activeTab === 'cues' ? state.cues : state.signs, state.focusedErrorIdx, state.meta?.activeBatchStartIdx, state.meta?.activeBatchEndIdx, vm.status, vm.sourceInfo.source];
+      if (preserveScroll && tableSignature && signature.every((value, index) => value === tableSignature[index])) return;
+      if (preserveScroll && wheelActive && (state.activeTab === 'signs' || !state.autoScroll)) {
+        pendingTableRender = true;
+        return;
+      }
+      tableSignature = signature;
       if (state.activeTab === 'signs') {
+        const oldRows = preserveScroll ? Array.from(scrollEl.querySelectorAll('.sign-row')) : [];
+        const scrollRect = scrollEl.getBoundingClientRect?.();
+        const oldIndex = oldRows.findIndex((row) => row.getBoundingClientRect().bottom > scrollRect.top);
+        const oldSign = oldIndex >= 0 ? (virtualView?.signs || [])[oldIndex] : null;
+        const oldOffset = oldIndex >= 0 ? oldRows[oldIndex].getBoundingClientRect().top - scrollRect.top : 0;
         virtualView = null;
         colHeadEl.className = 'dp-col-head dp-sign-head';
         colHeadEl.innerHTML = '<span>Thời gian</span><span>Loại</span><span>Chữ trên hình</span><span>Bản dịch / Glossary</span>';
@@ -921,6 +953,13 @@ const TranslateDetail = (() => {
               </div>`;
           }).join('');
         }
+        if (oldSign && items.length) {
+          let index = items.findIndex((item) => cueIdentityKey(item) === cueIdentityKey(oldSign));
+          if (index < 0) index = items.reduce((best, item, i) => Math.abs(item.startMs - oldSign.startMs) < Math.abs(items[best].startMs - oldSign.startMs) ? i : best, 0);
+          const row = scrollEl.querySelectorAll('.sign-row')[index];
+          if (row) scrollEl.scrollTop += row.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top - oldOffset;
+        } else if (!preserveScroll) scrollEl.scrollTop = 0;
+        virtualView = { signs: items };
         renderFooter(vm);
         updateJumpPill();
         return;
@@ -967,19 +1006,33 @@ const TranslateDetail = (() => {
 
       colHeadEl.classList.remove('hidden');
       const prevTop = scrollEl.scrollTop || 0;
-      const heights = new Float32Array(items.length);
-      const offsets = new Float32Array(items.length + 1);
+      const previous = virtualView?.items ? virtualView : null;
+      const scrollTopEdge = scrollEl.getBoundingClientRect?.().top;
+      const oldRows = preserveScroll && previous && scrollTopEdge !== undefined ? Array.from(scrollEl.querySelectorAll('.cue-row')) : [];
+      const visibleRow = oldRows.findIndex((row) => row.getBoundingClientRect().bottom > scrollTopEdge);
+      const oldAnchor = visibleRow >= 0 ? previous.first + visibleRow : preserveScroll && previous ? cueOffsetIndex(previous.offsets, prevTop) : -1;
+      const oldCue = oldAnchor >= 0 ? previous.items[oldAnchor] : null;
+      const oldOffset = visibleRow >= 0 ? scrollTopEdge - oldRows[visibleRow].getBoundingClientRect().top : oldAnchor >= 0 ? prevTop - previous.offsets[oldAnchor] : 0;
+      const measured = new Map(previous ? previous.items.map((item, i) => [cueIdentityKey(item), previous.heights[i]]) : []);
+      const heights = new Float64Array(items.length);
+      const offsets = new Float64Array(items.length + 1);
       for (let i = 0; i < items.length; i += 1) {
-        heights[i] = 66;
+        heights[i] = measured.get(cueIdentityKey(items[i])) || 66;
         offsets[i + 1] = offsets[i] + heights[i];
       }
-      virtualView = { items, heights, offsets, first: -1, last: -1 };
+      virtualView = { items, heights, offsets, first: -1, last: -1, calibrated: Boolean(previous?.calibrated) };
 
       if (state.autoScroll && !state.search.trim()) {
         scrollToFrontier();
       } else {
-        scrollEl.scrollTop = preserveScroll ? prevTop : 0;
+        let anchor = oldCue ? items.findIndex((item) => cueIdentityKey(item) === cueIdentityKey(oldCue)) : -1;
+        if (oldCue && anchor < 0) anchor = items.reduce((best, item, i) => Math.abs(item.startMs - oldCue.startMs) < Math.abs(items[best].startMs - oldCue.startMs) ? i : best, 0);
+        scrollEl.scrollTop = anchor >= 0 ? offsets[anchor] + oldOffset : (preserveScroll ? prevTop : 0);
         renderVirtualWindow(true);
+        if (visibleRow >= 0 && anchor >= 0) {
+          const row = scrollEl.querySelectorAll('.cue-row')[anchor - virtualView.first];
+          if (row) scrollEl.scrollTop = Math.ceil(scrollEl.scrollTop + row.getBoundingClientRect().top - scrollTopEdge + oldOffset);
+        }
       }
       renderFooter(vm);
       updateJumpPill();
@@ -994,6 +1047,17 @@ const TranslateDetail = (() => {
       renderTable(vm, preserveScroll);
     };
 
+    const restoreFrontier = () => {
+      scrollToFrontier();
+      const row = scrollEl?.querySelector('.cue-row.is-translating');
+      if (!row) return;
+      const bounds = scrollEl.getBoundingClientRect();
+      const rect = row.getBoundingClientRect();
+      if (rect.top >= bounds.bottom || rect.bottom <= bounds.top) {
+        scrollEl.scrollTop += rect.top - bounds.top;
+      }
+    };
+
     const openJob = (job, { matchedSub = null, triggerSelector = null, focusClose = true } = {}) => {
       if (!canOpenForJob(job)) return;
       const sameJob = state.open && state.activeJobId === job.id;
@@ -1004,6 +1068,13 @@ const TranslateDetail = (() => {
       state.jobSnapshot = job;
       state.matchedSub = matchedSub;
       if (!sameJob) {
+        clearTimeout(translatedTimer);
+        clearTimeout(wheelTimer);
+        wheelActive = false;
+        pendingTableRender = false;
+        pendingExpiry = false;
+        virtualView = null;
+        tableSignature = null;
         state.rawCursor = null;
         state.bundleCursor = null;
         state.meta = null;
@@ -1067,6 +1138,11 @@ const TranslateDetail = (() => {
 
     const close = ({ restoreFocus = true } = {}) => {
       if (!state.open) return;
+      clearTimeout(translatedTimer);
+      clearTimeout(wheelTimer);
+      wheelActive = false;
+      pendingTableRender = false;
+      pendingExpiry = false;
       state.open = false;
       state.pollInFlight = false;
       state.pendingFinalSync = false;
@@ -1098,17 +1174,23 @@ const TranslateDetail = (() => {
       state.activeTab = tab.getAttribute('data-dp-tab');
       state.search = '';
       renderAll(false);
+      if (state.activeTab === 'cues' && state.autoScroll) restoreFrontier();
     });
 
     toolbarEl?.addEventListener('input', (e) => {
       if (e.target.id === 'dpSearchInput') {
         state.search = e.target.value;
         renderTable(buildViewModel(state), false);
+        if (state.activeTab === 'cues' && state.autoScroll && !state.search.trim()) restoreFrontier();
       }
     });
 
     toolbarEl?.addEventListener('click', (e) => {
       if (e.target.closest('#dpJumpErrorBtn')) {
+        clearTimeout(wheelTimer);
+        wheelActive = false;
+        pendingTableRender = false;
+        pendingExpiry = false;
         const failedCues = state.cues.filter((c) => c.state === 'failed');
         if (!failedCues.length) return;
         const posInErr = state.errorCursor % failedCues.length;
@@ -1133,10 +1215,16 @@ const TranslateDetail = (() => {
         return;
       }
       if (e.target.closest('#dpAutoScrollBtn')) {
+        const needsRender = pendingTableRender;
+        clearTimeout(wheelTimer);
+        wheelActive = false;
+        pendingTableRender = false;
+        pendingExpiry = false;
         state.autoScroll = !state.autoScroll;
         if (state.autoScroll) {
           state.newCueCount = 0;
           state.focusedErrorIdx = null;
+          if (needsRender) renderTable(buildViewModel(state), true);
           scrollToFrontier();
         }
         const vm = buildViewModel(state);
@@ -1151,6 +1239,16 @@ const TranslateDetail = (() => {
     }, { passive: true });
 
     scrollEl?.addEventListener('wheel', () => {
+      wheelActive = true;
+      clearTimeout(wheelTimer);
+      wheelTimer = setTimeout(() => {
+        wheelActive = false;
+        if (!state.open) return;
+        if (pendingTableRender) renderTable(buildViewModel(state), true);
+        else if (pendingExpiry) renderVirtualWindow(true);
+        pendingTableRender = false;
+        pendingExpiry = false;
+      }, 160);
       if (state.activeTab === 'cues' && state.autoScroll && state.cues.length > 0) {
         state.autoScroll = false;
         const vm = buildViewModel(state);
@@ -1160,10 +1258,16 @@ const TranslateDetail = (() => {
     }, { passive: true });
 
     jumpBtnEl?.addEventListener('click', () => {
+      const needsRender = pendingTableRender;
+      clearTimeout(wheelTimer);
+      wheelActive = false;
+      pendingTableRender = false;
+      pendingExpiry = false;
       state.autoScroll = true;
       state.newCueCount = 0;
       const vm = buildViewModel(state);
       renderToolbar(vm);
+      if (needsRender) renderTable(vm, true);
       scrollToFrontier();
       updateJumpPill();
     });
@@ -1197,7 +1301,10 @@ const TranslateDetail = (() => {
       let changed = false;
       if (ok && resp) {
         changed = applySnapshot(state, resp);
-        if (changed) renderAll(!state.autoScroll);
+        if (changed) {
+          renderAll(!state.autoScroll);
+          scheduleTranslatedExpiry();
+        }
         if (token.wasTerminal) {
           state.finalSyncDone = true;
           state.pendingFinalSync = false;
@@ -1214,7 +1321,10 @@ const TranslateDetail = (() => {
       syncFromDashboard,
       applySnapshot: (resp) => {
         const changed = applySnapshot(state, resp);
-        if (changed) renderAll(!state.autoScroll);
+        if (changed) {
+          renderAll(!state.autoScroll);
+          scheduleTranslatedExpiry();
+        }
         return changed;
       },
       renderAll,
