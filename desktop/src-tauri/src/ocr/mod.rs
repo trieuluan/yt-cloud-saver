@@ -84,6 +84,8 @@ pub struct SignCue {
     pub bg_hex: String,
     pub solid_plate: bool,
     pub font_style: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_override: Option<String>,
     #[serde(default)]
     pub kind: SignKind,
     #[serde(default)]

@@ -1,0 +1,1285 @@
+'use strict';
+
+function makeCanvas(width, height) { return new OffscreenCanvas(width, height); }
+function validCurve(sag, span) { return Math.abs(sag) >= 1.5 && Math.abs(sag) <= span * 0.2; }
+function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fgDr, fgDg, fgDb, fgChroma) {
+  const rowSums = new Uint32Array((width + 1) * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) rowSums[y * (width + 1) + x + 1] = rowSums[y * (width + 1) + x] + clean[y * width + x];
+  }
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const index = y * width + x;
+      if (mask[index]) continue;
+      const pixel = index * 4;
+      const dr = data[pixel] - bgR[index], dg = data[pixel + 1] - bgG[index], db = data[pixel + 2] - bgB[index];
+      const mean = (dr + dg + db) / 3;
+      const cr = dr - mean, cg = dg - mean, cb = db - mean;
+      const chroma = Math.hypot(cr, cg, cb);
+      if (chroma < 3 || (cr * fgDr + cg * fgDg + cb * fgDb) / (chroma * fgChroma) < 0.7) continue;
+      for (let dy = -7; dy <= 7 && !mask[index]; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= height) continue;
+        const radius = Math.floor(Math.sqrt(49 - dy * dy));
+        const left = Math.max(0, x - radius), right = Math.min(width - 1, x + radius);
+        const row = ny * (width + 1);
+        if (rowSums[row + right + 1] > rowSums[row + left]) mask[index] = 1;
+      }
+    }
+  }
+}
+  function rgbLuma(r, g, b) {
+    return 0.299 * r + 0.587 * g + 0.114 * b;
+  }
+
+  function toHex(r, g, b) {
+    return '#' + [r, g, b].map(v => clamp(Math.round(v), 0, 255).toString(16).padStart(2, '0')).join('');
+  }
+
+  const ALGO_PARAMS = {
+    bgPatchRadius: 9,        // 19x19 local background percentile window
+    chromaThreshold: 22,     // fg chroma threshold to activate hue-matching
+    hueCosMin: 0.45,         // min cosine similarity for chromatic ink
+    lumContrastMin: 24,      // min signed luminance delta from local bg
+    colorDistMin: 30,        // min Euclidean RGB distance from local bg
+    dilateRadiusSq: 2,       // <= sqrt(2) px dilation (~1.4px) to kill halo without blotchiness
+    inpaintPasses: 8,        // harmonic smoothing passes inside mask
+    angleMinDeg: -35,
+    angleMaxDeg: 35,
+    angleStepDeg: 1,
+    acceptScoreMin: 65,      // >= 65 => use new style, < 65 => fallback
+    minReadableFontPx: 9.5
+  };
+
+  function hexToRgb(hex) {
+    let clean = /^#[\da-f]{3}([\da-f]{3})?$/i.test(hex || '') ? hex.slice(1) : '000000';
+    if (clean.length === 3) clean = [...clean].map((digit) => digit + digit).join('');
+    return {
+      r: parseInt(clean.slice(0, 2), 16),
+      g: parseInt(clean.slice(2, 4), 16),
+      b: parseInt(clean.slice(4, 6), 16)
+    };
+  }
+
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+  }
+
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function pickFontFamily(fontStyle) {
+    if (fontStyle === 'handwritten') return '"Marker Felt", "Comic Sans MS", "Segoe UI", sans-serif';
+    if (fontStyle === 'serif') {
+      return 'Georgia, "Times New Roman", "Noto Serif", serif';
+    }
+    return '-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", sans-serif';
+  }
+
+  function runNewAlgorithm(sourceCanvas, cue) {
+    const t0 = performance.now();
+    const W = sourceCanvas.width;
+    const H = sourceCanvas.height;
+    const fullCtx = sourceCanvas.getContext('2d');
+    const fullImg = fullCtx.getImageData(0, 0, W, H).data;
+
+    const rx = clamp(Math.round((cue.xPct / 100) * W), 0, W - 2);
+    const ry = clamp(Math.round((cue.yPct / 100) * H), 0, H - 2);
+    const rw = clamp(Math.round((cue.wPct / 100) * W), 2, W - rx);
+    const rh = clamp(Math.round((cue.hPct / 100) * H), 2, H - ry);
+
+    const roiImg = fullCtx.getImageData(rx, ry, rw, rh);
+    const data = roiImg.data;
+    const nPix = rw * rh;
+
+    const fg = hexToRgb(cue.fgHex);
+    const bg = hexToRgb(cue.bgHex);
+    const fgLum = rgbLuma(fg.r, fg.g, fg.b);
+    const bgLum = rgbLuma(bg.r, bg.g, bg.b);
+    const fgIsDarker = fgLum < bgLum;
+
+    const fgDr = fg.r - fgLum, fgDg = fg.g - fgLum, fgDb = fg.b - fgLum;
+    const fgChroma = Math.hypot(fgDr, fgDg, fgDb);
+    const chromaSeparation = Math.hypot(fgDr - (bg.r - bgLum), fgDg - (bg.g - bgLum), fgDb - (bg.b - bgLum));
+    const isChromaticInk = fgChroma > ALGO_PARAMS.chromaThreshold && chromaSeparation >= 12;
+
+    // Step 1: Estimate local background surface
+    const cell = ALGO_PARAMS.bgPatchRadius;
+    const gw = Math.max(2, Math.ceil(rw / cell));
+    const gh = Math.max(2, Math.ceil(rh / cell));
+    const gridR = new Float32Array(gw * gh);
+    const gridG = new Float32Array(gw * gh);
+    const gridB = new Float32Array(gw * gh);
+    const tmpLum = new Float32Array(cell * cell * 4);
+    const tmpIdx = new Int32Array(cell * cell * 4);
+
+    for (let gy = 0; gy < gh; gy++) {
+      for (let gx = 0; gx < gw; gx++) {
+        const x0 = clamp(gx * cell - Math.floor(cell / 2), 0, rw - 1);
+        const y0 = clamp(gy * cell - Math.floor(cell / 2), 0, rh - 1);
+        const x1 = clamp(x0 + cell * 2, 1, rw);
+        const y1 = clamp(y0 + cell * 2, 1, rh);
+        let cnt = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const p = (y * rw + x) * 4;
+            tmpLum[cnt] = rgbLuma(data[p], data[p + 1], data[p + 2]);
+            tmpIdx[cnt] = p;
+            cnt++;
+          }
+        }
+        const order = Array.from({ length: cnt }, (_, k) => k);
+        order.sort((a, b) => tmpLum[a] - tmpLum[b]);
+        const q = fgIsDarker ? 0.78 : 0.22;
+        const pickIdx = tmpIdx[order[clamp(Math.floor(cnt * q), 0, cnt - 1)]];
+        const gi = gy * gw + gx;
+        gridR[gi] = data[pickIdx];
+        gridG[gi] = data[pickIdx + 1];
+        gridB[gi] = data[pickIdx + 2];
+      }
+    }
+
+    const localBgR = new Float32Array(nPix);
+    const localBgG = new Float32Array(nPix);
+    const localBgB = new Float32Array(nPix);
+    for (let y = 0; y < rh; y++) {
+      const fy = (y / rh) * (gh - 1);
+      const y0 = Math.floor(fy), y1 = Math.min(gh - 1, y0 + 1), ty = fy - y0;
+      for (let x = 0; x < rw; x++) {
+        const fx = (x / rw) * (gw - 1);
+        const x0 = Math.floor(fx), x1 = Math.min(gw - 1, x0 + 1), tx = fx - x0;
+        const i00 = y0 * gw + x0, i10 = y0 * gw + x1, i01 = y1 * gw + x0, i11 = y1 * gw + x1;
+        const idx = y * rw + x;
+        localBgR[idx] = (gridR[i00]*(1-tx) + gridR[i10]*tx)*(1-ty) + (gridR[i01]*(1-tx) + gridR[i11]*tx)*ty;
+        localBgG[idx] = (gridG[i00]*(1-tx) + gridG[i10]*tx)*(1-ty) + (gridG[i01]*(1-tx) + gridG[i11]*tx)*ty;
+        localBgB[idx] = (gridB[i00]*(1-tx) + gridB[i10]*tx)*(1-ty) + (gridB[i01]*(1-tx) + gridB[i11]*tx)*ty;
+      }
+    }
+
+    // Step 2: Candidate stroke detection + Connected-component separation (borders & non-text)
+    const rawMask = new Uint8Array(nPix);
+    const contrastMask = new Uint8Array(nPix); // any high-contrast non-bg pixel (for obstacle detection)
+
+    for (let i = 0; i < nPix; i++) {
+      const p = i * 4;
+      const r = data[p], g = data[p + 1], b = data[p + 2];
+      const br = localBgR[i], bgc = localBgG[i], bb = localBgB[i];
+      const lum = rgbLuma(r, g, b);
+      const bLum = rgbLuma(br, bgc, bb);
+      const signedContrast = fgIsDarker ? (bLum - lum) : (lum - bLum);
+      const colorDist = Math.hypot(r - br, g - bgc, b - bb);
+
+      if (colorDist >= ALGO_PARAMS.colorDistMin || Math.abs(lum - bLum) >= ALGO_PARAMS.lumContrastMin) {
+        contrastMask[i] = 1;
+      }
+      if (signedContrast < ALGO_PARAMS.lumContrastMin && colorDist < ALGO_PARAMS.colorDistMin) continue;
+
+      if (isChromaticInk) {
+        const dr = r - lum, dg = g - lum, db = b - lum;
+        const chroma = Math.hypot(dr, dg, db);
+        if (chroma < 14) continue;
+        const cosSim = (dr * fgDr + dg * fgDg + db * fgDb) / (chroma * fgChroma);
+        if (cosSim >= ALGO_PARAMS.hueCosMin && colorDist >= ALGO_PARAMS.colorDistMin * 0.8) {
+          rawMask[i] = 1;
+        }
+      } else {
+        const dr = r - lum, dg = g - lum, db = b - lum;
+        const chroma = Math.hypot(dr, dg, db);
+        if (signedContrast >= ALGO_PARAMS.lumContrastMin && chroma < 55) {
+          rawMask[i] = 1;
+        }
+      }
+    }
+
+    // Extract connected components with shape & color stats
+    const visited = new Uint8Array(nPix);
+    const queue = new Int32Array(nPix);
+    const components = [];
+
+    for (let i = 0; i < nPix; i++) {
+      if (!rawMask[i] || visited[i]) continue;
+      let head = 0, tail = 0;
+      queue[tail++] = i;
+      visited[i] = 1;
+      let minX = rw, maxX = -1, minY = rh, maxY = -1;
+      let sumR = 0, sumG = 0, sumB = 0, touchesEdge = false;
+
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % rw, cy = (cur / rw) | 0;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+        if (cx <= 1 || cx >= rw - 2 || cy <= 1 || cy >= rh - 2) touchesEdge = true;
+        const cp = cur * 4;
+        sumR += data[cp]; sumG += data[cp + 1]; sumB += data[cp + 2];
+
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = cx + dx, ny = cy + dy;
+            if (nx < 0 || nx >= rw || ny < 0 || ny >= rh) continue;
+            const ni = ny * rw + nx;
+            if (rawMask[ni] && !visited[ni]) {
+              visited[ni] = 1;
+              queue[tail++] = ni;
+            }
+          }
+        }
+      }
+
+      if (tail < (isChromaticInk ? 1 : 2)) continue;
+      const cw = maxX - minX + 1, ch = maxY - minY + 1;
+      const fillRatio = tail / (cw * ch);
+      const meanR = sumR / tail, meanG = sumG / tail, meanB = sumB / tail;
+      components.push({
+        pixels: queue.slice(0, tail),
+        area: tail, cw, ch, minX, maxX, minY, maxY,
+        fillRatio, touchesEdge,
+        meanR, meanG, meanB,
+        meanLum: rgbLuma(meanR, meanG, meanB)
+      });
+    }
+
+    // Find dominant ink color from compact, interior (non-border) components
+    const interiorComps = components.filter(c =>
+      !c.touchesEdge && c.cw < rw * 0.45 && c.ch < rh * 0.6
+    );
+    const refComps = interiorComps.length > 0 ? interiorComps : components;
+    let domR = fg.r, domG = fg.g, domB = fg.b, domArea = 0;
+    if (refComps.length > 0) {
+      let sR = 0, sG = 0, sB = 0;
+      for (const c of refComps) {
+        sR += c.meanR * c.area;
+        sG += c.meanG * c.area;
+        sB += c.meanB * c.area;
+        domArea += c.area;
+      }
+      domR = sR / domArea; domG = sG / domArea; domB = sB / domArea;
+    }
+    const domLum = rgbLuma(domR, domG, domB);
+
+    // Filter out borders, edge-touching frames, and color-outlier non-text objects
+    const cleanMask = new Uint8Array(nPix);
+    let strokeCount = 0;
+    let rejectedNonTextArea = 0;
+    const keptComps = [];
+
+    for (const c of components) {
+      const isLongThinHoriz = c.cw > rw * 0.55 && c.ch <= 7;
+      const isLongThinVert = c.ch > rh * 0.55 && c.cw <= 7;
+      const isHollowFrame = c.cw > rw * 0.50 && c.ch > rh * 0.50 && c.fillRatio < 0.16;
+      const isEdgeFrame = c.touchesEdge && (c.cw > rw * 0.45 || c.ch > rh * 0.45) && c.fillRatio < 0.20;
+      const colorDiffDom = Math.hypot(c.meanR - domR, c.meanG - domG, c.meanB - domB);
+      const lumDiffDom = Math.abs(c.meanLum - domLum);
+      const isColorOutlier = refComps.length > 0 && colorDiffDom > 65 && lumDiffDom > 50;
+
+      if (isLongThinHoriz || isLongThinVert || isHollowFrame || isEdgeFrame || isColorOutlier) {
+        rejectedNonTextArea += c.area;
+        continue;
+      }
+      if (c.area >= 4) {
+        keptComps.push(c);
+        for (let k = 0; k < c.pixels.length; k++) cleanMask[c.pixels[k]] = 1;
+        strokeCount += c.area;
+      }
+    }
+
+    // Also absorb tiny 2-3px ink-colored specks near kept text components
+    if (keptComps.length > 0) {
+      let tMinX = rw, tMaxX = 0, tMinY = rh, tMaxY = 0;
+      for (const c of keptComps) {
+        if (c.minX < tMinX) tMinX = c.minX;
+        if (c.maxX > tMaxX) tMaxX = c.maxX;
+        if (c.minY < tMinY) tMinY = c.minY;
+        if (c.maxY > tMaxY) tMaxY = c.maxY;
+      }
+      for (const c of components) {
+        if (c.area >= 4) continue;
+        const nearText = c.maxX >= tMinX - 14 && c.minX <= tMaxX + 14 && c.maxY >= tMinY - 14 && c.minY <= tMaxY + 14;
+        const colorDiffDom = Math.hypot(c.meanR - domR, c.meanG - domG, c.meanB - domB);
+        if (nearText && colorDiffDom <= 55) {
+          for (let k = 0; k < c.pixels.length; k++) cleanMask[c.pixels[k]] = 1;
+          strokeCount += c.area;
+        }
+      }
+    }
+
+    // Obstacle mask = high-contrast non-bg pixels NOT in cleanMask (e.g. stick figure, borders)
+    const obstacleMask = new Uint8Array(nPix);
+    for (let i = 0; i < nPix; i++) {
+      if (contrastMask[i] && !cleanMask[i]) obstacleMask[i] = 1;
+    }
+
+    // Measure original stroke thickness using BOTH horizontal & vertical runs (take smaller to avoid horizontal-bar bias)
+    const hRuns = [], vRuns = [];
+    for (let y = 0; y < rh; y++) {
+      let run = 0;
+      for (let x = 0; x < rw; x++) {
+        if (cleanMask[y * rw + x]) run++;
+        else if (run > 0) { hRuns.push(run); run = 0; }
+      }
+      if (run > 0) hRuns.push(run);
+    }
+    for (let x = 0; x < rw; x++) {
+      let run = 0;
+      for (let y = 0; y < rh; y++) {
+        if (cleanMask[y * rw + x]) run++;
+        else if (run > 0) { vRuns.push(run); run = 0; }
+      }
+      if (run > 0) vRuns.push(run);
+    }
+    hRuns.sort((a, b) => a - b);
+    vRuns.sort((a, b) => a - b);
+    const medH = hRuns.length > 0 ? hRuns[Math.floor(hRuns.length * 0.45)] : 2;
+    const medV = vRuns.length > 0 ? vRuns[Math.floor(vRuns.length * 0.45)] : 2;
+    const medianRun = Math.min(medH, medV);
+    let inferredWeight = 400;
+    if (medianRun >= 4.0) inferredWeight = 700;
+    else if (medianRun >= 3.0) inferredWeight = 600;
+    else if (medianRun >= 2.2) inferredWeight = 500;
+
+    // Sample true ink color from ERODED stroke core (top 10% highest-contrast interior pixels)
+    const coreSamples = [];
+    for (let y = 1; y < rh - 1; y++) {
+      for (let x = 1; x < rw - 1; x++) {
+        const i = y * rw + x;
+        if (!cleanMask[i]) continue;
+        const isInterior = cleanMask[i - 1] && cleanMask[i + 1] && cleanMask[i - rw] && cleanMask[i + rw];
+        if (isInterior) {
+          const p = i * 4;
+          const dist = Math.hypot(data[p] - localBgR[i], data[p + 1] - localBgG[i], data[p + 2] - localBgB[i]);
+          coreSamples.push({ dist, r: data[p], g: data[p + 1], b: data[p + 2] });
+        }
+      }
+    }
+    if (coreSamples.length < 12) {
+      coreSamples.length = 0;
+      for (let i = 0; i < nPix; i++) {
+        if (cleanMask[i]) {
+          const p = i * 4;
+          const dist = Math.hypot(data[p] - localBgR[i], data[p + 1] - localBgG[i], data[p + 2] - localBgB[i]);
+          coreSamples.push({ dist, r: data[p], g: data[p + 1], b: data[p + 2] });
+        }
+      }
+      coreSamples.sort((a, b) => b.dist - a.dist);
+      coreSamples.length = Math.max(4, Math.floor(coreSamples.length * 0.10));
+    } else {
+      coreSamples.sort((a, b) => b.dist - a.dist);
+      coreSamples.length = Math.max(4, Math.floor(coreSamples.length * 0.20));
+    }
+
+    let sampledFgHex = cue.fgHex;
+    if (coreSamples.length >= 4) {
+      const midSample = coreSamples[Math.floor(coreSamples.length * 0.25)];
+      sampledFgHex = toHex(midSample.r, midSample.g, midSample.b);
+    }
+
+    // Dilate cleanMask gently (<= sqrt(2) px) to remove anti-aliased fringe without blotchiness
+    const inpaintMask = new Uint8Array(nPix);
+    for (let y = 0; y < rh; y++) {
+      for (let x = 0; x < rw; x++) {
+        if (!cleanMask[y * rw + x]) continue;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx * dx + dy * dy > ALGO_PARAMS.dilateRadiusSq) continue;
+            const nx = x + dx, ny = y + dy;
+            if (nx >= 0 && nx < rw && ny >= 0 && ny < rh) {
+              inpaintMask[ny * rw + nx] = 1;
+            }
+          }
+        }
+      }
+    }
+
+    if (isChromaticInk) {
+      expandChromaticMask(inpaintMask, cleanMask, rw, rh, data, localBgR, localBgG, localBgB, fgDr, fgDg, fgDb, fgChroma);
+    }
+
+    // Refine obstacleMask: exclude inpaintMask (anti-aliased fringe) & tiny <16px specks
+    const obsRaw = new Uint8Array(nPix);
+    for (let i = 0; i < nPix; i++) {
+      if (contrastMask[i] && !inpaintMask[i]) obsRaw[i] = 1;
+    }
+    obstacleMask.fill(0);
+    const obsVis = new Uint8Array(nPix);
+    for (let i = 0; i < nPix; i++) {
+      if (!obsRaw[i] || obsVis[i]) continue;
+      let head = 0, tail = 0;
+      queue[tail++] = i;
+      obsVis[i] = 1;
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % rw, cy = (cur / rw) | 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = cx + dx, ny = cy + dy;
+            if (nx < 0 || nx >= rw || ny < 0 || ny >= rh) continue;
+            const ni = ny * rw + nx;
+            if (obsRaw[ni] && !obsVis[ni]) { obsVis[ni] = 1; queue[tail++] = ni; }
+          }
+        }
+      }
+      if (tail >= 16) {
+        for (let k = 0; k < tail; k++) obstacleMask[queue[k]] = 1;
+      }
+    }
+
+    // Background uniformity & raw clutter stats on unmasked pixels (!inpaintMask, including pattern/obstacles)
+    const residuals = [];
+    const rawColorDists = [];
+    let edgeHits = 0, edgeSamples = 0;
+    const medBgR = localBgR[Math.floor(nPix / 2)], medBgG = localBgG[Math.floor(nPix / 2)], medBgB = localBgB[Math.floor(nPix / 2)];
+    for (let y = 0; y < rh - 1; y++) {
+      for (let x = 0; x < rw - 1; x++) {
+        const i = y * rw + x;
+        if (inpaintMask[i]) continue;
+        const p = i * 4;
+        const lum = rgbLuma(data[p], data[p + 1], data[p + 2]);
+        const bLum = rgbLuma(localBgR[i], localBgG[i], localBgB[i]);
+        if (!obstacleMask[i]) residuals.push(Math.abs(lum - bLum));
+        rawColorDists.push(Math.hypot(data[p] - medBgR, data[p + 1] - medBgG, data[p + 2] - medBgB));
+        const pR = (i + 1) * 4, pD = (i + rw) * 4;
+        const gx = Math.abs(lum - rgbLuma(data[pR], data[pR + 1], data[pR + 2]));
+        const gy = Math.abs(lum - rgbLuma(data[pD], data[pD + 1], data[pD + 2]));
+        if (gx + gy > 20) edgeHits++;
+        edgeSamples++;
+      }
+    }
+    residuals.sort((a, b) => a - b);
+    const bgMad = residuals.length > 0 ? residuals[Math.floor(residuals.length * 0.5)] : 30;
+    const bgP85 = residuals.length > 0 ? residuals[Math.floor(residuals.length * 0.85)] : 40;
+    const edgeDensity = edgeSamples > 0 ? edgeHits / edgeSamples : 1;
+    const rawDistMean = rawColorDists.length > 0 ? rawColorDists.reduce((a, b) => a + b, 0) / rawColorDists.length : 50;
+
+    // Step 3: Inpaint masked pixels (onion-peel + harmonic + real local texture transfer)
+    const outData = new Uint8ClampedArray(data);
+    const filled = new Uint8Array(nPix);
+    for (let i = 0; i < nPix; i++) filled[i] = inpaintMask[i] ? 0 : 1;
+
+    let remaining = 1, safety = 0;
+    while (remaining > 0 && safety < 40) {
+      remaining = 0;
+      safety++;
+      const nextFilled = [];
+      for (let y = 0; y < rh; y++) {
+        for (let x = 0; x < rw; x++) {
+          const i = y * rw + x;
+          if (filled[i]) continue;
+          let sumW = 0, sumR = 0, sumG = 0, sumB = 0;
+          for (let dy = -2; dy <= 2; dy++) {
+            for (let dx = -2; dx <= 2; dx++) {
+              if (dx === 0 && dy === 0) continue;
+              const nx = x + dx, ny = y + dy;
+              if (nx < 0 || nx >= rw || ny < 0 || ny >= rh) continue;
+              const ni = ny * rw + nx;
+              if (!filled[ni]) continue;
+              const w = 1 / (dx * dx + dy * dy);
+              const np = ni * 4;
+              sumW += w;
+              sumR += outData[np] * w;
+              sumG += outData[np + 1] * w;
+              sumB += outData[np + 2] * w;
+            }
+          }
+          if (sumW > 0) nextFilled.push([i, sumR / sumW, sumG / sumW, sumB / sumW]);
+          else remaining++;
+        }
+      }
+      if (nextFilled.length === 0) break;
+      for (const [i, r, g, b] of nextFilled) {
+        const p = i * 4;
+        outData[p] = r; outData[p + 1] = g; outData[p + 2] = b;
+        filled[i] = 1;
+      }
+    }
+
+    for (let pass = 0; pass < ALGO_PARAMS.inpaintPasses; pass++) {
+      for (let y = 1; y < rh - 1; y++) {
+        for (let x = 1; x < rw - 1; x++) {
+          const i = y * rw + x;
+          if (!inpaintMask[i]) continue;
+          const p = i * 4;
+          const pL = (i - 1) * 4, pR = (i + 1) * 4, pU = (i - rw) * 4, pD = (i + rw) * 4;
+          outData[p]     = (outData[pL]     + outData[pR]     + outData[pU]     + outData[pD]) * 0.25;
+          outData[p + 1] = (outData[pL + 1] + outData[pR + 1] + outData[pU + 1] + outData[pD + 1]) * 0.25;
+          outData[p + 2] = (outData[pL + 2] + outData[pR + 2] + outData[pU + 2] + outData[pD + 2]) * 0.25;
+        }
+      }
+    }
+
+    // Subtle local grain matched to bgMad
+    const rng = mulberry32(rw * 131 + rh * 17);
+    const grainAmp = Math.min(3.5, bgMad * 0.55);
+    for (let i = 0; i < nPix; i++) {
+      if (!inpaintMask[i]) continue;
+      const p = i * 4;
+      const noise = (rng() + rng() - 1) * grainAmp;
+      outData[p]     = clamp(outData[p] + noise, 0, 255);
+      outData[p + 1] = clamp(outData[p + 1] + noise, 0, 255);
+      outData[p + 2] = clamp(outData[p + 2] + noise, 0, 255);
+    }
+
+    // Measure post-inpaint residual & boundary continuity
+    let postDiffSum = 0, postCount = 0;
+    let ringResidueHits = 0, ringCount = 0;
+    for (let y = 1; y < rh - 1; y++) {
+      for (let x = 1; x < rw - 1; x++) {
+        const i = y * rw + x;
+        const p = i * 4;
+        const lum = rgbLuma(outData[p], outData[p + 1], outData[p + 2]);
+        const bLum = rgbLuma(localBgR[i], localBgG[i], localBgB[i]);
+        if (inpaintMask[i]) {
+          postDiffSum += Math.abs(lum - bLum);
+          postCount++;
+        } else if (inpaintMask[i-1] || inpaintMask[i+1] || inpaintMask[i-rw] || inpaintMask[i+rw]) {
+          ringCount++;
+          const signed = fgIsDarker ? (bLum - lum) : (lum - bLum);
+          if (signed > ALGO_PARAMS.lumContrastMin * 0.85) ringResidueHits++;
+        }
+      }
+    }
+    const postResidual = postCount > 0 ? postDiffSum / postCount : 0;
+    const residueRatio = ringCount > 0 ? ringResidueHits / ringCount : 0;
+
+    // Step 4: Auto-infer tilt angle, line count, alignment, and quadratic curve
+    const pts = [];
+    for (let y = 0; y < rh; y++) {
+      for (let x = 0; x < rw; x++) {
+        if (cleanMask[y * rw + x]) pts.push(x, y);
+      }
+    }
+
+    let bestAngleDeg = 0, bestEnergy = -1;
+    const cx0 = rw / 2, cy0 = rh / 2;
+    const histSize = Math.ceil(Math.hypot(rw, rh)) + 4;
+    const hist = new Float32Array(histSize);
+
+    if (pts.length >= 20) {
+      for (let deg = ALGO_PARAMS.angleMinDeg; deg <= ALGO_PARAMS.angleMaxDeg; deg += ALGO_PARAMS.angleStepDeg) {
+        const rad = -deg * Math.PI / 180;
+        const cosA = Math.cos(rad), sinA = Math.sin(rad);
+        hist.fill(0);
+        for (let k = 0; k < pts.length; k += 2) {
+          const dx = pts[k] - cx0, dy = pts[k + 1] - cy0;
+          const ryRot = dx * sinA + dy * cosA + histSize / 2;
+          hist[clamp(Math.round(ryRot), 0, histSize - 1)] += 1;
+        }
+        let energy = 0;
+        for (let b = 0; b < histSize; b++) energy += hist[b] * hist[b];
+        if (energy > bestEnergy) {
+          bestEnergy = energy;
+          bestAngleDeg = deg;
+        }
+      }
+    }
+
+    const radBest = -bestAngleDeg * Math.PI / 180;
+    const cosB = Math.cos(radBest), sinB = Math.sin(radBest);
+    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+    const rotPtsU = [], rotPtsV = [];
+    for (let k = 0; k < pts.length; k += 2) {
+      const dx = pts[k] - cx0, dy = pts[k + 1] - cy0;
+      const u = dx * cosB - dy * sinB;
+      const v = dx * sinB + dy * cosB;
+      rotPtsU.push(u); rotPtsV.push(v);
+      if (u < minU) minU = u;
+      if (u > maxU) maxU = u;
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+
+    // Auto-detect number of lines & alignment from vertical projection at bestAngleDeg
+    const vSpan = Math.max(1, Math.ceil(maxV - minV + 1));
+    const vProj = new Float32Array(vSpan);
+    for (let k = 0; k < rotPtsV.length; k++) {
+      const bin = clamp(Math.floor(rotPtsV[k] - minV), 0, vSpan - 1);
+      vProj[bin] += 1;
+    }
+    const maxVProj = Math.max(...vProj, 1);
+    const lineBands = [];
+    let inBand = false, bandStart = 0;
+    for (let b = 0; b < vSpan; b++) {
+      const active = vProj[b] >= maxVProj * 0.12;
+      if (active && !inBand) { inBand = true; bandStart = b; }
+      else if (!active && inBand) {
+        if (b - bandStart >= 4) lineBands.push([minV + bandStart, minV + b - 1]);
+        inBand = false;
+      }
+    }
+    if (inBand && vSpan - bandStart >= 4) lineBands.push([minV + bandStart, minV + vSpan - 1]);
+    const inferredLineCount = Math.max(1, lineBands.length);
+
+    let inferredAlign = 'center';
+    if (inferredLineCount >= 2) {
+      const lineStats = lineBands.map(([vLo, vHi]) => {
+        let lMinU = Infinity, lMaxU = -Infinity;
+        for (let k = 0; k < rotPtsV.length; k++) {
+          if (rotPtsV[k] >= vLo && rotPtsV[k] <= vHi) {
+            if (rotPtsU[k] < lMinU) lMinU = rotPtsU[k];
+            if (rotPtsU[k] > lMaxU) lMaxU = rotPtsU[k];
+          }
+        }
+        return { left: lMinU, center: (lMinU + lMaxU) * 0.5 };
+      });
+      const leftSpread = Math.max(...lineStats.map(s => s.left)) - Math.min(...lineStats.map(s => s.left));
+      const centerSpread = Math.max(...lineStats.map(s => s.center)) - Math.min(...lineStats.map(s => s.center));
+      if (leftSpread < 10 && centerSpread > leftSpread * 1.4) inferredAlign = 'left';
+    }
+
+    // Direct quadratic centerline fit for 1-line text (captures curve even if curved!)
+    let curveSagitta = 0, curveSlopeB = 0;
+    if (inferredLineCount === 1 && rotPtsU.length >= 40 && (maxU - minU) > 30) {
+      const bins = 8;
+      const binU = [], binV = [];
+      const spanU = maxU - minU;
+      const midU = (minU + maxU) * 0.5;
+      const midV = (minV + maxV) * 0.5;
+      for (let b = 0; b < bins; b++) {
+        const uLo = minU + (b / bins) * spanU;
+        const uHi = minU + ((b + 1) / bins) * spanU;
+        const vs = [];
+        for (let k = 0; k < rotPtsU.length; k++) {
+          if (rotPtsU[k] >= uLo && rotPtsU[k] <= uHi) vs.push(rotPtsV[k]);
+        }
+        if (vs.length >= 4) {
+          vs.sort((a, b) => a - b);
+          binU.push((uLo + uHi) * 0.5 - midU);
+          binV.push(vs[Math.floor(vs.length * 0.5)] - midV);
+        }
+      }
+      if (binU.length >= 5) {
+        // Fit v = a*u^2 + b*u + c (3x3 normal equations)
+        let s0=binU.length, s1=0, s2=0, s3=0, s4=0, sv=0, suv=0, su2v=0;
+        for (let i = 0; i < binU.length; i++) {
+          const u = binU[i], v = binV[i], u2 = u*u;
+          s1 += u; s2 += u2; s3 += u2*u; s4 += u2*u2;
+          sv += v; suv += u*v; su2v += u2*v;
+        }
+        // Solve 3x3 Gaussian elimination
+        const M = [
+          [s4, s3, s2, su2v],
+          [s3, s2, s1, suv],
+          [s2, s1, s0, sv]
+        ];
+        for (let r = 0; r < 3; r++) {
+          let piv = r;
+          for (let r2 = r + 1; r2 < 3; r2++) if (Math.abs(M[r2][r]) > Math.abs(M[piv][r])) piv = r2;
+          [M[r], M[piv]] = [M[piv], M[r]];
+          if (Math.abs(M[r][r]) < 1e-8) continue;
+          for (let r2 = 0; r2 < 3; r2++) {
+            if (r2 === r) continue;
+            const f = M[r2][r] / M[r][r];
+            for (let c = r; c < 4; c++) M[r2][c] -= f * M[r][c];
+          }
+        }
+        const aCoef = Math.abs(M[0][0]) > 1e-8 ? M[0][3] / M[0][0] : 0;
+        const bCoef = Math.abs(M[1][1]) > 1e-8 ? M[1][3] / M[1][1] : 0;
+        const halfW = spanU * 0.5;
+        const sag = aCoef * halfW * halfW;
+        if (validCurve(sag, spanU)) {
+          curveSagitta = sag;
+          curveSlopeB = bCoef;
+        }
+      }
+    }
+
+    // Step 5: Detect safe background bounds across FULL height/width of text block
+    const textCenterU = (minU + maxU) * 0.5;
+    const textCenterV = (minV + maxV) * 0.5;
+    const textCenterX = rx + cx0 + textCenterU * cosB + textCenterV * sinB;
+    const textCenterY = ry + cy0 - textCenterU * sinB + textCenterV * cosB;
+
+    const cIdx = clamp(Math.round(textCenterY - ry), 0, rh - 1) * rw + clamp(Math.round(textCenterX - rx), 0, rw - 1);
+    const refBgR = localBgR[cIdx], refBgG = localBgG[cIdx], refBgB = localBgB[cIdx];
+
+    function scanSafeDistBand(du, dv, perpU, perpV, halfSpan, maxSteps) {
+      let minSafe = maxSteps;
+      const offsets = [-halfSpan, -halfSpan * 0.5, 0, halfSpan * 0.5, halfSpan];
+      for (const off of offsets) {
+        const ox = textCenterX + perpU * off;
+        const oy = textCenterY + perpV * off;
+        let raySafe = 0;
+        for (let s = 2; s <= maxSteps; s += 2) {
+          const px = Math.round(ox + du * s);
+          const py = Math.round(oy + dv * s);
+          if (px < 3 || px >= W - 3 || py < 3 || py >= H - 3) break;
+          const lx = px - rx, ly = py - ry;
+          const inRoi = (lx >= 0 && lx < rw && ly >= 0 && ly < rh);
+          if (inRoi && obstacleMask[ly * rw + lx]) break;
+          const isStroke = inRoi && (cleanMask[ly * rw + lx] || inpaintMask[ly * rw + lx]);
+          if (!isStroke) {
+            const fp = (py * W + px) * 4;
+            const distRef = Math.hypot(fullImg[fp] - refBgR, fullImg[fp + 1] - refBgG, fullImg[fp + 2] - refBgB);
+            if (distRef > 38) break;
+          }
+          raySafe = s;
+        }
+        if (raySafe < minSafe) minSafe = raySafe;
+      }
+      return minSafe;
+    }
+
+    const ux = cosB, uy = -sinB;
+    const vx = sinB, vy = cosB;
+    const halfTextH = Math.max(6, (maxV - minV) * 0.45);
+    const halfTextW = Math.max(12, (maxU - minU) * 0.45);
+    const safeLeft = scanSafeDistBand(-ux, -uy, vx, vy, halfTextH, Math.round(W * 0.35));
+    const safeRight = scanSafeDistBand(ux, uy, vx, vy, halfTextH, Math.round(W * 0.35));
+    const safeUp = scanSafeDistBand(-vx, -vy, ux, uy, halfTextW, Math.round(H * 0.25));
+    const safeDown = scanSafeDistBand(vx, vy, ux, uy, halfTextW, Math.round(H * 0.25));
+
+    let obstacleSafeDown = safeDown;
+    for (let u = minU - 4; u <= maxU + 4; u += 4) {
+      for (let v = textCenterV + 4; v <= rh; v += 2) {
+        const lx = Math.round(cx0 + u * cosB + v * sinB);
+        const ly = Math.round(cy0 - u * sinB + v * cosB);
+        if (lx >= 0 && lx < rw && ly >= 0 && ly < rh && obstacleMask[ly * rw + lx]) {
+          obstacleSafeDown = Math.min(obstacleSafeDown, Math.max(4, v - textCenterV - 3));
+          break;
+        }
+      }
+    }
+
+    const maxAvailH = Math.max(16, Math.min(safeUp + obstacleSafeDown - 6, Math.max((maxV - minV) * 1.35, safeUp + obstacleSafeDown - 8)));
+
+    // Compute font sizing & punctuation-first line wrapping
+    const tmpCtx = makeCanvas(10, 10).getContext('2d');
+    const inferredFont = Math.abs(curveSagitta) >= 5 && Math.abs(curveSagitta) >= (maxU - minU) * 0.025
+      ? 'handwritten' : cue.fontStyle;
+    const fontFamily = pickFontFamily(cue.fontOverride && cue.fontOverride !== 'auto' ? cue.fontOverride : inferredFont);
+    const rawWords = cue.translated.split(/\s+/);
+
+    function wrapWithPunctuation(fontPx, maxW, targetLines) {
+      tmpCtx.font = `${inferredWeight} ${fontPx}px ${fontFamily}`;
+      if (targetLines === 1) return [cue.translated];
+      if (targetLines === 2) {
+        // 1. Prioritize breaking after punctuation (. ! ? · , ;)
+        let bestPunct = null, bestPunctRank = -1, bestPunctDiff = Infinity;
+        for (let i = 1; i < rawWords.length; i++) {
+          const prev = rawWords[i - 1];
+          const cur = rawWords[i];
+          let rank = 0;
+          let l1Words = rawWords.slice(0, i);
+          let l2Words = rawWords.slice(i);
+          if (cur === '·') {
+            rank = 3;
+            l2Words = rawWords.slice(i + 1); // drop '·' when breaking at '·'
+          } else if (/[.!?]$/.test(prev)) {
+            rank = 3;
+          } else if (prev.endsWith('·')) {
+            rank = 3;
+            l1Words = [...rawWords.slice(0, i - 1), prev.slice(0, -1)]; // drop trailing '·'
+          } else if (/[,;]$/.test(prev)) {
+            rank = 2;
+          }
+          if (rank === 0 || l2Words.length === 0) continue;
+          const l1 = l1Words.join(' ').trim();
+          const l2 = l2Words.join(' ').trim();
+          const w1 = tmpCtx.measureText(l1).width;
+          const w2 = tmpCtx.measureText(l2).width;
+          if (w1 <= maxW && w2 <= maxW) {
+            const diff = Math.abs(w1 - w2);
+            if (rank > bestPunctRank || (rank === bestPunctRank && diff < bestPunctDiff)) {
+              bestPunctRank = rank;
+              bestPunctDiff = diff;
+              bestPunct = [l1, l2];
+            }
+          }
+        }
+        if (bestPunct) return bestPunct;
+
+        // 2. Balanced word split fallback
+        let bestSplit = null, bestDiff = Infinity;
+        for (let i = 1; i < rawWords.length; i++) {
+          const l1 = rawWords.slice(0, i).join(' ');
+          const l2 = rawWords.slice(i).join(' ');
+          const w1 = tmpCtx.measureText(l1).width;
+          const w2 = tmpCtx.measureText(l2).width;
+          if (w1 <= maxW && w2 <= maxW) {
+            const diff = Math.abs(w1 - w2);
+            if (diff < bestDiff) { bestDiff = diff; bestSplit = [l1, l2]; }
+          }
+        }
+        if (bestSplit) return bestSplit;
+      }
+      // Greedy fallback for 3+ lines
+      const lines = [];
+      let line = '';
+      for (const w of rawWords) {
+        if (w === '·' && line) { lines.push(line); line = ''; continue; }
+        const test = line ? line + ' ' + w : w;
+        if (tmpCtx.measureText(test).width <= maxW) line = test;
+        else { if (line) lines.push(line); line = w; }
+      }
+      if (line) lines.push(line);
+      return lines;
+    }
+
+    const origLineH = (maxV - minV) / inferredLineCount;
+    const origHalfW = (maxU - minU) * 0.5;
+    let fontSize = ALGO_PARAMS.minReadableFontPx;
+    let finalLines = [cue.translated];
+    let foundFit = false;
+    let bestLayoutScore = -1;
+
+    for (const tryLines of [inferredLineCount, inferredLineCount + 1, inferredLineCount + 2]) {
+      let fs = Math.min(24, origLineH * 1.04, Math.max(ALGO_PARAMS.minReadableFontPx, maxAvailH / (tryLines * 1.15)));
+      while (fs >= ALGO_PARAMS.minReadableFontPx) {
+        const sidePad = Math.max(4, 0.5 * fs);
+        const safeW = Math.max(30, (safeLeft + safeRight) - 2 * sidePad);
+        const wrapped = wrapWithPunctuation(fs, safeW, tryLines);
+        tmpCtx.font = `${inferredWeight} ${fs}px ${fontFamily}`;
+        const widest = Math.max(...wrapped.map(l => tmpCtx.measureText(l).width));
+        const totalH = wrapped.length * fs * 1.18;
+        if (widest <= safeW && totalH <= maxAvailH) {
+          const sameLineBonus = (tryLines === inferredLineCount && fs >= ALGO_PARAMS.minReadableFontPx) ? 12 : 0;
+          const layoutPriority = fs + sameLineBonus;
+          if (layoutPriority > bestLayoutScore) {
+            bestLayoutScore = layoutPriority;
+            fontSize = fs;
+            finalLines = wrapped;
+            foundFit = true;
+          }
+          break;
+        }
+        fs -= 0.5;
+      }
+    }
+    if (!foundFit) {
+      fontSize = ALGO_PARAMS.minReadableFontPx;
+      const sidePad = Math.max(4, 0.5 * fontSize);
+      const safeW = Math.max(30, (safeLeft + safeRight) - 2 * sidePad);
+      finalLines = wrapWithPunctuation(fontSize, safeW, inferredLineCount + 2);
+    }
+
+    let sentencePreferred = false;
+    if (foundFit && inferredLineCount === 2) {
+      const sentenceBreak = rawWords.findIndex((word, index) => index < rawWords.length - 1 && /[.!?]$/.test(word));
+      if (sentenceBreak >= 0) {
+        const sentences = [rawWords.slice(0, sentenceBreak + 1).join(' '), rawWords.slice(sentenceBreak + 1).join(' ')];
+        for (let size = fontSize; size >= fontSize * 0.75; size -= 0.5) {
+          tmpCtx.font = `${inferredWeight} ${size}px ${fontFamily}`;
+          const width = Math.max(...sentences.map(line => tmpCtx.measureText(line).width));
+          const available = Math.max(30, safeLeft + safeRight - 2 * Math.max(4, 0.5 * size));
+          if (width <= available && 2 * size * 1.18 <= maxAvailH) {
+            fontSize = size;
+            finalLines = sentences;
+            sentencePreferred = true;
+            break;
+          }
+        }
+      }
+    }
+
+    // Compute exact horizontal placement inside [-safeLeft + sidePad, +safeRight - sidePad]
+    const sidePad = Math.max(4, 0.5 * fontSize);
+    tmpCtx.font = `${inferredWeight} ${fontSize}px ${fontFamily}`;
+    let renderedW = Math.max(...finalLines.map(l => tmpCtx.measureText(l).width));
+    const safeMinU = -safeLeft + sidePad;
+    const safeMaxU = safeRight - sidePad;
+    let blockCenterU = 0;
+    let blockLeftU = -renderedW * 0.5;
+    if (inferredAlign === 'left') {
+      blockLeftU = clamp(-origHalfW, safeMinU, Math.max(safeMinU, safeMaxU - renderedW));
+      blockCenterU = blockLeftU + renderedW * 0.5;
+    } else {
+      blockCenterU = clamp(0, safeMinU + renderedW * 0.5, Math.max(safeMinU + renderedW * 0.5, safeMaxU - renderedW * 0.5));
+      blockLeftU = blockCenterU - renderedW * 0.5;
+    }
+    // Vertical placement inside [-safeUp + 3, +obstacleSafeDown - 3]
+    const originalLineSpacing = lineBands.length === 2 ? (lineBands[1][0] + lineBands[1][1] - lineBands[0][0] - lineBands[0][1]) * 0.5 : 0;
+    let lineAdvance = sentencePreferred ? Math.max(fontSize * 1.18, Math.min(originalLineSpacing, maxAvailH - fontSize)) : fontSize * 1.18;
+    const totalTextH = sentencePreferred ? fontSize + (finalLines.length - 1) * lineAdvance : finalLines.length * fontSize * 1.18;
+    let blockCenterV = clamp(0, -safeUp + 3 + totalTextH * 0.5, Math.max(-safeUp + 3 + totalTextH * 0.5, obstacleSafeDown - 3 - totalTextH * 0.5));
+
+    // Helper: render text onto any 2D context with given offset & size
+    function drawTranslatedText(ctx, centerOffsetU, leftOffsetU, centerOffsetV, lines, fSize, forceCenter) {
+      ctx.save();
+      ctx.translate(textCenterX, textCenterY);
+      ctx.rotate(bestAngleDeg * Math.PI / 180);
+      ctx.fillStyle = sampledFgHex;
+      ctx.globalAlpha = 0.96;
+      ctx.textBaseline = 'middle';
+      ctx.font = `${inferredWeight} ${fSize}px ${fontFamily}`;
+
+      const lineH = sentencePreferred && lines.length === 2 && fSize === fontSize ? lineAdvance : fSize * 1.18;
+      const startY = centerOffsetV - lineH * (lines.length - 1) / 2;
+
+      if (lines.length === 1 && Math.abs(curveSagitta) >= 1.5) {
+        const text = lines[0];
+        const totW = ctx.measureText(text).width;
+        const halfW = totW * 0.5;
+        let curX = centerOffsetU - halfW;
+        ctx.textAlign = 'center';
+        for (const ch of Array.from(text)) {
+          const cw = ctx.measureText(ch).width;
+          const midX = curX + cw * 0.5;
+          const norm = halfW > 0 ? (midX - centerOffsetU) / halfW : 0;
+          const dy = curveSagitta * (norm * norm - 0.35) + curveSlopeB * (midX - centerOffsetU);
+          const slope = (halfW > 0 ? (2 * curveSagitta * norm) / halfW : 0) + curveSlopeB;
+          ctx.save();
+          ctx.translate(midX, startY + dy);
+          ctx.rotate(Math.atan(slope));
+          ctx.fillText(ch, 0, 0);
+          ctx.restore();
+          curX += cw;
+        }
+      } else {
+        const align = forceCenter ? 'center' : inferredAlign;
+        ctx.textAlign = align;
+        const drawX = align === 'left' ? leftOffsetU : centerOffsetU;
+        lines.forEach((line, idx) => {
+          ctx.fillText(line, drawX, startY + idx * lineH);
+        });
+      }
+      ctx.restore();
+    }
+
+    const placementClass = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const lx = x - rx, ly = y - ry;
+        const inRoi = lx >= 0 && lx < rw && ly >= 0 && ly < rh;
+        const local = ly * rw + lx, index = y * W + x, pixel = index * 4;
+        if (inRoi && obstacleMask[local]) placementClass[index] = 2;
+        else if (!(inRoi && inpaintMask[local]) && Math.hypot(fullImg[pixel] - refBgR, fullImg[pixel + 1] - refBgG, fullImg[pixel + 2] - refBgB) > 38) placementClass[index] = 1;
+      }
+    }
+    const placementNear = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (x < 3 || x >= W - 3 || y < 3 || y >= H - 3 || placementClass[y * W + x - 3] || placementClass[y * W + x + 3] || placementClass[(y - 3) * W + x] || placementClass[(y + 3) * W + x]) placementNear[y * W + x] = 1;
+      }
+    }
+    const maskCanvas = makeCanvas(W, H);
+    const mCtx = maskCanvas.getContext('2d', { willReadFrequently: true });
+    // Post-placement pixel verification on transparent canvas
+    function verifyPlacedTextPixels(centerOffsetU, leftOffsetU, centerOffsetV, lines, fSize, forceCenter) {
+      mCtx.clearRect(0, 0, W, H);
+      drawTranslatedText(mCtx, centerOffsetU, leftOffsetU, centerOffsetV, lines, fSize, forceCenter);
+      mCtx.font = `${inferredWeight} ${fSize}px ${fontFamily}`;
+      const widest = Math.max(...lines.map((line) => mCtx.measureText(line).width));
+      const radius = Math.ceil(Math.hypot(widest + 4 * fSize, lines.length * Math.max(lineAdvance, fSize * 1.2) + Math.abs(curveSagitta) * 2) + Math.abs(centerOffsetU) + Math.abs(leftOffsetU) + Math.abs(centerOffsetV));
+      const x0 = Math.max(0, Math.floor(textCenterX - radius)), y0 = Math.max(0, Math.floor(textCenterY - radius));
+      const x1 = Math.min(W, Math.ceil(textCenterX + radius)), y1 = Math.min(H, Math.ceil(textCenterY + radius));
+      if (x1 <= x0 || y1 <= y0) return { totalTextPx: 0, overflowPx: 1, obstacleTouchPx: 0, nearEdgePx: 0, nearEndPx: 0 };
+      const mData = mCtx.getImageData(x0, y0, x1 - x0, y1 - y0).data;
+      const endThreshold = centerOffsetU + mCtx.measureText(lines[0]).width * 0.5 - fSize * 1.5;
+      const startThreshold = centerOffsetU - mCtx.measureText(lines[0]).width * 0.5 + fSize * 1.5;
+      let totalTextPx = 0, overflowPx = 0, obstacleTouchPx = 0, nearEdgePx = 0, nearEndPx = 0;
+
+      const clearance = Math.max(3, Math.ceil(fSize * 0.35));
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const a = mData[((y - y0) * (x1 - x0) + x - x0) * 4 + 3];
+          if (a <= 20) continue;
+          totalTextPx++;
+          if (x < rx || x >= rx + rw || y < ry || y >= ry + rh) { overflowPx++; continue; }
+          if (x < 3 || x >= W - 3 || y < 3 || y >= H - 3) { overflowPx++; continue; }
+          const classification = placementClass[y * W + x];
+          if (classification === 2) { obstacleTouchPx++; continue; }
+          if (classification === 1) { overflowPx++; continue; }
+          // Check < 3px clearance from background edge or obstacle
+          if (placementNear[y * W + x] || x < clearance || y < clearance || x >= W - clearance || y >= H - clearance || placementClass[y * W + x - clearance] || placementClass[y * W + x + clearance] || placementClass[(y - clearance) * W + x] || placementClass[(y + clearance) * W + x]) {
+            nearEdgePx++;
+            const localU = (x - textCenterX) * cosB - (y - textCenterY) * sinB;
+            if (localU > endThreshold || localU < startThreshold) nearEndPx++;
+          }
+        }
+      }
+      return { totalTextPx, overflowPx, obstacleTouchPx, nearEdgePx, nearEndPx };
+    }
+
+    const sliceHeights = [];
+    const sliceCount = Math.max(8, Math.ceil((maxU - minU) / 12));
+    const bands = inferredLineCount > 1 ? lineBands : [[minV, maxV]];
+    for (const [bandTop, bandBottom] of bands) {
+      for (let slice = 0; slice < sliceCount; slice++) {
+        const values = [];
+        for (let point = 0; point < rotPtsU.length; point++) {
+          const u = rotPtsU[point], v = rotPtsV[point];
+          if (u < minU + slice * (maxU - minU) / sliceCount || u >= minU + (slice + 1) * (maxU - minU) / sliceCount || v < bandTop || v > bandBottom) continue;
+          const normalized = (u - (minU + maxU) * 0.5) / Math.max(1, (maxU - minU) * 0.5);
+          values.push(v - curveSagitta * normalized * normalized - curveSlopeB * (u - (minU + maxU) * 0.5));
+        }
+        if (values.length >= 6) {
+          values.sort((a, b) => a - b);
+          sliceHeights.push(values[Math.floor((values.length - 1) * 0.95)] - values[Math.floor((values.length - 1) * 0.05)] + 1);
+        }
+      }
+    }
+    sliceHeights.sort((a, b) => a - b);
+    const originalInkHeight = sliceHeights.length ? sliceHeights[Math.floor(sliceHeights.length / 2)] : origLineH;
+
+    let curveBest = null;
+    if (inferredLineCount === 1 && Math.abs(curveSagitta) >= 1.5) {
+      let curvedFit = false;
+      for (let size = Math.min(24, originalInkHeight * 1.55); size >= ALGO_PARAMS.minReadableFontPx && !curvedFit; size -= 0.5) {
+        tmpCtx.font = `${inferredWeight} ${size}px ${fontFamily}`;
+        const ink = tmpCtx.measureText(cue.translated);
+        if (ink.actualBoundingBoxAscent + ink.actualBoundingBoxDescent < originalInkHeight * 0.65) break;
+        for (let up = 0; up <= Math.max(18, originalInkHeight * 1.2); up += 2) {
+          for (const horizontal of [0, -4, 4, -8, 8, -12, 12]) {
+            const check = verifyPlacedTextPixels(horizontal, horizontal - ink.width * 0.5, -up, [cue.translated], size, true);
+            const penalty = check.overflowPx + check.obstacleTouchPx + check.nearEdgePx;
+            if (!curveBest || penalty < curveBest.penalty) curveBest = { size, up, horizontal, penalty, ...check };
+            if (!check.overflowPx && !check.obstacleTouchPx && !check.nearEndPx && check.nearEdgePx <= check.totalTextPx * 0.02) {
+              fontSize = size; finalLines = [cue.translated]; renderedW = ink.width;
+              blockCenterU = horizontal; blockLeftU = horizontal - ink.width * 0.5; blockCenterV = -up;
+              foundFit = true; curvedFit = true; break;
+            }
+          }
+          if (curvedFit) break;
+        }
+      }
+    }
+    if (!sentencePreferred && inferredLineCount === 2) {
+      const split = rawWords.findIndex((word, index) => index < rawWords.length - 1 && /[.!?]$/.test(word));
+      if (split >= 0) {
+        const sentences = [rawWords.slice(0, split + 1).join(' '), rawWords.slice(split + 1).join(' ')];
+        const oldSize = fontSize, oldAdvance = lineAdvance;
+        const startSize = Math.min(24, origLineH * 1.04);
+        sentencePreferred = true;
+        let sentenceFit = false;
+        for (let size = startSize; size >= startSize * 0.75 && size >= ALGO_PARAMS.minReadableFontPx && !sentenceFit; size -= 0.5) {
+          fontSize = size;
+          lineAdvance = Math.max(size * 1.18, Math.min(originalLineSpacing, maxAvailH - size));
+          tmpCtx.font = `${inferredWeight} ${size}px ${fontFamily}`;
+          const width = Math.max(...sentences.map(line => tmpCtx.measureText(line).width));
+          const left = inferredAlign === 'left' ? -origHalfW : -width * 0.5;
+          const center = inferredAlign === 'left' ? left + width * 0.5 : 0;
+          for (const vertical of [0, -2, 2, -4, 4]) {
+            const check = verifyPlacedTextPixels(center, left, vertical, sentences, size, false);
+            if (!check.overflowPx && !check.obstacleTouchPx && !check.nearEdgePx) {
+              finalLines = sentences; renderedW = width; blockLeftU = left;
+              blockCenterU = center; blockCenterV = vertical; foundFit = true; sentenceFit = true; break;
+            }
+          }
+        }
+        if (!sentenceFit) { fontSize = oldSize; lineAdvance = oldAdvance; sentencePreferred = false; }
+      }
+    }
+    const pxCheck = verifyPlacedTextPixels(blockCenterU, blockLeftU, blockCenterV, finalLines, fontSize, false);
+
+    // Step 6: 4-part Self-Scoring (0..100)
+    const strokeRatio = strokeCount / nPix;
+    const bgUniformityScore = clamp(
+      35 * (1 - Math.max(0, bgMad - 2.0) / 10 - Math.max(0, edgeDensity - 0.08) / 0.28 - Math.max(0, rawDistMean - 18) / 45),
+      0, 35
+    );
+
+    let strokeCleanScore = 25;
+    if (strokeRatio < 0.004) strokeCleanScore = 4;
+    else if (strokeRatio > 0.28) strokeCleanScore = Math.max(0, 25 - (strokeRatio - 0.28) * 110);
+    strokeCleanScore -= Math.min(10, residueRatio * 45);
+    strokeCleanScore -= Math.min(18, (rejectedNonTextArea / Math.max(1, strokeCount)) * 5);
+    strokeCleanScore = clamp(strokeCleanScore, 0, 25);
+
+    const inpaintQualityScore = clamp(20 * (1 - Math.max(0, postResidual - 2.2) / 12), 0, 20);
+
+    tmpCtx.font = `${inferredWeight} ${fontSize}px ${fontFamily}`;
+    const placedInk = tmpCtx.measureText(finalLines.join(' '));
+    const fontScaleRatio = originalInkHeight > 0 ? (placedInk.actualBoundingBoxAscent + placedInk.actualBoundingBoxDescent) / originalInkHeight : 1;
+    let layoutFitScore = 20;
+    const pixelFailed = (pxCheck.overflowPx > 0 || pxCheck.obstacleTouchPx > 0 || pxCheck.nearEndPx > 0);
+    if (pixelFailed) {
+      layoutFitScore = 0;
+    } else {
+      if (!foundFit) layoutFitScore -= 10;
+      if (fontScaleRatio < 0.65) layoutFitScore -= Math.min(10, (0.65 - fontScaleRatio) * 28);
+      if (pxCheck.nearEdgePx > 0) layoutFitScore -= Math.min(8, Math.ceil(pxCheck.nearEdgePx / 4));
+    }
+    layoutFitScore = clamp(layoutFitScore, 0, 20);
+
+    const totalScore = Math.round(bgUniformityScore + strokeCleanScore + inpaintQualityScore + layoutFitScore);
+    const layoutFailed = !foundFit || fontScaleRatio < 0.65 || layoutFitScore < 1;
+    const useNew = !pixelFailed && !layoutFailed && totalScore >= ALGO_PARAMS.acceptScoreMin;
+
+    let reason = '';
+    if (pixelFailed) {
+      reason = `Chữ mới tràn nền (${pxCheck.overflowPx} px) hoặc chạm vật cản (${pxCheck.obstacleTouchPx} px) -> loại bỏ, quay về kiểu hiện tại.`;
+    } else if (layoutFailed && bgUniformityScore >= 16) {
+      reason = 'Chữ không vừa hoặc nhỏ hơn 65% chữ gốc -> quay về kiểu hiện tại.';
+    } else if (useNew && totalScore >= 85) {
+      reason = `Nền đồng đều (${Math.round(bgUniformityScore)}/35), tách nét sạch, lấp mịn và chữ vừa khung (${Math.round(layoutFitScore)}/20).`;
+    } else if (useNew) {
+      reason = `Nền có vân/nhăn nhẹ (${Math.round(bgUniformityScore)}/35) nhưng đủ điều kiện dùng kiểu mới.`;
+    } else if (bgUniformityScore < 16) {
+      reason = `Nền quá rối/nhiều họa tiết (${Math.round(bgUniformityScore)}/35) -> quay về kiểu hiện tại.`;
+    } else {
+      reason = `Tách nét/lấp nền hoặc bố cục chưa đạt (${totalScore}/100) -> quay về kiểu hiện tại.`;
+    }
+
+    // Step 7: Render final image
+    let outCanvas = null;
+    let patchRect = null;
+    if (useNew) {
+      const lowCanvas = makeCanvas(W, H);
+      const lowCtx = lowCanvas.getContext('2d');
+      const patch = new Uint8ClampedArray(outData);
+      for (let i = 0; i < nPix; i++) {
+        const x = i % rw, y = Math.floor(i / rw);
+        patch[i * 4 + 3] = !inpaintMask[i] ? 0 : x === 0 || y === 0 || x === rw - 1 || y === rh - 1 || !inpaintMask[i - 1] || !inpaintMask[i + 1] || !inpaintMask[i - rw] || !inpaintMask[i + rw] ? 224 : 255;
+      }
+      lowCtx.putImageData(new ImageData(patch, rw, rh), rx, ry);
+      drawTranslatedText(lowCtx, blockCenterU, blockLeftU, blockCenterV, finalLines, fontSize, false);
+      const alpha = lowCtx.getImageData(0, 0, W, H).data;
+      let left = W, top = H, right = 0, bottom = 0;
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        if (alpha[(y * W + x) * 4 + 3]) { left = Math.min(left, x); top = Math.min(top, y); right = Math.max(right, x); bottom = Math.max(bottom, y); }
+      }
+      left = Math.max(0, left - 2); top = Math.max(0, top - 2);
+      right = Math.min(W, right + 3); bottom = Math.min(H, bottom + 3);
+      patchRect = { x: left / W, y: top / H, width: (right - left) / W, height: (bottom - top) / H };
+      outCanvas = makeCanvas((right - left) * 3, (bottom - top) * 3);
+      const outCtx = outCanvas.getContext('2d');
+      const background = makeCanvas(rw, rh);
+      background.getContext('2d').putImageData(new ImageData(patch, rw, rh), 0, 0);
+      outCtx.scale(3, 3);
+      outCtx.translate(-left, -top);
+      outCtx.drawImage(background, rx, ry);
+      drawTranslatedText(outCtx, blockCenterU, blockLeftU, blockCenterV, finalLines, fontSize, false);
+    }
+
+    const elapsedMs = +(performance.now() - t0).toFixed(2);
+    return {
+      outCanvas,
+      patchRect,
+      elapsedMs,
+      totalScore,
+      useNew,
+      reason,
+      metrics: {
+        bgUniformityScore: Math.round(bgUniformityScore),
+        strokeCleanScore: Math.round(strokeCleanScore),
+        inpaintQualityScore: Math.round(inpaintQualityScore),
+        layoutFitScore: Math.round(layoutFitScore),
+        strokePct: +(strokeRatio * 100).toFixed(2),
+        bgMad: +bgMad.toFixed(2),
+        edgeDensity: +edgeDensity.toFixed(3),
+        rawDistMean: +rawDistMean.toFixed(1),
+        postResidual: +postResidual.toFixed(2),
+        angleDeg: bestAngleDeg,
+        curveSagitta: +curveSagitta.toFixed(2),
+        inferredFont,
+        inferredLineCount,
+        inferredAlign,
+        inferredWeight,
+        fontSize: +fontSize.toFixed(1),
+        originalInkHeight: +originalInkHeight.toFixed(1),
+        originalLineSpacing: +originalLineSpacing.toFixed(1),
+        lineAdvance: +lineAdvance.toFixed(1),
+        fontScaleRatio: +fontScaleRatio.toFixed(2),
+        curveBest,
+        finalLines,
+        sampledFgHex,
+        rejectedNonTextArea,
+        pxCheck,
+      }
+    };
+  }
+
+
+if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope) {
+  self.onmessage = async ({ data }) => {
+    try {
+      const canvas = makeCanvas(data.image.width, data.image.height);
+      canvas.getContext('2d').drawImage(data.image, 0, 0);
+      data.image.close?.();
+      const result = runNewAlgorithm(canvas, data.cue);
+      const patch = result.outCanvas ? result.outCanvas.transferToImageBitmap() : null;
+      self.postMessage({ id: data.id, useNew: result.useNew, metrics: result.metrics, elapsedMs: result.elapsedMs, patch, patchRect: result.patchRect }, patch ? [patch] : []);
+    } catch (error) { self.postMessage({ id: data.id, error: String(error) }); }
+  };
+}
+
+const SignBlend = (() => {
+  function framesMatch(first, second) {
+    if (!first || !second || first.length !== 48 * 27 * 4 || second.length !== first.length) return false;
+    let total = 0, changed = 0;
+    for (let index = 0; index < first.length; index += 4) {
+      const difference = (Math.abs(first[index] - second[index]) + Math.abs(first[index + 1] - second[index + 1]) + Math.abs(first[index + 2] - second[index + 2])) / 3;
+      total += difference;
+      if (difference > 24) changed++;
+    }
+    return total / (48 * 27) <= 7 && changed / (48 * 27) <= 0.08;
+  }
+
+  class Client {
+    constructor(workerFactory = () => new Worker('sign-blend.js')) {
+      this.workerFactory = workerFactory;
+      this.worker = null;
+      this.pending = new Map();
+      this.cache = new Map();
+      this.bytes = 0;
+      this.sequence = 0;
+    }
+    request(image, cue) {
+      return new Promise((resolve) => {
+        try {
+          if (!this.worker) {
+            this.worker = this.workerFactory();
+            this.worker.onmessage = ({ data }) => {
+              const pending = this.pending.get(data.id);
+              if (!pending) { data.patch?.close?.(); return; }
+              clearTimeout(pending.timer);
+              this.pending.delete(data.id);
+              if (data.useNew && data.patch && data.patchRect) pending.resolve(data);
+              else { data.patch?.close?.(); pending.resolve(null); }
+            };
+            this.worker.onerror = () => this.stopWorker();
+          }
+          const id = ++this.sequence;
+          const timer = setTimeout(() => this.stopWorker(), 3000);
+          this.pending.set(id, { resolve, timer });
+          this.worker.postMessage({ id, image, cue }, [image]);
+        } catch {
+          image?.close?.();
+          this.stopWorker();
+          resolve(null);
+        }
+      });
+    }
+    get(key, sample) {
+      const value = this.cache.get(key);
+      if (!value || !framesMatch(value.sample, sample)) return null;
+      this.cache.delete(key); this.cache.set(key, value);
+      return value.result;
+    }
+    put(key, sample, result) {
+      if (!result?.patch) return false;
+      const bytes = result.patch.width * result.patch.height * 4;
+      if (this.cache.has(key)) this.evict(key);
+      if (bytes > 24 * 1024 * 1024) { result.patch.close?.(); return false; }
+      this.cache.set(key, { sample: new Uint8ClampedArray(sample), result, bytes });
+      this.bytes += bytes;
+      while (this.cache.size > 12 || this.bytes > 24 * 1024 * 1024) this.evict(this.cache.keys().next().value);
+      return true;
+    }
+    evict(key) {
+      const value = this.cache.get(key);
+      if (!value) return;
+      value.result.patch.close?.(); this.bytes -= value.bytes; this.cache.delete(key);
+    }
+    stopWorker() {
+      this.worker?.terminate(); this.worker = null;
+      for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.resolve(null); }
+      this.pending.clear();
+    }
+    destroy() { this.stopWorker(); for (const key of this.cache.keys()) this.evict(key); }
+  }
+  return { framesMatch, Client, validCurve, expandChromaticMask };
+})();
+if (typeof window !== 'undefined') window.SignBlend = SignBlend;
+if (typeof module !== 'undefined') module.exports = SignBlend;

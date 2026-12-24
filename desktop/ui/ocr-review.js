@@ -315,6 +315,7 @@ if (typeof document !== 'undefined') {
   let fileName, bundle, filter, viewState, renderedViewState, currentKey, staged, history, busy, message, opener, zoomTrigger, token;
   let previewFilter = 'all', previewSearch = '', saveError = '', backups = [], backupLimit = null, pendingBackupAction = null;
   let hideDecorativeSigns = true, signOverlayPreview = false;
+  let signPreviewClient = null, signPreviewTimer = null, signPreviewVersion = 0;
   let onlyPending = false, visibleKeys = [];
   let listScrollTop = 0, listFilter, listOnlyPending, openedKey;
   let bulkMenuOpen = false;
@@ -533,6 +534,82 @@ if (typeof document !== 'undefined') {
 
   const findItem = (items, keyStr) => items.find((it) => OcrReview.key(it) === keyStr) || items[0] || null;
 
+  const scheduleSignPreview = () => {
+    clearTimeout(signPreviewTimer);
+    const version = ++signPreviewVersion;
+    const stage = panel.querySelector('[data-sign-stage]');
+    const box = stage?.querySelector('.sign-overlay-sim');
+    const img = panel.querySelector('[data-frame-source="sign"]');
+    if (!signOverlayPreview || !stage || !box || !img) return;
+    stage.querySelector('[data-sign-patch]')?.remove();
+    box.style.display = '';
+    box.textContent = panel.querySelector('#sign-edit-vi')?.value || '';
+    signPreviewTimer = setTimeout(async () => {
+      const item = allSigns().find((entry) => OcrReview.key(entry) === currentKey);
+      const text = panel.querySelector('#sign-edit-vi')?.value?.trim();
+      const notice = panel.querySelector('[data-sign-motion-status]');
+      if (!item || !text || !img.naturalWidth || !window.SignBlend || (typeof latestPlayerPrefs !== 'undefined' && latestPlayerPrefs.signStyle === 'box')) return;
+      const current = () => version === signPreviewVersion && stage.isConnected && signOverlayPreview;
+      const cue = { ...item.cue, translated: text, fontOverride: panel.querySelector('#sign-edit-font')?.value || 'auto' };
+      const loadImage = (url) => new Promise((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image); image.onerror = reject; image.src = url;
+      });
+      const frame = (position) => {
+        const key = `frame:sign:${item.index}:${position}`;
+        if (!evidenceCache.has(key)) evidenceCache.set(key, invoke('recover_ocr_frame', { fileName, videoId: bundle.videoId, source: 'sign', index: item.index, position }).catch((error) => { evidenceCache.delete(key); throw error; }));
+        return evidenceCache.get(key).then(loadImage);
+      };
+      try {
+        let source = img;
+        const frames = await Promise.all(['start', 'middle', 'end'].map(frame)).catch(() => null);
+        if (!current()) return;
+        if (frames) {
+          const [start, middle, end] = frames;
+          if (!current()) return;
+          const sample = (image) => {
+            const canvas = document.createElement('canvas'); canvas.width = 48; canvas.height = 27;
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            const left = Math.max(0, (Number(cue.xPct) - Number(cue.wPct) * 0.25) / 100);
+            const top = Math.max(0, (Number(cue.yPct) - Number(cue.hPct) * 0.25) / 100);
+            const right = Math.min(1, (Number(cue.xPct) + Number(cue.wPct) * 1.25) / 100);
+            const bottom = Math.min(1, (Number(cue.yPct) + Number(cue.hPct) * 1.25) / 100);
+            ctx.drawImage(image, left * image.naturalWidth, top * image.naturalHeight, (right - left) * image.naturalWidth, (bottom - top) * image.naturalHeight, 0, 0, 48, 27);
+            return ctx.getImageData(0, 0, 48, 27).data;
+          };
+          const reference = sample(middle);
+          if (!window.SignBlend.framesMatch(reference, sample(start)) || !window.SignBlend.framesMatch(reference, sample(end))) {
+            if (notice) notice.textContent = 'Cảnh chuyển động; dùng hộp che.';
+            syncSignFrameStages();
+            return;
+          }
+          source = middle;
+          img.addEventListener('load', syncSignFrameStages, { once: true });
+          img.src = middle.src;
+          if (notice) notice.textContent = '';
+        } else {
+          if (notice) notice.textContent = 'Chưa kiểm được chuyển động; Theater có thể dùng hộp.';
+          syncSignFrameStages();
+        }
+        const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = Math.max(1, Math.round(640 * source.naturalHeight / source.naturalWidth));
+        canvas.getContext('2d').drawImage(source, 0, 0, canvas.width, canvas.height);
+        const image = await createImageBitmap(canvas);
+        if (!current()) { image.close(); return; }
+        signPreviewClient ||= new window.SignBlend.Client();
+        const result = await signPreviewClient.request(image, cue);
+        if (!current()) { result?.patch?.close?.(); return; }
+        if (!result) return;
+        const patch = document.createElement('canvas');
+        patch.dataset.signPatch = '';
+        patch.width = result.patch.width; patch.height = result.patch.height;
+        patch.getContext('2d').drawImage(result.patch, 0, 0);
+        result.patch.close?.();
+        Object.assign(patch.style, { position: 'absolute', left: `${result.patchRect.x * 100}%`, top: `${result.patchRect.y * 100}%`, width: `${result.patchRect.width * 100}%`, height: `${result.patchRect.height * 100}%`, pointerEvents: 'none' });
+        stage.appendChild(patch); box.style.display = 'none';
+      } catch {}
+    }, 250);
+  };
+
   const syncSignFrameStages = () => {
     if (!panel?.querySelectorAll) return;
     for (const stage of panel.querySelectorAll('[data-sign-stage]')) {
@@ -601,6 +678,12 @@ if (typeof document !== 'undefined') {
 
   let frameResizeObserver = null;
   const hydrateEvidenceImages = () => {
+    if (signResizeObserver) {
+      signResizeObserver.disconnect();
+      signResizeObserver.observe(panel);
+      const viewport = panel.querySelector('.sign-frame-viewport');
+      if (viewport) signResizeObserver.observe(viewport);
+    }
     for (const img of panel.querySelectorAll('[data-evidence]')) {
       const file = img.dataset.evidence;
       if (!file) continue;
@@ -653,7 +736,7 @@ if (typeof document !== 'undefined') {
           const wrap = img.parentElement.querySelector('[data-frame-status-wrap]');
           if (wrap && wrap !== status) wrap.remove();
           else status?.remove();
-          if (source === 'sign') syncSignFrameStages();
+          if (source === 'sign') { syncSignFrameStages(); scheduleSignPreview(); }
         };
         img.addEventListener?.('load', loaded, { once: true });
         img.addEventListener?.('error', () => fail(new Error('Không thể tải ảnh')), { once: true });
@@ -963,6 +1046,7 @@ if (typeof document !== 'undefined') {
     const status = signStatusOf(item);
     const origText = st?.original || s.original;
     const viText = st?.translated ?? s.translated ?? '';
+    const fontOverride = st?.fontOverride ?? s.fontOverride ?? 'auto';
     const statusBadge = status === 'approved'
       ? '<span class="sub-badge sub-badge-done">✓ Đã duyệt</span>'
       : status === 'rejected'
@@ -1014,6 +1098,7 @@ if (typeof document !== 'undefined') {
               <div class="frame-caption-bar">
                 <span>${s.evidenceFile ? 'Ảnh bằng chứng lưu kèm ứng viên chữ cảnh' : 'Frame từ video gốc trên máy'}</span>
                 <span>Không đụng hardsub đáy</span>
+                ${signOverlayPreview ? '<span data-sign-motion-status role="status"></span>' : ''}
               </div>
             </div>
           </div>
@@ -1029,6 +1114,10 @@ if (typeof document !== 'undefined') {
                 <button type="button" class="sub-btn sub-btn-xs sub-btn-teal" data-sign-ai-translate ${busy ? 'disabled' : ''}>✦ Dịch thử AI</button>
               </div>
               <input id="sign-edit-vi" class="editor-sub-input" type="text" value="${escape(viText)}" placeholder="Để trống = tự gọi AI dịch khi bấm Lưu, hoặc gõ tay tại đây..." />
+            </div>
+            <div class="text-box">
+              <label class="box-label" for="sign-edit-font">Kiểu chữ</label>
+              <select id="sign-edit-font">${[['auto', 'Tự động'], ['handwritten', 'Viết tay'], ['serif', 'Có chân'], ['sans', 'Không chân']].map(([value, label]) => `<option value="${value}"${fontOverride === value ? ' selected' : ''}>${label}</option>`).join('')}</select>
             </div>
             <div class="coord-note">
               <div class="coord-note-row">
@@ -1978,6 +2067,8 @@ if (typeof document !== 'undefined') {
 
   const render = () => {
     if (!fileName) return;
+    clearTimeout(signPreviewTimer);
+    signPreviewVersion++;
     bulkMenuOpen = false;
     if (renderedViewState === 'list') {
       listScrollTop = panel.querySelector('.queue-scroll')?.scrollTop || 0;
@@ -2249,6 +2340,9 @@ if (typeof document !== 'undefined') {
       if (choice !== 'discard') return false;
     }
     closeZoom();
+    clearTimeout(signPreviewTimer);
+    signPreviewVersion++;
+    signPreviewClient?.destroy(); signPreviewClient = null;
     detachSignObservers();
     frameResizeObserver?.disconnect();
     focusActivity(false);
@@ -2379,11 +2473,13 @@ if (typeof document !== 'undefined') {
     if (event.target.matches('[data-toggle-hide-deco]')) {
       hideDecorativeSigns = Boolean(event.target.checked);
       render();
-    }
+    } else if (event.target.id === 'sign-edit-font') scheduleSignPreview();
   });
 
   panel.addEventListener('input', (event) => {
-    if (event.target.id === 'ocr-edit-text') {
+    if (event.target.id === 'sign-edit-vi') {
+      scheduleSignPreview();
+    } else if (event.target.id === 'ocr-edit-text') {
       const val = event.target.value;
       const statsEl = panel.querySelector('#ocrEditStats');
       if (statsEl) statsEl.textContent = `${[...val].length} ký tự · ${val.split(/\r?\n/).length} dòng`;
@@ -2760,8 +2856,15 @@ if (typeof document !== 'undefined') {
     }
 
     if (button.hasAttribute('data-toggle-sign-sim')) {
+      const draftOriginal = panel.querySelector('#sign-edit-orig')?.value;
+      const draftTranslation = panel.querySelector('#sign-edit-vi')?.value;
+      const draftFont = panel.querySelector('#sign-edit-font')?.value;
       signOverlayPreview = !signOverlayPreview;
       render();
+      if (draftOriginal != null) panel.querySelector('#sign-edit-orig').value = draftOriginal;
+      if (draftTranslation != null) panel.querySelector('#sign-edit-vi').value = draftTranslation;
+      if (draftFont != null) panel.querySelector('#sign-edit-font').value = draftFont;
+      scheduleSignPreview();
       return;
     }
 
@@ -2772,6 +2875,7 @@ if (typeof document !== 'undefined') {
       const origInput = panel.querySelector('#sign-edit-orig');
       const viInput = panel.querySelector('#sign-edit-vi');
       const origText = origInput?.value?.trim() || sItem.cue.original;
+      const fontOverride = panel.querySelector('#sign-edit-font')?.value || 'auto';
       busy = true;
       render();
       try {
@@ -2786,6 +2890,7 @@ if (typeof document !== 'undefined') {
           expectedOriginal: sItem.cue.original,
           original: origText,
           translated,
+          fontOverride,
         };
         if (viInput) viInput.value = translated;
       } catch (err) {
@@ -2804,6 +2909,7 @@ if (typeof document !== 'undefined') {
       const isApp = button.dataset.signDetail === 'approve';
       const origText = panel.querySelector('#sign-edit-orig')?.value?.trim() || sItem.cue.original;
       const viText = panel.querySelector('#sign-edit-vi')?.value?.trim() || '';
+      const fontOverride = panel.querySelector('#sign-edit-font')?.value || 'auto';
       const k = OcrReview.key(sItem);
       history.push({ keys: [k], prev: { [k]: staged[k] ? { ...staged[k] } : null }, viewState, currentKey });
       staged[k] = {
@@ -2813,6 +2919,7 @@ if (typeof document !== 'undefined') {
         expectedOriginal: sItem.cue.original,
         original: origText,
         translated: isApp ? viText : '',
+        fontOverride,
       };
       const pool = visibleKeys.map((key) => signs.find((entry) => OcrReview.key(entry) === key)).filter(Boolean);
       const position = pool.findIndex((entry) => OcrReview.key(entry) === k);

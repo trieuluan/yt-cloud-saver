@@ -1359,3 +1359,47 @@ async function interactionCheck() {
   assert.match(panel.innerHTML, /✓ Bỏ <code>/);
 }
 require('node:test')('OCR review interactions', interactionCheck);
+
+require('node:test')('late sign preview patches are closed and never drawn', async () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const source = fs.readFileSync(require.resolve('./ocr-review.js'), 'utf8');
+  const body = source.slice(source.indexOf('  const scheduleSignPreview ='), source.indexOf('  const syncSignFrameStages ='));
+  for (const reason of ['typing', 'font', 'item', 'close']) {
+    const requests = [];
+    const drawn = [];
+    const box = { style: {}, textContent: '' };
+    const stage = { isConnected: true, querySelector: (selector) => selector === '.sign-overlay-sim' ? box : null, appendChild: (patch) => drawn.push(patch) };
+    const image = { naturalWidth: 640, naturalHeight: 360 };
+    const panel = { querySelector: (selector) => ({ '[data-sign-stage]': stage, '[data-frame-source="sign"]': image, '#sign-edit-vi': { value: 'dịch' }, '#sign-edit-font': { value: 'auto' } })[selector] };
+    const context = { panel, window: { SignBlend: { Client: class { request() { return new Promise((resolve) => requests.push(resolve)); } } } },
+      document: { createElement: () => ({ dataset: {}, style: {}, getContext: () => ({ drawImage() {} }) }) },
+      createImageBitmap: async () => ({ close() {} }), invoke: async () => { throw Error('no video'); },
+      OcrReview: { key: () => 'sign:0' }, allSigns: () => [{ index: 0, cue: {} }], currentKey: 'sign:0',
+      evidenceCache: new Map(), fileName: 'fixture', bundle: { videoId: 'fixture' }, syncSignFrameStages() {},
+      clearTimeout() {}, setTimeout: (callback) => { context.timer = callback; }, Image: class {}, console };
+    vm.createContext(context);
+    vm.runInContext(`let signPreviewClient = null, signPreviewTimer = null, signPreviewVersion = 0, signOverlayPreview = true; ${body}\n globalThis.schedule = scheduleSignPreview; globalThis.invalidate = () => signPreviewVersion++;`, context);
+    context.schedule();
+    const oldRun = context.timer();
+    await new Promise(setImmediate);
+    assert.equal(requests.length, 1, reason);
+    if (reason === 'typing' || reason === 'font') {
+      context.schedule();
+      const newRun = context.timer();
+      await new Promise(setImmediate);
+      assert.equal(requests.length, 2, reason);
+      requests[1]({ patch: { width: 1, height: 1, close() {} }, patchRect: { x: 0, y: 0, width: 1, height: 1 } });
+      await newRun;
+      assert.equal(drawn.length, 1, reason);
+    } else {
+      context.invalidate();
+      if (reason === 'close') stage.isConnected = false;
+    }
+    let closed = false;
+    requests[0]({ patch: { close() { closed = true; } } });
+    await oldRun;
+    assert.equal(closed, true, reason);
+    assert.equal(drawn.length, reason === 'typing' || reason === 'font' ? 1 : 0, reason);
+  }
+});

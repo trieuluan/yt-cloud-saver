@@ -400,6 +400,8 @@ pub struct StagedOcrChange {
     #[serde(default)]
     pub translated: Option<String>,
     #[serde(default)]
+    pub font_override: Option<String>,
+    #[serde(default)]
     pub start_ms: Option<u64>,
     #[serde(default)]
     pub end_ms: Option<u64>,
@@ -475,6 +477,15 @@ pub fn commit_ocr_review_changes(
                 .ok_or("Sign not found")?;
             match change.action.as_str() {
                 "approve_sign" | "edit_sign" => {
+                    if let Some(style) = change.font_override.as_deref() {
+                        match style {
+                            "auto" => { obj.remove("fontOverride"); }
+                            "handwritten" | "serif" | "sans" => {
+                                obj.insert("fontOverride".into(), Value::String(style.to_string()));
+                            }
+                            _ => return Err("Invalid sign font override".into()),
+                        }
+                    }
                     if let Some(orig) = change.original.as_deref() {
                         if !orig.trim().is_empty() {
                             obj.insert("original".into(), Value::String(orig.trim().to_string()));
@@ -1151,6 +1162,10 @@ pub fn get_ocr_evidence_image(
 }
 
 pub fn ocr_frame_time(data_dir: &Path, file_name: &str, video_id: &str, source: &str, index: usize) -> Result<u64, String> {
+    ocr_frame_time_at(data_dir, file_name, video_id, source, index, None)
+}
+
+pub fn ocr_frame_time_at(data_dir: &Path, file_name: &str, video_id: &str, source: &str, index: usize, position: Option<&str>) -> Result<u64, String> {
     crate::subtitle_backup::validate_sub_name(file_name)?;
     if !crate::ocr::evidence::valid_video_id(video_id) { return Err("Invalid video id".into()); }
     let bundle = get_cached_ocr_review(data_dir, file_name)?;
@@ -1160,7 +1175,13 @@ pub fn ocr_frame_time(data_dir: &Path, file_name: &str, video_id: &str, source: 
         "sign" => bundle.signs.get(index).map(|sign| (sign.start_ms, sign.end_ms)),
         _ => return Err("Invalid evidence source".into()),
     }.ok_or("Evidence item not found")?;
-    Ok(start.saturating_add(end.saturating_sub(start) / 2))
+    let duration = end.saturating_sub(start);
+    match position.unwrap_or("middle") {
+        "middle" => Ok(start.saturating_add(duration / 2)),
+        "start" => Ok(start.saturating_add((duration / 4).min(150))),
+        "end" => Ok(end.saturating_sub((duration / 4).min(150))),
+        _ => Err("Invalid frame position".into()),
+    }
 }
 
 fn has_pending_ocr_review(bundle: &SubtitleBundle) -> bool {
@@ -9957,6 +9978,7 @@ esac
                 bg_hex: "#131C2E".to_string(),
                 solid_plate: true,
                 font_style: "serif".to_string(),
+                font_override: None,
                 kind: crate::ocr::SignKind::Narrative,
                 review_status: crate::ocr::SignReviewStatus::Approved,
                 confidence: 0.95,
@@ -9995,6 +10017,7 @@ esac
             bg_hex: "#000".to_string(),
             solid_plate: true,
             font_style: "sans".to_string(),
+            font_override: None,
             kind: crate::ocr::SignKind::Scene,
             review_status: status,
             confidence: 0.9,
@@ -10082,6 +10105,7 @@ esac
                     expected_original: "静音模式。".to_string(),
                     original: None,
                     translated: Some("Chế độ im lặng.".to_string()),
+                    font_override: Some("handwritten".to_string()),
                     start_ms: None,
                     end_ms: None,
                     keep_index: None,
@@ -10093,6 +10117,7 @@ esac
                     expected_original: "I'm yours".to_string(),
                     original: None,
                     translated: None,
+                    font_override: None,
                     start_ms: None,
                     end_ms: None,
                     keep_index: None,
@@ -10106,6 +10131,8 @@ esac
         let saved: SubtitleBundle = serde_json::from_str(&fs::read_to_string(dir.join("subtitles").join(file_name)).unwrap()).unwrap();
         assert_eq!(saved.signs[0].review_status, crate::ocr::SignReviewStatus::Approved);
         assert_eq!(saved.signs[0].translated, "Chế độ im lặng.");
+        assert_eq!(saved.signs[0].font_style, "serif");
+        assert_eq!(saved.signs[0].font_override.as_deref(), Some("handwritten"));
         assert_eq!(saved.signs[1].review_status, crate::ocr::SignReviewStatus::Rejected);
         assert_eq!(saved.signs[1].translated, "");
         assert_eq!(saved.ocr_review_history.len(), 2);
@@ -10235,6 +10262,7 @@ mod subtitle_backup_integration_tests {
             expected_original: text.into(),
             original: None,
             translated: None,
+            font_override: None,
             start_ms: None,
             end_ms: None,
             keep_index: None,
@@ -10638,6 +10666,9 @@ mod version_label_tests {
         assert_eq!(snapshot["token"], cache_token(&raw));
         assert_eq!(ocr_frame_time(&dir, "abc_vi.json", "abc", "ocr", 0).unwrap(), 500);
         assert_eq!(ocr_frame_time(&dir, "abc_vi.json", "abc", "sign", 0).unwrap(), 2500);
+        assert_eq!(ocr_frame_time_at(&dir, "abc_vi.json", "abc", "sign", 0, Some("start")).unwrap(), 2150);
+        assert_eq!(ocr_frame_time_at(&dir, "abc_vi.json", "abc", "sign", 0, Some("end")).unwrap(), 2850);
+        assert!(ocr_frame_time_at(&dir, "abc_vi.json", "abc", "sign", 0, Some("other")).is_err());
         assert!(ocr_frame_time(&dir, "../abc_vi.json", "abc", "ocr", 0).is_err());
         assert!(ocr_frame_time(&dir, "abc_vi.json", "../abc", "ocr", 0).is_err());
         let video = dir.join("fixture.mp4");

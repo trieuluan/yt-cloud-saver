@@ -256,6 +256,13 @@ const TheaterPlayer = (() => {
     let subtitlePoll = null;
     let subLoading = false;
     let subMode = 'bilingual';
+    let signStyle = 'blend';
+    let signClient = null;
+    let signFrameCallback = null;
+    let signPixelDisabled = false;
+    let signLastSample = 0;
+    let signSampleCanvas = null;
+    const signStates = new Map();
     let lastActiveSubMode = 'bilingual';
     let fontSize = 18;
     let subBgMode = 'blur'; // 'transparent' | 'blur' | 'solid'
@@ -311,6 +318,7 @@ const TheaterPlayer = (() => {
     const ttsCache = new Map();
 
     const hasSubCues = () => Array.isArray(subBundle?.cues) && subBundle.cues.length > 0;
+    const hasSigns = () => Array.isArray(subBundle?.signs) && subBundle.signs.some((sign) => sign.translated && sign.reviewStatus !== 'pending' && sign.reviewStatus !== 'rejected');
     const isVieneuReady = () => {
       const info = getVieneuInfo() || {};
       return Boolean(info.runtimeInstalled) && Array.isArray(info.downloadedModels) && info.downloadedModels.length > 0;
@@ -723,9 +731,9 @@ const TheaterPlayer = (() => {
             <span class="tpm-row-left">${ICONS.speed}<span>Tốc độ phát</span></span>
             <span class="tpm-row-right"><span>${rateText}</span>${ICONS.chevron}</span>
           </button>
-          <button class="tpm-row${cuesReady ? '' : ' is-disabled'}" type="button" data-tp-snav="${cuesReady ? 'subtitles' : ''}">
+          <button class="tpm-row${cuesReady || hasSigns() ? '' : ' is-disabled'}" type="button" data-tp-snav="${cuesReady || hasSigns() ? 'subtitles' : ''}">
             <span class="tpm-row-left">${ICONS.cc}<span>Phụ đề / CC</span></span>
-            <span class="tpm-row-right"><span>${ccText}</span>${cuesReady ? ICONS.chevron : ''}</span>
+            <span class="tpm-row-right"><span>${ccText}</span>${cuesReady || hasSigns() ? ICONS.chevron : ''}</span>
           </button>
           <button class="tpm-row${cuesReady ? '' : ' is-disabled'}" type="button" data-tp-snav="${cuesReady ? 'fontsize' : ''}">
             <span class="tpm-row-left">${ICONS.font}<span>Cỡ chữ &amp; Đè Hardsub</span></span>
@@ -768,6 +776,11 @@ const TheaterPlayer = (() => {
             <button class="tpm-opt${subMode === m.id ? ' selected' : ''}" type="button" data-tp-ssub="${m.id}">
               <span class="tpm-check">${subMode === m.id ? ICONS.check : ''}</span>
               <span>${m.label}</span>
+            </button>`).join('')}
+          <div class="tpm-header"><span class="tpm-title">Chữ cảnh</span></div>
+          ${[['blend', 'Hòa vào phim'], ['box', 'Hộp che']].map(([value, label]) => `
+            <button class="tpm-opt${signStyle === value ? ' selected' : ''}" type="button" data-tp-sign-style="${value}">
+              <span class="tpm-check">${signStyle === value ? ICONS.check : ''}</span><span>${label}</span>
             </button>`).join('')}`;
         return;
       }
@@ -1002,6 +1015,15 @@ const TheaterPlayer = (() => {
       subtitlePoll?.stop();
       subtitlePoll = null;
       mediaLoadSeq += 1;
+      const signVideo = container.querySelector('#tpVideo');
+      if (signFrameCallback != null) signVideo?.cancelVideoFrameCallback?.(signFrameCallback);
+      signFrameCallback = null;
+      signClient?.destroy();
+      signClient = null;
+      signStates.clear();
+      signPixelDisabled = false;
+      signLastSample = 0;
+      signSampleCanvas = null;
       clearTimeout(seekTimer);
       pendingSeekTarget = null;
       clearTimeout(videoClickTimer);
@@ -1225,17 +1247,100 @@ const TheaterPlayer = (() => {
       if (resumeEl && !isStagedPaused) resumeEl.classList.add('hidden');
     };
 
+    const activeSceneSigns = (video) => (subBundle?.signs || []).filter((sign) => sign.reviewStatus !== 'pending' && sign.reviewStatus !== 'rejected' && sign.translated && video.currentTime * 1000 >= sign.startMs && video.currentTime * 1000 <= sign.endMs);
+    const signKey = (sign) => JSON.stringify(sign);
+    const sampleSign = (video, sign) => {
+      const canvas = signSampleCanvas ||= document.createElement('canvas');
+      canvas.width = 48; canvas.height = 27;
+      const context = canvas.getContext('2d', { willReadFrequently: true });
+      const left = Math.max(0, (Number(sign.xPct) - Number(sign.wPct) * 0.25) / 100);
+      const top = Math.max(0, (Number(sign.yPct) - Number(sign.hPct) * 0.25) / 100);
+      const right = Math.min(1, (Number(sign.xPct) + Number(sign.wPct) * 1.25) / 100);
+      const bottom = Math.min(1, (Number(sign.yPct) + Number(sign.hPct) * 1.25) / 100);
+      if (right <= left || bottom <= top) throw new Error('Invalid sign bounds');
+      context.drawImage(video, left * video.videoWidth, top * video.videoHeight, (right - left) * video.videoWidth, (bottom - top) * video.videoHeight, 0, 0, 48, 27);
+      return context.getImageData(0, 0, 48, 27).data;
+    };
+    const updateSignFrames = (video) => {
+      const blend = typeof window !== 'undefined' ? window.SignBlend : null;
+      if (!blend || signPixelDisabled || signStyle !== 'blend' || video.readyState < 2 || !video.videoWidth || !video.videoHeight || container.classList.contains('tp-mini')) return;
+      const now = performance.now();
+      const active = activeSceneSigns(video);
+      const activeKeys = new Set(active.map(signKey));
+      for (const [key] of signStates) {
+        if (!activeKeys.has(key)) signStates.delete(key);
+      }
+      for (const sign of active) {
+        const key = signKey(sign);
+        let state = signStates.get(key);
+        if (state?.status === 'box') continue;
+        if (state?.result && signClient?.cache.get(key)?.result !== state.result) {
+          signStates.delete(key);
+          state = null;
+        }
+        try {
+          const sample = sampleSign(video, sign);
+          if (!state) {
+            state = { status: 'waiting', sample, started: now, stable: false, result: null };
+            signStates.set(key, state);
+            signClient ||= new blend.Client();
+            const cached = signClient.get(key, sample);
+            if (cached) state.result = cached;
+            else {
+              const frame = document.createElement('canvas');
+              frame.width = 640; frame.height = Math.max(1, Math.round(640 * video.videoHeight / video.videoWidth));
+              frame.getContext('2d').drawImage(video, 0, 0, frame.width, frame.height);
+              const generation = mediaLoadSeq;
+              createImageBitmap(frame).then((image) => {
+                if (generation !== mediaLoadSeq || signStates.get(key) !== state || state.status === 'box') { image.close(); return null; }
+                return signClient.request(image, sign);
+              }).then((result) => {
+                if (!result) { if (signStates.get(key) === state) state.status = 'box'; return; }
+                if (generation !== mediaLoadSeq || signStates.get(key) !== state || state.status === 'box') { result.patch.close?.(); return; }
+                if (!signClient.put(key, state.sample, result)) { state.status = 'box'; return; }
+                state.result = result;
+                if (state.stable) state.status = 'blend';
+              }).catch(() => { if (signStates.get(key) === state) state.status = 'box'; });
+            }
+          } else if (!blend.framesMatch(state.sample, sample)) {
+            state.status = 'box'; state.result = null; state.sample = null;
+          } else if (now - state.started >= 300) {
+            state.stable = true;
+            if (state.result) state.status = 'blend';
+          }
+        } catch {
+          signPixelDisabled = true;
+          for (const existing of signStates.values()) { existing.status = 'box'; existing.result = null; }
+          signClient?.stopWorker();
+          break;
+        }
+      }
+    };
+
     const renderSigns = (signs, video) => {
       const layer = container.querySelector('#tpSignOverlay');
       const stage = container.querySelector('#tpStage');
       if (!layer || !stage) return;
       const rect = computeRenderedVideoRect({ width: stage.clientWidth, height: stage.clientHeight }, video.videoWidth, video.videoHeight);
       const visible = !container.classList.contains('tp-mini') && video.videoWidth && video.videoHeight ? signs : [];
-      const key = JSON.stringify([rect, visible]);
+      const key = JSON.stringify([rect, visible, signStyle, signPixelDisabled, visible.map((sign) => signStates.get(signKey(sign))?.status)]);
       if (layer.dataset.renderKey === key) return;
       layer.dataset.renderKey = key;
       layer.replaceChildren();
       visible.forEach((sign) => {
+        const state = signStates.get(signKey(sign));
+        if (signStyle === 'blend' && !signPixelDisabled && state?.status === 'blend' && state.result?.patch) {
+          try {
+            const patch = state.result.patch;
+            const position = state.result.patchRect;
+            const canvas = document.createElement('canvas');
+            canvas.width = patch.width; canvas.height = patch.height;
+            canvas.getContext('2d').drawImage(patch, 0, 0);
+            Object.assign(canvas.style, { position: 'absolute', left: `${rect.left + position.x * rect.width}px`, top: `${rect.top + position.y * rect.height}px`, width: `${position.width * rect.width}px`, height: `${position.height * rect.height}px` });
+            layer.appendChild(canvas);
+            return;
+          } catch { state.status = 'box'; }
+        }
         const bounds = computeSignRect(rect, sign);
         if (!bounds.width || !bounds.height) return;
         const el = document.createElement('div');
@@ -1372,6 +1477,10 @@ const TheaterPlayer = (() => {
       const idx = findActiveCueIndex(cues, nowMs, activeCueIndex);
       const cue = idx >= 0 ? cues[idx] : null;
       const activeSigns = (subBundle?.signs || []).filter((s) => s.reviewStatus !== 'pending' && s.reviewStatus !== 'rejected' && Boolean(s.translated) && nowMs >= s.startMs && nowMs <= s.endMs);
+      if ((!v.requestVideoFrameCallback || v.paused) && performance.now() - signLastSample >= 100) {
+        signLastSample = performance.now();
+        updateSignFrames(v);
+      }
       renderSigns(activeSigns, v);
       renderSubOverlay(cue);
       syncTransportUi(v);
@@ -1661,7 +1770,7 @@ const TheaterPlayer = (() => {
               <button type="button" aria-label="Tiếp tục dịch phụ đề" data-sub-resume hidden>Tiếp tục dịch</button></div>
             </div>
             <div class="tp-stage" id="tpStage">
-              <video id="tpVideo" src="${escapeHtml(streamUrl)}" poster="${escapeHtml(thumbUrl)}" playsinline preload="metadata"></video>
+              <video id="tpVideo" crossorigin="anonymous" src="${escapeHtml(streamUrl)}" poster="${escapeHtml(thumbUrl)}" playsinline preload="metadata"></video>
               <div id="tpSignOverlay" class="tp-sign-overlay" aria-hidden="true"></div>
               <div id="tpLoadingOverlay" class="tp-loading${isStagedPaused ? ' hidden' : ''}" role="status" aria-live="polite">
                 <div class="tp-loading-spinner" aria-hidden="true"></div>
@@ -1862,6 +1971,16 @@ const TheaterPlayer = (() => {
         const loadingText = container.querySelector('#tpLoadingText');
         const retry = container.querySelector('#tpRetry');
         let failed = false;
+        let corsFallbackTried = false;
+        let corsResume = null;
+        if (typeof v.requestVideoFrameCallback === 'function') {
+          const inspectFrame = () => {
+            updateSignFrames(v);
+            renderSigns(activeSceneSigns(v), v);
+            signFrameCallback = v.requestVideoFrameCallback(inspectFrame);
+          };
+          signFrameCallback = v.requestVideoFrameCallback(inspectFrame);
+        }
         const setLoading = (visible) => {
           loading.classList.toggle('hidden', !visible);
           container.querySelector('#tpStage').classList.toggle('tp-buffering', visible);
@@ -1886,6 +2005,15 @@ const TheaterPlayer = (() => {
         v.onplaying = () => { finishLoading(); recoverLoading(); };
         v.ontimeupdate = recoverLoading;
         v.onerror = () => {
+          if (!corsFallbackTried) {
+            corsFallbackTried = true;
+            corsResume = { time: Number(v.currentTime) || lastTime || resumePos || 0, paused: isStagedPaused };
+            signPixelDisabled = true;
+            signClient?.stopWorker();
+            v.removeAttribute('crossorigin');
+            v.load();
+            return;
+          }
           failed = true;
           loading.classList.add('tp-loading-error');
           loadingText.textContent = 'Không thể tải video';
@@ -1906,14 +2034,19 @@ const TheaterPlayer = (() => {
         v.playbackRate = playbackRate;
         applyVideoVolume(v);
         v.onloadedmetadata = () => {
-          if (canResume) {
+          const restore = corsResume;
+          corsResume = null;
+          if (restore || canResume) {
             try {
-              v.currentTime = resumePos;
+              v.currentTime = restore ? restore.time : resumePos;
             } catch {}
           }
+          if (restore) setStagedPaused(restore.paused);
           syncSubOverlayGeometry();
           if (!isStagedPaused) {
             v.play().catch(() => {});
+          } else if (restore) {
+            v.pause();
           }
           syncTransportUi(v);
         };
@@ -1929,6 +2062,7 @@ const TheaterPlayer = (() => {
           syncTransportUi(v);
         };
         v.onpause = () => {
+          if (v.error && !corsFallbackTried) return;
           finishLoading();
           setStagedPaused(true);
           showControls();
@@ -2519,6 +2653,15 @@ const TheaterPlayer = (() => {
         }
         return;
       }
+      const signStyleChoice = e.target.closest('[data-tp-sign-style]');
+      if (signStyleChoice) {
+        signStyle = signStyleChoice.getAttribute('data-tp-sign-style') === 'box' ? 'box' : 'blend';
+        signStates.clear();
+        onSavePrefs?.({ signStyle });
+        renderSettingsMenu();
+        showControls();
+        return;
+      }
       const srate = e.target.closest('[data-tp-srate]');
       if (srate) {
         playbackRate = Number(srate.getAttribute('data-tp-srate')) || 1.0;
@@ -2786,6 +2929,7 @@ const TheaterPlayer = (() => {
       const layoutMem = key ? readSubLayoutMemory()?.[key] : null;
       playbackRate = rememberedSpeed(readSpeedMemory(), key, prefs.playbackRate);
       subMode = prefs.subMode || 'bilingual';
+      signStyle = prefs.signStyle === 'box' ? 'box' : 'blend';
       if (subMode !== 'off') lastActiveSubMode = subMode;
       subLoading = true;
       fontSize = clampFontSize(layoutMem?.fontSize ?? prefs.fontSize ?? 18);

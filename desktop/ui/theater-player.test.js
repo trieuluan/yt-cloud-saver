@@ -452,14 +452,50 @@ test('loading overlay follows playback, buffering, pause and retry', async () =>
     env.video.pause();
     assert.equal(overlay.classList.contains('hidden'), true);
     env.video.onerror();
+    assert.equal(loads, 1);
+    env.video.onerror();
     assert.equal(overlay.classList.contains('hidden'), false);
     assert.equal(retry.classList.contains('hidden'), false);
     retry.onclick();
-    assert.equal(loads, 1);
+    assert.equal(loads, 2);
     assert.equal(env.video.paused, false);
     assert.equal(retry.classList.contains('hidden'), true);
     env.video.onplaying();
     assert.equal(overlay.classList.contains('hidden'), true);
+  } finally { env.cleanup(); }
+});
+
+test('CORS retry restores paused position and reports a second error', async () => {
+  const env = createMockDomEnv();
+  try {
+    await env.controller.openVideo({ videoId: 'cors', title: 'Test' }, null, { autoPlay: false });
+    env.video.currentTime = 42;
+    env.video.pause();
+    let removed = 0, loads = 0;
+    env.video.removeAttribute = (name) => { if (name === 'crossorigin') removed++; };
+    env.video.load = () => { loads++; env.video.currentTime = 0; };
+    env.video.onerror();
+    assert.equal(removed, 1);
+    assert.equal(loads, 1);
+    env.video.onloadedmetadata();
+    assert.equal(env.video.currentTime, 42);
+    assert.equal(env.video.paused, true);
+    env.video.onerror();
+    assert.equal(loads, 1);
+    assert.equal(env.getNode('#tpLoadingText').textContent, 'Không thể tải video');
+  } finally { env.cleanup(); }
+});
+
+test('CORS retry restores playing state', async () => {
+  const env = createMockDomEnv();
+  try {
+    await env.controller.openVideo({ videoId: 'cors-playing', title: 'Test' });
+    env.video.currentTime = 37;
+    env.video.load = () => { env.video.currentTime = 0; env.video.pause(); };
+    env.video.onerror();
+    env.video.onloadedmetadata();
+    assert.equal(env.video.currentTime, 37);
+    assert.equal(env.video.paused, false);
   } finally { env.cleanup(); }
 });
 
@@ -586,6 +622,23 @@ test('CC enables when cues exist and Settings gear changes speed and sub mode', 
   } finally {
     env.cleanup();
   }
+});
+
+test('sign-only video exposes subtitle settings and persists sign style', async () => {
+  const env = createMockDomEnv({ subResponse: { cues: [], signs: [{ translated: 'Bảng', startMs: 0, endMs: 20000 }] } });
+  try {
+    await env.controller.openVideo({ videoId: 'sign-only', title: 'Signs' });
+    const gear = env.getNode('#tpSettingsBtn');
+    gear.closest = (selector) => selector === '#tpSettingsBtn' ? gear : null;
+    env.handlers.click({ target: gear });
+    assert.match(env.getNode('#tpSettingsMenu').innerHTML, /data-tp-snav="subtitles"/);
+    const nav = { closest: (selector) => selector === '[data-tp-snav]' ? nav : null, getAttribute: () => 'subtitles' };
+    env.handlers.click({ target: nav });
+    assert.match(env.getNode('#tpSettingsMenu').innerHTML, /Hòa vào phim/);
+    const option = { closest: (selector) => selector === '[data-tp-sign-style]' ? option : null, getAttribute: () => 'box' };
+    env.handlers.click({ target: option });
+    assert.deepEqual(env.savedPrefs.at(-1), { signStyle: 'box' });
+  } finally { env.cleanup(); }
 });
 
 test('mini controls expand and close; playlist shuffle preserves queue', async () => {
@@ -1130,5 +1183,83 @@ test('active signs render together, validate colors, and disappear in mini mode'
     env.container.classList.add('tp-mini');
     env.tick();
     assert.equal(layer.children.length, 0);
+  } finally { env.cleanup(); }
+});
+
+test('sign stays boxed until stable, blends once, then locks on scene change', async () => {
+  const sign = { startMs: 0, endMs: 20000, xPct: 10, yPct: 20, wPct: 30, hPct: 20, translated: 'Test' };
+  const env = createMockDomEnv({ subResponse: { cues: [], signs: [sign] } });
+  const savedBitmap = global.createImageBitmap;
+  const savedPerformance = global.performance;
+  let clock = 0, shade = 0, frameCallback;
+  try {
+    global.performance = { now: () => clock };
+    const originalCreate = global.document.createElement;
+    global.document.createElement = (tag) => {
+      const element = originalCreate(tag);
+      if (tag === 'canvas') element.getContext = () => ({ drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(48 * 27 * 4).fill(shade) }) });
+      return element;
+    };
+    const { framesMatch } = require('./sign-blend.js');
+    const patch = { width: 30, height: 20, close() {} };
+    class Client {
+      constructor() { this.cache = new Map(); }
+      get() { return null; }
+      put(key, sample, result) { this.cache.set(key, { result }); return true; }
+      request() { return Promise.resolve({ patch, patchRect: { x: 0.1, y: 0.2, width: 0.3, height: 0.2 } }); }
+      stopWorker() {}
+      destroy() {}
+    }
+    global.window.SignBlend = { Client, framesMatch };
+    global.createImageBitmap = async () => ({ close() {} });
+    env.video.requestVideoFrameCallback = (callback) => { frameCallback = callback; return 1; };
+    env.video.cancelVideoFrameCallback = () => {};
+    await env.controller.openVideo({ videoId: 'blend' });
+    Object.assign(env.video, { videoWidth: 640, videoHeight: 360 });
+    Object.assign(env.getNode('#tpStage'), { clientWidth: 800, clientHeight: 600 });
+    frameCallback();
+    assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
+    await new Promise((resolve) => setImmediate(resolve));
+    clock = 301; frameCallback();
+    assert.equal(env.getNode('#tpSignOverlay').children[0].width, 30);
+    shade = 100; clock = 340; frameCallback();
+    assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
+    shade = 0; clock = 700; frameCallback();
+    assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
+    env.video.currentTime = 21; frameCallback();
+    env.video.currentTime = 1; clock = 800; frameCallback();
+    assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
+    await new Promise((resolve) => setImmediate(resolve));
+    clock = 1101; frameCallback();
+    assert.equal(env.getNode('#tpSignOverlay').children[0].width, 30);
+  } finally {
+    global.performance = savedPerformance;
+    global.createImageBitmap = savedBitmap;
+    env.cleanup();
+  }
+});
+
+test('canvas SecurityError keeps signs boxed without requesting a worker', async () => {
+  const sign = { startMs: 0, endMs: 20000, xPct: 10, yPct: 20, wPct: 30, hPct: 20, translated: 'Test' };
+  const env = createMockDomEnv({ subResponse: { cues: [], signs: [sign] } });
+  let frameCallback, requests = 0;
+  try {
+    const originalCreate = global.document.createElement;
+    global.document.createElement = (tag) => {
+      const element = originalCreate(tag);
+      if (tag === 'canvas') element.getContext = () => ({ drawImage() {}, getImageData() { throw new DOMException('Blocked', 'SecurityError'); } });
+      return element;
+    };
+    global.window.SignBlend = { Client: class { constructor() { requests++; } }, framesMatch() { return true; } };
+    env.video.requestVideoFrameCallback = (callback) => { frameCallback = callback; return 1; };
+    env.video.cancelVideoFrameCallback = () => {};
+    await env.controller.openVideo({ videoId: 'blocked-canvas' });
+    Object.assign(env.video, { videoWidth: 640, videoHeight: 360 });
+    Object.assign(env.getNode('#tpStage'), { clientWidth: 800, clientHeight: 600 });
+    frameCallback();
+    assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
+    frameCallback();
+    assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
+    assert.equal(requests, 0);
   } finally { env.cleanup(); }
 });

@@ -1002,9 +1002,9 @@ async fn get_ocr_evidence_image(
 
 #[tauri::command]
 async fn recover_ocr_frame(
-    state: State<'_, AppState>, file_name: String, video_id: String, source: String, index: usize,
+    state: State<'_, AppState>, file_name: String, video_id: String, source: String, index: usize, position: Option<String>,
 ) -> Result<String, String> {
-    let at_ms = translate::ocr_frame_time(&state.data_dir, &file_name, &video_id, &source, index)?;
+    let at_ms = translate::ocr_frame_time_at(&state.data_dir, &file_name, &video_id, &source, index, position.as_deref())?;
     let meta = state.library_meta.snapshot().await;
     let local = meta.videos.get(&video_id).and_then(|entry| entry.local_source_path.as_deref());
     let downloads = if qa_isolated() { qa_downloads_dir(&state.data_dir)? } else {

@@ -102,6 +102,8 @@ pub struct PlayerPrefs {
     pub hardsub_cover: String,
     #[serde(default = "default_true")]
     pub show_signs: bool,
+    #[serde(default = "default_player_sign_style")]
+    pub sign_style: String,
     #[serde(default = "default_player_sub_bg_mode")]
     pub sub_bg_mode: String,
     #[serde(default = "default_player_sub_pos_x_pct")]
@@ -118,6 +120,9 @@ pub struct PlayerPrefs {
 
 fn default_player_sub_mode() -> String {
     "bilingual".to_string()
+}
+fn default_player_sign_style() -> String {
+    "blend".to_string()
 }
 fn default_player_font_size() -> u8 {
     18
@@ -173,6 +178,7 @@ impl Default for PlayerPrefs {
             dub_duck_mode: default_player_dub_duck_mode(),
             hardsub_cover: default_player_hardsub_cover(),
             show_signs: true,
+            sign_style: default_player_sign_style(),
             sub_bg_mode: default_player_sub_bg_mode(),
             sub_pos_x_pct: default_player_sub_pos_x_pct(),
             sub_pos_y_pct: default_player_sub_pos_y_pct(),
@@ -1353,6 +1359,7 @@ mod player_prefs_tests {
         let raw = r#"{"subMode":"translated","fontSize":21,"volume":0.7,"dubEnabled":true,"dubVoice":"vi-VN-NamMinhNeural"}"#;
         let prefs: PlayerPrefs = serde_json::from_str(raw).unwrap();
         assert_eq!(prefs.sub_mode, "translated");
+        assert_eq!(prefs.sign_style, "blend");
         assert_eq!(prefs.font_size, 21);
         assert_eq!(prefs.dub_male_voice, "vieneu:Hải Đăng");
         assert_eq!(prefs.dub_female_voice, "vieneu:Ngọc Huyền");
@@ -1375,6 +1382,7 @@ mod player_prefs_tests {
         prefs.sub_auto_align_hardsub = false;
         prefs.theater_mode = true;
         prefs.theater_rail_collapsed = true;
+        prefs.sign_style = "box".to_string();
 
         let json = serde_json::to_string(&prefs).unwrap();
         let parsed: PlayerPrefs = serde_json::from_str(&json).unwrap();
@@ -1385,5 +1393,6 @@ mod player_prefs_tests {
         assert!(!parsed.sub_auto_align_hardsub);
         assert!(parsed.theater_mode);
         assert!(parsed.theater_rail_collapsed);
+        assert_eq!(parsed.sign_style, "box");
     }
 }

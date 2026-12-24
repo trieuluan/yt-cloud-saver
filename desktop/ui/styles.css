@@ -2896,6 +2896,9 @@ button.frame-chip.active {
   text-overflow: ellipsis;
 }
 
+.frame-caption-bar > [data-sign-motion-status]:empty { display: none; }
+.frame-caption-bar:has(> [data-sign-motion-status]:not(:empty)) > span:not([data-sign-motion-status]) { display: none; }
+
 .frame-slider { cursor: grab; touch-action: pan-y; user-select: none; }
 .frame-slider.is-dragging { cursor: grabbing; }
 .frame-slider img { user-select: none; -webkit-user-drag: none; }
