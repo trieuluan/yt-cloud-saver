@@ -1389,3 +1389,73 @@ test('still cue blends after a failed worker result and a successful retry', asy
     assert.equal(env.getNode('#tpSignOverlay').children[0].width, 20);
   } finally { global.createImageBitmap = savedBitmap; env.cleanup(); }
 });
+
+test('blended vertical sign survives gradual drift but drops on scene cut or vanished ink', async () => {
+  let frameCallback = null, samplePixel = 10, ink = 20;
+  const savedBitmap = global.createImageBitmap;
+  const env = createMockDomEnv({
+    subResponse: {
+      videoId: 'vert-drift',
+      cues: [],
+      signs: [{ startMs: 0, endMs: 5000, xPct: 16, yPct: 30, wPct: 6, hPct: 36, fgHex: '#ecdeae', bgHex: '#0d0c1a', translated: 'Tô Hồng Tụ' }],
+    },
+  });
+  try {
+    const origCreate = global.document.createElement;
+    global.document.createElement = (tag) => {
+      const el = origCreate(tag);
+      if (tag === 'canvas') el.getContext = () => ({
+        font: '', measureText: (t) => ({ width: String(t).length * 8 }),
+        drawImage() {},
+        getImageData: () => ({ data: new Uint8ClampedArray(48 * 27 * 4).fill(samplePixel) }),
+      });
+      return el;
+    };
+    const { framesMatch, framesStill, framesDrift } = require('./sign-blend.js');
+    const patch = { width: 20, height: 40, close() {} };
+    class Client {
+      constructor() { this.cache = new Map(); }
+      async request() { return { useNew: true, patch, patchRect: { x: 0.16, y: 0.3, width: 0.06, height: 0.36 } }; }
+      get(key) { return this.cache.get(key)?.result || null; }
+      put(key, sample, result) { this.cache.set(key, { sample, result }); return true; }
+      stopWorker() {} destroy() {}
+    }
+    global.window.SignBlend = {
+      Client, framesMatch, framesStill, framesDrift,
+      inkCount: () => ink,
+      verticalEraseCue: (c) => ({ ...c, eraseOnly: true }),
+      layoutVerticalSigns: (cues) => cues.map((cue, index) => ({ cue, index, bounds: { left: 100, top: 100, width: 50, height: 120 }, source: { left: 100, top: 100, width: 40, height: 120 }, lines: ['Tô', 'Hồng', 'Tụ'], fontSize: 16, fontFamily: 'sans-serif', clearStrips: [] })),
+      appendVerticalSigns: (layer, layouts, _l, _t, getPatch) => {
+        for (const l of layouts) {
+          const d = origCreate('div');
+          d.dataset.blended = String(Boolean(getPatch(l.cue)));
+          layer.appendChild(d);
+        }
+      },
+    };
+    global.createImageBitmap = async () => ({ close() {} });
+    env.video.requestVideoFrameCallback = (cb) => { frameCallback = cb; return 1; };
+    env.video.cancelVideoFrameCallback = () => {};
+    await env.controller.openVideo({ videoId: 'vert-drift' });
+    Object.assign(env.video, { videoWidth: 640, videoHeight: 360 });
+    Object.assign(env.getNode('#tpStage'), { clientWidth: 800, clientHeight: 600 });
+    const frame = async (at) => { env.video.currentTime = at / 1000; frameCallback(); await new Promise(setImmediate); };
+    await frame(0); await frame(100); await frame(320);
+    assert.equal(env.getNode('#tpSignOverlay').children[0].dataset.blended, 'true');
+    // Gradual drift: +4 then +4 (+8 total > 7 framesMatch vs origin, <= 16 framesDrift) -> stays blended
+    samplePixel = 14; await frame(500);
+    assert.equal(env.getNode('#tpSignOverlay').children[0].dataset.blended, 'true');
+    samplePixel = 18; await frame(700);
+    assert.equal(env.getNode('#tpSignOverlay').children[0].dataset.blended, 'true');
+    // Vanished ink -> drops to box
+    ink = 2; await frame(900);
+    assert.equal(env.getNode('#tpSignOverlay').children[0].dataset.blended, 'false');
+    // Re-blend at 1200..1600 then sudden scene cut (+30 jump vs prevSample) -> drops to box
+    ink = 20; samplePixel = 18;
+    await env.controller.openVideo({ videoId: 'vert-drift' });
+    await frame(1200); await frame(1300); await frame(1550);
+    assert.equal(env.getNode('#tpSignOverlay').children[0].dataset.blended, 'true');
+    samplePixel = 48; await frame(1700);
+    assert.equal(env.getNode('#tpSignOverlay').children[0].dataset.blended, 'false');
+  } finally { global.createImageBitmap = savedBitmap; env.cleanup(); }
+});

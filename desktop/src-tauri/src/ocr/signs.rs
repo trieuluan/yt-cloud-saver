@@ -206,8 +206,7 @@ pub fn extract_frame_signs(
 }
 
 /// Extracts scene text & sign candidates from a full video frame `[0..1]`,
-/// excluding only the centered bottom hardsub dialogue band and grouping both
-/// stacked horizontal lines and side-by-side vertical columns.
+/// excluding only the centered bottom hardsub dialogue band.
 pub fn extract_frame_signs_full(
     boxes: &[OcrTextBox],
     rgb: &[u8],
@@ -255,7 +254,7 @@ fn extract_frame_signs_inner(
             .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
     });
 
-    // Cluster stacked horizontal lines OR side-by-side vertical columns belonging to the same sign
+    // Cluster stacked lines without combining independent side-by-side columns.
     let mut groups: Vec<Vec<OcrTextBox>> = Vec::new();
     for b in filtered {
         let mut attached = false;
@@ -270,15 +269,7 @@ fn extract_frame_signs_inner(
             let stacked_horiz =
                 v_gap >= -0.040 && v_gap <= 0.045 && (overlap_x / min_w) >= 0.35;
 
-            let is_vert_pair =
-                b.height > b.width * 1.4 && last.height > last.width * 1.4;
-            let h_gap = (b.x - (last.x + last.width)).max(last.x - (b.x + b.width));
-            let overlap_y = (b.y + b.height).min(last.y + last.height) - b.y.max(last.y);
-            let min_h = b.height.min(last.height).max(0.01);
-            let side_by_side_vert =
-                is_vert_pair && h_gap >= -0.01 && h_gap <= 0.06 && (overlap_y / min_h) >= 0.30;
-
-            if stacked_horiz || side_by_side_vert {
+            if stacked_horiz {
                 grp.push(b.clone());
                 attached = true;
                 break;
@@ -290,16 +281,7 @@ fn extract_frame_signs_inner(
     }
 
     let mut out = Vec::with_capacity(groups.len());
-    for mut grp in groups {
-        let all_vertical = grp.len() > 1 && grp.iter().all(|b| b.height > b.width * 1.4);
-        if all_vertical {
-            // Put larger / primary column first (e.g. "王教授 · 江城大学")
-            grp.sort_by(|a, b| {
-                (b.width * b.height)
-                    .partial_cmp(&(a.width * a.height))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
+    for grp in groups {
         let min_x = grp.iter().map(|b| b.x).fold(1.0f32, f32::min);
         let min_y = grp.iter().map(|b| b.y).fold(1.0f32, f32::min);
         let max_x = grp.iter().map(|b| b.x + b.width).fold(0.0f32, f32::max);
@@ -629,6 +611,12 @@ pub fn dedupe_and_merge_signs(signs: &mut Vec<SignCue>) {
             if cand.start_ms > prev.end_ms + 1200 {
                 return false;
             }
+            if cand.start_ms < prev.end_ms
+                && (cand.x_pct >= prev.x_pct + prev.w_pct
+                    || prev.x_pct >= cand.x_pct + cand.w_pct)
+            {
+                return false;
+            }
             let prev_cx = prev.x_pct + prev.w_pct * 0.5;
             let prev_cy = prev.y_pct + prev.h_pct * 0.5;
             let dx = (prev_cx - cand_cx).abs();
@@ -692,15 +680,33 @@ mod tests {
     }
 
     #[test]
-    fn groups_vertical_side_by_side_nameplate_columns() {
+    fn preserves_vertical_side_by_side_nameplate_columns() {
         let rgb = dummy_rgb(640, 360);
         let boxes = vec![
             mk_box("王教授", 1.0, 0.169, 0.328, 0.059, 0.367),
             mk_box("江城大学", 0.9, 0.119, 0.272, 0.028, 0.172),
         ];
         let cands = extract_frame_signs_full(&boxes, &rgb, 640, 360, 0.789);
-        assert_eq!(cands.len(), 1);
-        assert_eq!(cands[0].text, "王教授 · 江城大学");
+        assert_eq!(cands.len(), 2);
+        let name = cands.iter().find(|candidate| candidate.text == "王教授").unwrap();
+        let title = cands.iter().find(|candidate| candidate.text == "江城大学").unwrap();
+        assert!((name.x - 0.169).abs() < 0.001);
+        assert!((title.x - 0.119).abs() < 0.001);
+        assert_ne!(name.y, title.y);
+    }
+
+    #[test]
+    fn preserves_same_style_vertical_sentence_columns_as_separate_cues() {
+        let rgb = dummy_rgb(640, 360);
+        let boxes = vec![
+            mk_box("天地", 1.0, 0.30, 0.25, 0.04, 0.20),
+            mk_box("玄黄", 1.0, 0.25, 0.25, 0.04, 0.20),
+        ];
+        let candidates = extract_frame_signs_full(&boxes, &rgb, 640, 360, 0.8);
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.iter().any(|candidate| candidate.text == "天地"));
+        assert!(candidates.iter().any(|candidate| candidate.text == "玄黄"));
+        assert_eq!(candidates[0].fg_hex, candidates[1].fg_hex);
     }
 
     #[test]
@@ -860,5 +866,10 @@ mod tests {
         assert_eq!(signs[0].evidence_file.as_deref(), Some("second.jpg"));
         assert_eq!(signs[0].evidence_ms, Some(180_500));
         assert_eq!(signs[0].x_pct, 16.5);
+        let mut adjacent = signs[0].clone();
+        adjacent.x_pct += 8.0;
+        signs.push(adjacent);
+        dedupe_and_merge_signs(&mut signs);
+        assert_eq!(signs.len(), 2);
     }
 }

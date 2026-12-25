@@ -9,6 +9,47 @@ function mergeTailBands(lineBands, rotPtsV, minV, maxV) {
     if (mass.filter((count) => count >= top * 0.15).length === 1) lineBands.splice(0, lineBands.length, [minV, maxV]);
   }
 }
+// ponytail: detects straight axis-aligned rules; use a line detector for angled rules.
+function detectRules(mask, width, height, offsetX = 0, offsetY = 0) {
+  const rules = new Uint8Array(mask.length), regions = [], maxThickness = 6;
+  for (const horizontal of [true, false]) {
+    const along = horizontal ? width : height, across = horizontal ? height : width;
+    const minLength = Math.max(12, Math.ceil(along * 0.45));
+    const bands = [];
+    for (let a = 0; a < across; a++) {
+      let start = -1;
+      for (let b = 0; b <= along; b++) {
+        const present = b < along && mask[horizontal ? a * width + b : b * width + a];
+        if (present && start < 0) start = b;
+        if (!present && start >= 0) {
+          if (b - start >= minLength) {
+            const rect = horizontal
+              ? { left: offsetX + start, top: offsetY + a, width: b - start, height: 1, runs: [{ a, start, end: b }] }
+              : { left: offsetX + a, top: offsetY + start, width: 1, height: b - start, runs: [{ a, start, end: b }] };
+            const last = bands[bands.length - 1];
+            if (last && (horizontal
+              ? last.top + last.height === rect.top && last.left === rect.left && last.width === rect.width
+              : last.left + last.width === rect.left && last.top === rect.top && last.height === rect.height)) {
+              if (horizontal) last.height++; else last.width++;
+              last.runs.push({ a, start, end: b });
+            } else bands.push(rect);
+          }
+          start = -1;
+        }
+      }
+    }
+    for (const band of bands) {
+      const thickness = horizontal ? band.height : band.width;
+      if (thickness > maxThickness) continue;
+      for (const run of band.runs) {
+        for (let b = run.start; b < run.end; b++) rules[horizontal ? run.a * width + b : b * width + run.a] = 1;
+      }
+      const { runs: _runs, ...rect } = band;
+      regions.push(rect);
+    }
+  }
+  return { mask: rules, regions };
+}
 function matchesCueInk(r, g, b, fg, bg) {
   const fgDistance = Math.hypot(r - fg.r, g - fg.g, b - fg.b);
   const bgDistance = Math.hypot(r - bg.r, g - bg.g, b - bg.b);
@@ -19,6 +60,36 @@ function matchesCueInk(r, g, b, fg, bg) {
   const chroma = Math.hypot(dr, dg, db), fgChroma = Math.hypot(fr, fgc, fb);
   return fgChroma > 22 && chroma >= 14 && (dr * fr + dg * fgc + db * fb) / (chroma * fgChroma) >= 0.75
     && (fgLum < bgLum ? bgLum - lum : lum - bgLum) >= 24 && bgDistance >= 30;
+}
+function measureErase(data, mask, width, height, fg, bg, excluded = null) {
+  let count = 0, ink = 0, boundary = 0, edgeCount = 0;
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const index = y * width + x;
+    if (!mask[index]) {
+      if (excluded?.[index]) continue;
+      const near = (x > 0 && mask[index - 1]) || (x + 1 < width && mask[index + 1]) || (y > 0 && mask[index - width]) || (y + 1 < height && mask[index + width]);
+      if (near) {
+        count++;
+        const pixel = index * 4;
+        if (matchesCueInk(data[pixel], data[pixel + 1], data[pixel + 2], fg, bg)) ink++;
+      }
+      continue;
+    }
+    count++;
+    const pixel = index * 4;
+    if (matchesCueInk(data[pixel], data[pixel + 1], data[pixel + 2], fg, bg)) ink++;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= width || ny >= height || mask[ny * width + nx]) continue;
+      const neighbor = (ny * width + nx) * 4;
+      boundary += Math.hypot(data[pixel] - data[neighbor], data[pixel + 1] - data[neighbor + 1], data[pixel + 2] - data[neighbor + 2]);
+      edgeCount++;
+    }
+  }
+  return { inkRatio: count ? ink / count : 1, boundaryMean: edgeCount ? boundary / edgeCount : Infinity, maskedPixels: count, edgeCount };
+}
+function eraseAccepts(metrics, matchingInk, nPix) {
+  return matchingInk >= Math.max(4, nPix * 0.004) && metrics.maskedPixels >= 4 && metrics.edgeCount > 0 && metrics.inkRatio <= 0.12 && metrics.boundaryMean <= 40;
 }
 function pruneFarInk(components, cleanMask) {
   const inked = components.filter((component) => cleanMask[component.pixels[0]]);
@@ -230,6 +301,26 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
       }
     }
 
+    const detectedRules = { regions: [], mask: new Uint8Array(nPix) };
+    if (cue.eraseOnly) {
+      const padX = Math.ceil(rw * 0.5), padY = Math.ceil(rh * 0.25);
+      const scanX = Math.max(0, rx - padX), scanY = Math.max(0, ry - padY);
+      const scanW = Math.min(W, rx + rw + padX) - scanX, scanH = Math.min(H, ry + rh + padY) - scanY;
+      const scanData = fullCtx.getImageData(scanX, scanY, scanW, scanH).data, scanMask = new Uint8Array(scanW * scanH);
+      for (let y = 0; y < scanH; y++) for (let x = 0; x < scanW; x++) {
+        const p = (y * scanW + x) * 4;
+        const bx = clamp(scanX + x - rx, 0, rw - 1), by = clamp(scanY + y - ry, 0, rh - 1), i = by * rw + bx;
+        if (Math.hypot(scanData[p] - localBgR[i], scanData[p + 1] - localBgG[i], scanData[p + 2] - localBgB[i]) >= ALGO_PARAMS.colorDistMin) scanMask[y * scanW + x] = 1;
+      }
+      const scanRules = detectRules(scanMask, scanW, scanH, scanX, scanY);
+      detectedRules.regions = scanRules.regions;
+      for (let y = 0; y < rh; y++) for (let x = 0; x < rw; x++) {
+        const i = y * rw + x;
+        detectedRules.mask[i] = scanRules.mask[(ry + y - scanY) * scanW + rx + x - scanX];
+        if (detectedRules.mask[i]) rawMask[i] = 0;
+      }
+    }
+
     // Extract connected components with shape & color stats
     const visited = new Uint8Array(nPix);
     const queue = new Int32Array(nPix);
@@ -281,11 +372,13 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
       });
     }
 
-    // Find dominant ink color from compact, interior (non-border) components
+    // Find dominant ink color from compact, interior (non-border, non-speck for eraseOnly) components
+    const isVerticalBox = Boolean(cue.eraseOnly) && rh > rw * 1.3;
     const interiorComps = components.filter(c =>
-      !c.touchesEdge && c.cw < rw * 0.45 && c.ch < rh * 0.6
+      (!cue.eraseOnly || c.area >= 4) && !c.touchesEdge && c.cw < rw * (isVerticalBox ? 0.95 : 0.45) && c.ch < rh * (isVerticalBox ? 0.45 : 0.6)
     );
-    const refComps = interiorComps.length > 0 ? interiorComps : components;
+    const sizeableComps = cue.eraseOnly ? components.filter(c => c.area >= 4) : [];
+    const refComps = interiorComps.length > 0 ? interiorComps : (sizeableComps.length > 0 ? sizeableComps : components);
     let domR = fg.r, domG = fg.g, domB = fg.b, domArea = 0;
     if (refComps.length > 0) {
       let sR = 0, sG = 0, sB = 0;
@@ -301,6 +394,7 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
 
     // Filter out borders, edge-touching frames, and color-outlier non-text objects
     const cleanMask = new Uint8Array(nPix);
+    const decorationMask = detectedRules.mask;
     let strokeCount = 0;
     let rejectedNonTextArea = 0;
     const keptComps = [];
@@ -315,6 +409,7 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
       const isColorOutlier = refComps.length > 0 && colorDiffDom > 65 && lumDiffDom > 50;
 
       if (isLongThinHoriz || isLongThinVert || isHollowFrame || isEdgeFrame || isColorOutlier) {
+        if (isLongThinHoriz || isLongThinVert || isHollowFrame || isEdgeFrame) for (const pixel of c.pixels) decorationMask[pixel] = 1;
         rejectedNonTextArea += c.area;
         continue;
       }
@@ -346,6 +441,7 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
     }
 
     strokeCount -= pruneFarInk(components, cleanMask);
+    if (!strokeCount) return { outCanvas: null, patchRect: null, useNew: false, metrics: { strokePct: 0, forbiddenRegions: detectedRules.regions } };
 
     // Obstacle mask = high-contrast non-bg pixels NOT in cleanMask (e.g. stick figure, borders)
     const obstacleMask = new Uint8Array(nPix);
@@ -405,7 +501,7 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
         }
       }
       coreSamples.sort((a, b) => b.dist - a.dist);
-      coreSamples.length = Math.max(4, Math.floor(coreSamples.length * 0.10));
+      coreSamples.length = Math.min(coreSamples.length, Math.max(4, Math.floor(coreSamples.length * 0.10)));
     } else {
       coreSamples.sort((a, b) => b.dist - a.dist);
       coreSamples.length = Math.max(4, Math.floor(coreSamples.length * 0.20));
@@ -438,6 +534,9 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
       expandChromaticMask(inpaintMask, cleanMask, rw, rh, data, localBgR, localBgG, localBgB, fgDr, fgDg, fgDb, fgChroma);
     }
 
+    // Preserve detected rules even where they touch ink or its expanded fringe.
+    for (let i = 0; i < nPix; i++) if (detectedRules.mask[i]) inpaintMask[i] = 0;
+
     // Refine obstacleMask: exclude inpaintMask (anti-aliased fringe) & tiny <16px specks
     const obsRaw = new Uint8Array(nPix);
     for (let i = 0; i < nPix; i++) {
@@ -467,6 +566,8 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
         for (let k = 0; k < tail; k++) obstacleMask[queue[k]] = 1;
       }
     }
+
+    for (let i = 0; i < nPix; i++) if (detectedRules.mask[i]) obstacleMask[i] = 1;
 
     // Background uniformity & raw clutter stats on unmasked pixels (!inpaintMask, including pattern/obstacles)
     const residuals = [];
@@ -795,6 +896,7 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
     const rawWords = cue.translated.split(/\s+/);
 
     function wrapWithPunctuation(fontPx, maxW, targetLines) {
+      if (!rawWords.length) return [''];
       tmpCtx.font = `${inferredWeight} ${fontPx}px ${fontFamily}`;
       if (targetLines === 1) return [cue.translated];
       if (targetLines === 2) {
@@ -1150,7 +1252,10 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
 
     const totalScore = Math.round(bgUniformityScore + strokeCleanScore + inpaintQualityScore + layoutFitScore);
     const layoutFailed = !foundFit || fontScaleRatio < 0.65 || layoutFitScore < 1;
-    const useNew = strokeRatio >= 0.004 && matchingInk / nPix >= 0.004 && !pixelFailed && !layoutFailed && totalScore >= ALGO_PARAMS.acceptScoreMin;
+    const eraseMetrics = cue.eraseOnly ? measureErase(outData, inpaintMask, rw, rh, fg, bg, decorationMask) : null;
+    const useNew = strokeRatio >= 0.004 && matchingInk / nPix >= 0.004 && (cue.eraseOnly
+      ? eraseAccepts(eraseMetrics, matchingInk, nPix)
+      : !pixelFailed && !layoutFailed && totalScore >= ALGO_PARAMS.acceptScoreMin);
 
     let reason = '';
     if (pixelFailed) {
@@ -1179,7 +1284,7 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
         patch[i * 4 + 3] = !inpaintMask[i] ? 0 : x === 0 || y === 0 || x === rw - 1 || y === rh - 1 || !inpaintMask[i - 1] || !inpaintMask[i + 1] || !inpaintMask[i - rw] || !inpaintMask[i + rw] ? 224 : 255;
       }
       lowCtx.putImageData(new ImageData(patch, rw, rh), rx, ry);
-      drawTranslatedText(lowCtx, blockCenterU, blockLeftU, blockCenterV, finalLines, fontSize, false);
+      if (!cue.eraseOnly) drawTranslatedText(lowCtx, blockCenterU, blockLeftU, blockCenterV, finalLines, fontSize, false);
       const alpha = lowCtx.getImageData(0, 0, W, H).data;
       let left = W, top = H, right = 0, bottom = 0;
       for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
@@ -1195,7 +1300,7 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
       outCtx.scale(3, 3);
       outCtx.translate(-left, -top);
       outCtx.drawImage(background, rx, ry);
-      drawTranslatedText(outCtx, blockCenterU, blockLeftU, blockCenterV, finalLines, fontSize, false);
+      if (!cue.eraseOnly) drawTranslatedText(outCtx, blockCenterU, blockLeftU, blockCenterV, finalLines, fontSize, false);
     }
 
     const elapsedMs = +(performance.now() - t0).toFixed(2);
@@ -1210,6 +1315,8 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
         bgUniformityScore: Math.round(bgUniformityScore),
         strokeCleanScore: Math.round(strokeCleanScore),
         inpaintQualityScore: Math.round(inpaintQualityScore),
+        eraseMetrics,
+        forbiddenRegions: detectedRules.regions,
         layoutFitScore: Math.round(layoutFitScore),
         strokePct: +(strokeRatio * 100).toFixed(2),
         bgMad: +bgMad.toFixed(2),
@@ -1251,6 +1358,142 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
 }
 
 const SignBlend = (() => {
+  function verticalEraseCue(cue, sources = []) {
+    let left = Math.max(0, cue.xPct - cue.wPct * 0.1), right = Math.min(100, cue.xPct + cue.wPct * 1.1);
+    let top = Math.max(0, cue.yPct - cue.hPct * 0.1), bottom = Math.min(100, cue.yPct + cue.hPct * 1.1);
+    for (const other of sources) {
+      if (other === cue || (other.xPct === cue.xPct && other.yPct === cue.yPct && other.wPct === cue.wPct && other.hPct === cue.hPct)) continue;
+      if (other.yPct < bottom && other.yPct + other.hPct > top) {
+        if (other.xPct + other.wPct <= cue.xPct) left = Math.max(left, other.xPct + other.wPct);
+        if (other.xPct >= cue.xPct + cue.wPct) right = Math.min(right, other.xPct);
+      }
+      if (other.xPct < right && other.xPct + other.wPct > left) {
+        if (other.yPct + other.hPct <= cue.yPct) top = Math.max(top, other.yPct + other.hPct);
+        if (other.yPct >= cue.yPct + cue.hPct) bottom = Math.min(bottom, other.yPct);
+      }
+    }
+    return { ...cue, xPct: left, yPct: top, wPct: right - left, hPct: bottom - top, eraseOnly: true };
+  }
+  function wrapVerticalWords(words, size, width, height, font, measure) {
+    const limit = Math.floor(height / (size * 1.22)), target = words.length <= 3 ? words.length : Math.ceil(words.length / 2);
+    let best = null;
+    const visit = (offset, lines) => {
+      if (offset === words.length) {
+        const widths = lines.map((line) => measure(line, size, font));
+        const score = Math.abs(lines.length - target) * 1000 + (lines.length > 1 && lines[0].split(' ').length === 1 && words.length > 3 ? 10000 : 0) + (lines.length > 2 && lines[lines.length - 1].split(' ').length === 1 && words.length > 4 ? 10000 : 0) + (Math.max(...widths) - Math.min(...widths)) / size;
+        if (!best || score < best.score) best = { lines: [...lines], score };
+        return;
+      }
+      if (lines.length >= limit) return;
+      for (let end = offset + 1; end <= words.length; end++) {
+        const line = words.slice(offset, end).join(' ');
+        if (measure(line, size, font) > width - 4) break;
+        visit(end, [...lines, line]);
+      }
+    };
+    if (words.length <= 16 && limit > 0) visit(0, []);
+    return best;
+  }
+  function layoutVerticalSigns(cues, width, height, forbidden = [], measure = (text, size) => text.length * size * 0.6) {
+    if (!(width > 0 && height > 0)) return [];
+    const overlaps = (a, b) => a.left < b.left + b.width && b.left < a.left + a.width && a.top < b.top + b.height && b.top < a.top + a.height;
+    const source = (cue) => ({ left: cue.xPct * width / 100, top: cue.yPct * height / 100, width: cue.wPct * width / 100, height: cue.hPct * height / 100 });
+    const boxes = cues.map(source);
+    const result = [];
+    const order = cues.map((cue, index) => index).sort((a, b) => boxes[b].width - boxes[a].width);
+    for (const index of order) {
+      const cue = cues[index], box = boxes[index], words = String(cue.translated || '').trim().split(/\s+/u).filter(Boolean);
+      if (!words.length || box.width <= 0 || box.height <= box.width * 1.3) continue;
+      const obstacles = forbidden.concat(boxes.filter((_, other) => other !== index), result.map((entry) => entry.bounds));
+      const minSize = Math.max(9, width * 0.015), maxSize = Math.min(width * 0.032, box.width * 0.7);
+      let found = null;
+      for (let size = maxSize; size >= minSize; size -= 0.5) {
+        const font = pickFontFamily('sans-serif');
+        const largestWord = Math.max(...words.map((word) => measure(word, size, font)));
+        const wanted = Math.max(box.width * 1.15, largestWord + 4);
+        const maxWidth = Math.max(wanted, box.width * (box.width < width * 0.055 ? 3.5 : 1.45));
+        for (let candidateWidth = wanted; candidateWidth <= maxWidth + 0.1; candidateWidth += Math.max(2, size / 2)) {
+          const wrapped = wrapVerticalWords(words, size, candidateWidth, box.height, font, measure);
+          if (!wrapped) continue;
+          const top = box.top, centerX = box.left + box.width / 2;
+          const flush = obstacles
+            .filter((other) => other.top < top + box.height && top < other.top + other.height)
+            .flatMap((other) => [other.left - candidateWidth - 0.01, other.left + other.width + 0.01])
+            .sort((a, b) => Math.abs(a + candidateWidth / 2 - centerX) - Math.abs(b + candidateWidth / 2 - centerX));
+          const candidates = [box.left + (box.width - candidateWidth) / 2, box.left + box.width - candidateWidth, box.left, ...flush];
+          for (const left of candidates) {
+            const bounds = { left, top, width: candidateWidth, height: box.height };
+            if (left < 0 || top < 0 || left + candidateWidth > width || top + box.height > height || obstacles.some((other) => overlaps(bounds, other))) continue;
+            if (!found || wrapped.score < found.score - 0.1) found = { cue, index, bounds, source: box, lines: wrapped.lines, fontSize: size, fontFamily: font, score: wrapped.score };
+            break;
+          }
+        }
+      }
+      if (found) result.push(found);
+      else {
+        const font = pickFontFamily('sans-serif'), fallbackSize = Math.max(8, minSize);
+        const largestWord = Math.max(...words.map((word) => measure(word, fallbackSize, font)));
+        const fallbackWidth = Math.min(width, Math.max(box.width, largestWord + 4));
+        const wrapped = wrapVerticalWords(words, fallbackSize, fallbackWidth, box.height, font, measure);
+        const left = clamp(box.left + (box.width - fallbackWidth) / 2, 0, Math.max(0, width - fallbackWidth));
+        const top = clamp(box.top, 0, Math.max(0, height - box.height));
+        result.push({ cue, index, bounds: { left, top, width: fallbackWidth, height: box.height }, source: box, lines: wrapped?.lines ?? [words.join(' ')], fontSize: fallbackSize, fontFamily: font, score: Infinity, fallback: true });
+      }
+    }
+    for (const entry of result) {
+      const padding = Math.max(1, entry.source.width * 0.16);
+      let strips = [{ left: Math.max(0, entry.source.left - padding), top: entry.source.top, width: Math.min(padding, entry.source.left), height: entry.source.height }];
+      const blockers = forbidden.concat(boxes.filter((_, index) => index !== entry.index), result.filter((other) => other !== entry).map((other) => other.bounds));
+      for (const blocker of blockers) {
+        strips = strips.flatMap((strip) => {
+          if (!overlaps(strip, blocker)) return [strip];
+          const top = Math.max(strip.top, blocker.top), bottom = Math.min(strip.top + strip.height, blocker.top + blocker.height);
+          return [
+            { ...strip, height: top - strip.top },
+            { ...strip, top: bottom, height: strip.top + strip.height - bottom },
+          ].filter((part) => part.width > 0 && part.height > 0);
+        });
+      }
+      entry.clearStrips = strips;
+    }
+    return result.sort((a, b) => a.index - b.index);
+  }
+  function appendVerticalSigns(layer, layouts, left = 0, top = 0, getPatch = () => null, imageWidth = 0, imageHeight = 0) {
+    for (const { cue, bounds, lines, fontSize, fontFamily, clearStrips, fallback } of layouts) {
+      const background = /^#[\da-f]{3}([\da-f]{3})?$/i.test(cue.bgHex || '') ? cue.bgHex : '#111827';
+      const result = fallback ? null : getPatch(cue);
+      if (result?.patch && result.patchRect) {
+        const canvas = document.createElement('canvas');
+        canvas.dataset.verticalPatch = '';
+        canvas.width = result.patch.width; canvas.height = result.patch.height;
+        canvas.getContext('2d').drawImage(result.patch, 0, 0);
+        const position = result.patchRect;
+        Object.assign(canvas.style, { position: 'absolute', left: `${left + position.x * imageWidth}px`, top: `${top + position.y * imageHeight}px`, width: `${position.width * imageWidth}px`, height: `${position.height * imageHeight}px`, pointerEvents: 'none' });
+        layer.appendChild(canvas);
+      }
+      const blended = Boolean(result?.patch && result.patchRect);
+      for (const strip of blended ? [] : clearStrips) {
+        const fill = document.createElement('div');
+        fill.className = 'sign-vertical-plate';
+        Object.assign(fill.style, { left: `${left + strip.left}px`, top: `${top + strip.top}px`, width: `${strip.width}px`, height: `${strip.height}px`, backgroundColor: background });
+        layer.appendChild(fill);
+      }
+      const plate = document.createElement('div');
+      plate.className = 'sign-vertical-plate';
+      Object.assign(plate.style, {
+        left: `${left + bounds.left}px`, top: `${top + bounds.top}px`, width: `${bounds.width}px`, height: `${bounds.height}px`,
+        backgroundColor: blended ? 'transparent' : background,
+        color: /^#[\da-f]{3}([\da-f]{3})?$/i.test(cue.fgHex || '') ? cue.fgHex : '#ffffff',
+        fontSize: `${fontSize}px`, fontFamily,
+      });
+      for (const line of lines) {
+        const row = document.createElement('span');
+        row.textContent = line;
+        plate.appendChild(row);
+      }
+      layer.appendChild(plate);
+    }
+  }
   function compareFrames(first, second, meanLimit, changedLimit) {
     if (!first || !second || first.length !== 48 * 27 * 4 || second.length !== first.length) return false;
     let total = 0, changed = 0;
@@ -1263,6 +1506,7 @@ const SignBlend = (() => {
   }
   const framesMatch = (first, second) => compareFrames(first, second, 7, 0.08);
   const framesStill = (first, second) => compareFrames(first, second, 3, 0.03);
+  const framesDrift = (first, second) => compareFrames(first, second, 16, 0.18);
 
   function inkCount(sample, cue, reference = sample) {
     const fg = hexToRgb(cue.fgHex), bg = hexToRgb(cue.bgHex);
@@ -1337,7 +1581,7 @@ const SignBlend = (() => {
     }
     destroy() { this.stopWorker(); for (const key of this.cache.keys()) this.evict(key); }
   }
-  return { framesMatch, framesStill, inkCount, Client, validCurve, expandChromaticMask, pruneFarInk, mergeTailBands };
+  return { framesMatch, framesStill, framesDrift, inkCount, Client, detectRules, runNewAlgorithm, validCurve, expandChromaticMask, pruneFarInk, mergeTailBands, layoutVerticalSigns, appendVerticalSigns, verticalEraseCue, measureErase, eraseAccepts };
 })();
 if (typeof window !== 'undefined') window.SignBlend = SignBlend;
 if (typeof module !== 'undefined') module.exports = SignBlend;

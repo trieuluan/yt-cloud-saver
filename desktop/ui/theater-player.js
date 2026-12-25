@@ -1272,8 +1272,13 @@ const TheaterPlayer = (() => {
       }
       for (const sign of active) {
         const key = signKey(sign);
+        const vertical = Number(sign.hPct) * video.videoHeight > Number(sign.wPct) * video.videoWidth * 1.3;
         let state = signStates.get(key);
         if (state?.status === 'box') continue;
+        if (vertical && state?.status === 'waiting' && now - state.firstSeen >= 3000) {
+          state.status = 'box'; state.result = null; state.epoch++;
+          continue;
+        }
         if (state?.result && signClient?.cache.get(key)?.result !== state.result) {
           state.status = 'box'; state.result = null;
           continue;
@@ -1281,28 +1286,34 @@ const TheaterPlayer = (() => {
         try {
           const sample = sampleSign(video, sign);
           if (!state) {
-            state = { status: 'waiting', sample, started: now, result: null, epoch: 0, attempts: 0, retryAt: 0, pending: false };
+            state = { status: 'waiting', sample, started: now, firstSeen: now, result: null, epoch: 0, attempts: 0, retryAt: 0, pending: false };
             signStates.set(key, state);
           } else if (now < state.started) {
             if (state.status === 'blend') { state.status = 'box'; state.result = null; }
             else { state.sample = sample; state.started = now; state.epoch++; state.attempts = 0; state.retryAt = 0; state.pending = false; state.result = null; }
           } else if (state.status === 'blend') {
             const ink = blend.inkCount && sign.fgHex && sign.bgHex ? blend.inkCount(sample, sign, state.sample) : state.ink;
-            if (!blend.framesMatch(state.sample, sample) || (state.ink >= 4 && ink < state.ink * 0.35)) {
+            const match = vertical
+              ? blend.framesMatch(state.prevSample || state.sample, sample) && (!blend.framesDrift || blend.framesDrift(state.sample, sample))
+              : blend.framesMatch(state.sample, sample);
+            if (!match || (state.ink >= 4 && ink < state.ink * 0.35)) {
               state.status = 'box'; state.result = null;
+            } else if (vertical) {
+              state.prevSample = sample;
             }
-          } else if (!(blend.framesStill || blend.framesMatch)(state.sample, sample)) {
+          } else if (!(vertical ? blend.framesMatch : (blend.framesStill || blend.framesMatch))(state.sample, sample)) {
             if (active.length === 1 && signClient?.pending?.size) signClient.stopWorker();
             state.sample = sample; state.started = now; state.epoch++; state.attempts = 0; state.retryAt = 0; state.pending = false; state.result = null;
           } else if (state.result && now - state.started >= 300) {
             state.sample = state.readySample;
+            state.prevSample = state.readySample;
             state.ink = blend.inkCount && sign.fgHex && sign.bgHex ? blend.inkCount(state.readySample, sign) : 0;
             state.status = 'blend';
           } else if (now - state.started >= 90 && !state.pending && state.attempts < 3 && now >= state.retryAt) {
             state.pending = true;
             signClient ||= new blend.Client();
             const cached = signClient.cache.get(key);
-            if (cached?.sample && (blend.framesStill || blend.framesMatch)(cached.sample, sample)) {
+            if (cached?.sample && (vertical ? blend.framesMatch : (blend.framesStill || blend.framesMatch))(cached.sample, sample)) {
               state.result = signClient.get(key, sample);
               state.readySample = sample;
               state.pending = false;
@@ -1317,10 +1328,11 @@ const TheaterPlayer = (() => {
               const current = () => generation === mediaLoadSeq && signStates.get(key) === state && state.status === 'waiting' && state.epoch === epoch;
               createImageBitmap(frame).then((image) => {
                 if (!current()) { image.close(); return null; }
-                return signClient.request(image, sign);
+                const sources = (subBundle?.signs || []).filter((entry) => now >= entry.startMs && now <= entry.endMs);
+                return signClient.request(image, vertical ? blend.verticalEraseCue(sign, sources) : sign);
               }).then((result) => {
                 if (!result) {
-                  if (current()) { state.pending = false; state.retryAt = video.currentTime * 1000 + 200; }
+                  if (current()) { state.pending = false; state.retryAt = video.currentTime * 1000 + 200; if (vertical && state.attempts >= 3) state.status = 'box'; }
                   return;
                 }
                 if (!current()) { result.patch.close?.(); return; }
@@ -1328,7 +1340,7 @@ const TheaterPlayer = (() => {
                 if (!signClient.put(key, requestSample, result)) return;
                 state.readySample = requestSample;
                 state.result = result;
-              }).catch(() => { if (current()) { state.pending = false; state.retryAt = video.currentTime * 1000 + 200; } });
+              }).catch(() => { if (current()) { state.pending = false; state.retryAt = video.currentTime * 1000 + 200; if (vertical && state.attempts >= 3) state.status = 'box'; } });
             }
           }
         } catch {
@@ -1346,11 +1358,46 @@ const TheaterPlayer = (() => {
       if (!layer || !stage) return;
       const rect = computeRenderedVideoRect({ width: stage.clientWidth, height: stage.clientHeight }, video.videoWidth, video.videoHeight);
       const visible = !container.classList.contains('tp-mini') && video.videoWidth && video.videoHeight ? signs : [];
-      const key = JSON.stringify([rect, visible, signStyle, signPixelDisabled, visible.map((sign) => signStates.get(signKey(sign))?.status)]);
+      const now = video.currentTime * 1000;
+      const activeSources = (subBundle?.signs || []).filter((sign) => now >= sign.startMs && now <= sign.endMs);
+      const subtitles = container.querySelector('#tpSubOverlay');
+      const subBox = subtitles && !subtitles.classList.contains('hidden') ? subtitles.getBoundingClientRect() : null;
+      const subtitleRect = subBox ? { left: subBox.left, top: subBox.top, width: subBox.width, height: subBox.height } : null;
+      const key = JSON.stringify([rect, visible, activeSources, subtitleRect, signStyle, signPixelDisabled, visible.map((sign) => signStates.get(signKey(sign))?.status)]);
       if (layer.dataset.renderKey === key) return;
       layer.dataset.renderKey = key;
       layer.replaceChildren();
+      const blend = typeof window !== 'undefined' ? window.SignBlend : null;
+      const vertical = visible.filter((sign) => Number(sign.hPct) * rect.height > Number(sign.wPct) * rect.width * 1.3);
+      if (blend?.layoutVerticalSigns && vertical.length) {
+        const blocked = activeSources.filter((sign) => !vertical.includes(sign))
+          .map((sign) => ({ left: sign.xPct * rect.width / 100, top: sign.yPct * rect.height / 100, width: sign.wPct * rect.width / 100, height: sign.hPct * rect.height / 100 }));
+        for (const sign of vertical) {
+          for (const region of signStates.get(signKey(sign))?.result?.metrics?.forbiddenRegions || []) {
+            const sx = rect.width / 640, sy = rect.height / Math.round(640 * video.videoHeight / video.videoWidth), gap = rect.width * 4 / 1280;
+            blocked.push({ left: region.left * sx - gap, top: region.top * sy - gap, width: region.width * sx + 2 * gap, height: region.height * sy + 2 * gap });
+          }
+        }
+        if (subBundle?.hardsubBox) {
+          const h = subBundle.hardsubBox;
+          blocked.push({ left: Number(h.leftPct ?? 0) * rect.width / 100, top: (100 - Number(h.bottomPct ?? 0) - Number(h.heightPct ?? 0)) * rect.height / 100, width: Number(h.widthPct ?? 100) * rect.width / 100, height: Number(h.heightPct ?? 0) * rect.height / 100 });
+        }
+        if (subtitleRect) {
+          const subRect = subtitleRect, stageRect = stage.getBoundingClientRect();
+          blocked.push({ left: subRect.left - stageRect.left - rect.left, top: subRect.top - stageRect.top - rect.top, width: subRect.width, height: subRect.height });
+        }
+        const context = document.createElement('canvas').getContext('2d');
+        const measure = (value, size, font) => { context.font = `700 ${size}px ${font}`; return context.measureText(value).width; };
+        blend.appendVerticalSigns(layer, blend.layoutVerticalSigns(vertical, rect.width, rect.height, blocked, measure), rect.left, rect.top,
+          (sign) => {
+            const related = vertical.filter((other) => Math.abs((sign.xPct + sign.wPct / 2) - (other.xPct + other.wPct / 2)) <= Math.max(sign.wPct, other.wPct) * 3 && sign.yPct < other.yPct + other.hPct && other.yPct < sign.yPct + sign.hPct);
+            const ready = related.every((other) => ['blend', 'box'].includes(signStates.get(signKey(other))?.status));
+            return signStyle === 'blend' && !signPixelDisabled && ready && signStates.get(signKey(sign))?.status === 'blend' ? signStates.get(signKey(sign)).result : null;
+          },
+          rect.width, rect.height);
+      }
       visible.forEach((sign) => {
+        if (blend?.layoutVerticalSigns && vertical.includes(sign)) return;
         const state = signStates.get(signKey(sign));
         if (signStyle === 'blend' && !signPixelDisabled && state?.status === 'blend' && state.result?.patch) {
           try {

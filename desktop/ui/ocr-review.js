@@ -400,6 +400,7 @@ if (typeof document !== 'undefined') {
   };
 
   const setSignFrameTime = (img, at) => {
+    if (img.dataset) img.dataset.signFrameMs = String(at);
     const viewport = img.closest?.('.frame-viewport');
     const label = viewport?.querySelector('[data-sign-frame-time]');
     const zoom = viewport?.querySelector('[data-zoom]');
@@ -573,16 +574,51 @@ if (typeof document !== 'undefined') {
   const scheduleSignPreview = () => {
     clearTimeout(signPreviewTimer);
     const version = ++signPreviewVersion;
+    signPreviewClient?.stopWorker?.();
     const stage = panel.querySelector('[data-sign-stage]');
     const box = stage?.querySelector('.sign-overlay-sim');
     const img = panel.querySelector('[data-frame-source="sign"]');
     if (!signOverlayPreview || !stage || !box || !img) return;
     stage.querySelector('[data-sign-patch]')?.remove();
-    box.style.display = '';
-    box.textContent = panel.querySelector('#sign-edit-vi')?.value || '';
+    stage.querySelectorAll?.('.sign-vertical-plate').forEach((element) => element.remove());
+    stage.querySelectorAll?.('[data-vertical-patch]').forEach((element) => element.remove());
+    const item = allSigns().find((entry) => OcrReview.key(entry) === currentKey);
+    const text = panel.querySelector('#sign-edit-vi')?.value?.trim() || '';
+    const vertical = item && img.naturalWidth && img.naturalHeight && Number(item.cue.hPct) * img.naturalHeight > Number(item.cue.wPct) * img.naturalWidth * 1.3 && window.SignBlend?.layoutVerticalSigns;
+    const renderVertical = (at, patches = new Map()) => {
+      box.style.display = 'none';
+      const notice = panel.querySelector('[data-sign-motion-status]');
+      if (!img.naturalWidth || !stage.clientWidth || !stage.clientHeight || !Number.isFinite(at)) return;
+      stage.querySelectorAll?.('.sign-vertical-plate, [data-vertical-patch]').forEach((element) => element.remove());
+      const active = allSigns().filter((entry) => Number(entry.cue.startMs) <= at && at <= Number(entry.cue.endMs));
+      const selected = active.filter((entry) => {
+        const current = OcrReview.key(entry) === currentKey;
+        return signStatusOf(entry) !== 'rejected' && (current || signStatusOf(entry) === 'approved') && String(current ? text : (staged[OcrReview.key(entry)]?.translated ?? entry.cue.translated ?? '')).trim();
+      }).map((entry) => ({ ...entry.cue, translated: OcrReview.key(entry) === currentKey ? text : (staged[OcrReview.key(entry)]?.translated ?? entry.cue.translated) }));
+      const blocked = active.filter((entry) => !selected.some((cue) => cue === entry.cue || (cue.xPct === entry.cue.xPct && cue.yPct === entry.cue.yPct)))
+        .map(({ cue }) => ({ left: cue.xPct * stage.clientWidth / 100, top: cue.yPct * stage.clientHeight / 100, width: cue.wPct * stage.clientWidth / 100, height: cue.hPct * stage.clientHeight / 100 }));
+      for (const patch of patches.values()) {
+        for (const region of patch.metrics?.forbiddenRegions || []) {
+          const sx = stage.clientWidth / 640, sy = stage.clientHeight / Math.round(640 * img.naturalHeight / img.naturalWidth), gap = stage.clientWidth * 4 / 1280;
+          blocked.push({ left: region.left * sx - gap, top: region.top * sy - gap, width: region.width * sx + 2 * gap, height: region.height * sy + 2 * gap });
+        }
+      }
+      if (bundle?.hardsubBox) {
+        const h = bundle.hardsubBox;
+        blocked.push({ left: Number(h.leftPct ?? 0) * stage.clientWidth / 100, top: (100 - Number(h.bottomPct ?? 0) - Number(h.heightPct ?? 0)) * stage.clientHeight / 100, width: Number(h.widthPct ?? 100) * stage.clientWidth / 100, height: Number(h.heightPct ?? 0) * stage.clientHeight / 100 });
+      }
+      const context = document.createElement('canvas').getContext('2d');
+      const measure = (value, size, font) => { context.font = `700 ${size}px ${font}`; return context.measureText(value).width; };
+      const layouts = window.SignBlend.layoutVerticalSigns(selected, stage.clientWidth, stage.clientHeight, blocked, measure);
+      window.SignBlend.appendVerticalSigns(stage, layouts, 0, 0, (cue) => patches.get(`${cue.xPct}:${cue.yPct}`), stage.clientWidth, stage.clientHeight);
+      if (notice) notice.textContent = layouts.some((entry) => entry.fallback || !patches.has(`${entry.cue.xPct}:${entry.cue.yPct}`)) ? 'Dùng hộp che cho chữ dọc.' : '';
+      return selected;
+    };
+    if (vertical) renderVertical(Number(img.dataset.signFrameMs));
+    box.style.display = !vertical && item && signStatusOf(item) !== 'rejected' && text ? '' : 'none';
+    box.textContent = text;
+    if (!vertical && box.style.display === 'none') return;
     signPreviewTimer = setTimeout(async () => {
-      const item = allSigns().find((entry) => OcrReview.key(entry) === currentKey);
-      const text = panel.querySelector('#sign-edit-vi')?.value?.trim();
       const notice = panel.querySelector('[data-sign-motion-status]');
       if (!item || !text || !img.naturalWidth || !window.SignBlend || (typeof latestPlayerPrefs !== 'undefined' && latestPlayerPrefs.signStyle === 'box')) return;
       const current = () => version === signPreviewVersion && stage.isConnected && signOverlayPreview;
@@ -607,16 +643,22 @@ if (typeof document !== 'undefined') {
         };
         const available = frames.map((entry, index) => entry.status === 'fulfilled' ? { image: entry.value, index, at: OcrReview.signPreviewTime(cue, index), sample: sample(entry.value) } : null).filter(Boolean);
         let selected = null, result = null, still = false;
+        const pairs = [];
         for (let index = 1; index < available.length; index++) {
           const previous = available[index - 1], next = available[index];
-          if (next.index !== previous.index + 1 || next.at - previous.at < 300 || !window.SignBlend.framesStill(previous.sample, next.sample)) continue;
+          if (next.index !== previous.index + 1 || next.at - previous.at < 300) continue;
+          if (window.SignBlend.framesStill(previous.sample, next.sample)) pairs.unshift(next);
+          else if (vertical && window.SignBlend.framesMatch?.(previous.sample, next.sample)) pairs.push(next);
+        }
+        for (const next of pairs) {
           still = true;
           const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = Math.max(1, Math.round(640 * next.image.naturalHeight / next.image.naturalWidth));
           canvas.getContext('2d').drawImage(next.image, 0, 0, canvas.width, canvas.height);
           const bitmap = await createImageBitmap(canvas);
           if (!current()) { bitmap.close(); return; }
           signPreviewClient ||= new window.SignBlend.Client();
-          result = await signPreviewClient.request(bitmap, cue);
+          const sources = allSigns().filter((entry) => Number(entry.cue.startMs) <= next.at && next.at <= Number(entry.cue.endMs)).map((entry) => entry.cue);
+          result = await signPreviewClient.request(bitmap, vertical ? window.SignBlend.verticalEraseCue(cue, sources) : cue);
           if (!current()) { result?.patch?.close?.(); return; }
           if (result) { selected = next; break; }
         }
@@ -625,9 +667,37 @@ if (typeof document !== 'undefined') {
           syncSignFrameStages();
           return;
         }
-        img.addEventListener('load', syncSignFrameStages, { once: true });
+        if (vertical) {
+          const patches = new Map([[`${cue.xPct}:${cue.yPct}`, result]]);
+          const active = allSigns().filter((entry) => Number(entry.cue.startMs) <= selected.at && selected.at <= Number(entry.cue.endMs) && Number(entry.cue.hPct) * selected.image.naturalHeight > Number(entry.cue.wPct) * selected.image.naturalWidth * 1.3 && OcrReview.key(entry) !== currentKey && signStatusOf(entry) === 'approved' && String(staged[OcrReview.key(entry)]?.translated ?? entry.cue.translated ?? '').trim());
+          try {
+          for (const entry of active) {
+            const other = { ...entry.cue, translated: staged[OcrReview.key(entry)]?.translated ?? entry.cue.translated, eraseOnly: true };
+            const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = Math.max(1, Math.round(640 * selected.image.naturalHeight / selected.image.naturalWidth));
+            canvas.getContext('2d').drawImage(selected.image, 0, 0, canvas.width, canvas.height);
+            const bitmap = await createImageBitmap(canvas);
+            if (!current()) { bitmap.close(); break; }
+            const sources = allSigns().filter((candidate) => Number(candidate.cue.startMs) <= selected.at && selected.at <= Number(candidate.cue.endMs)).map((candidate) => candidate.cue);
+            const patch = await signPreviewClient.request(bitmap, window.SignBlend.verticalEraseCue(other, sources));
+            if (!current()) { patch?.patch?.close?.(); break; }
+            if (patch) patches.set(`${other.xPct}:${other.yPct}`, patch);
+          }
+          if (current()) {
+            const loaded = await new Promise((resolve) => {
+              const finish = (ok) => { clearTimeout(timer); img.removeEventListener('load', success); img.removeEventListener('error', failure); resolve(ok); };
+              const success = () => finish(true), failure = () => finish(false);
+              const timer = setTimeout(failure, 1000);
+              img.addEventListener('load', success, { once: true });
+              img.addEventListener('error', failure, { once: true });
+              img.src = selected.image.src;
+            });
+            if (loaded && current() && img.naturalWidth) { setSignFrameTime(img, selected.at); syncSignFrameStages(); renderVertical(selected.at, patches); }
+          }
+          } finally { for (const value of patches.values()) value.patch?.close?.(); }
+          return;
+        }
+        img.addEventListener('load', () => { if (current()) { setSignFrameTime(img, selected.at); syncSignFrameStages(); } }, { once: true });
         img.src = selected.image.src;
-        setSignFrameTime(img, selected.at);
         if (notice) notice.textContent = selected.index > 1 ? 'Đầu câu còn chuyển động, Theater hiện hộp trước.' : '';
         const patch = document.createElement('canvas');
         patch.dataset.signPatch = '';
@@ -687,7 +757,7 @@ if (typeof document !== 'undefined') {
   let signResizeBound = false;
   const attachSignObservers = () => {
     if (typeof ResizeObserver !== 'undefined' && !signResizeObserver && panel) {
-      signResizeObserver = new ResizeObserver(() => syncSignFrameStages());
+      signResizeObserver = new ResizeObserver(() => { syncSignFrameStages(); if (signOverlayPreview) scheduleSignPreview(); });
       signResizeObserver.observe(panel);
     }
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !signResizeBound) {
@@ -790,9 +860,9 @@ if (typeof document !== 'undefined') {
       };
       image.then((url) => {
         if (!img.isConnected || img.dataset.frameFile !== initialFile) return;
-        if (cue) setSignFrameTime(img, at);
         const loaded = () => {
           if (!img.isConnected || img.dataset.frameFile !== initialFile) return;
+          if (cue) setSignFrameTime(img, at);
           const status = img.parentElement.querySelector('[data-frame-status]');
           const wrap = img.parentElement.querySelector('[data-frame-status-wrap]');
           if (wrap && wrap !== status) wrap.remove();
@@ -1113,7 +1183,7 @@ if (typeof document !== 'undefined') {
       : status === 'rejected'
         ? '<span class="sub-badge sub-badge-rejected">✕ Đã bỏ qua</span>'
         : '<span class="sub-badge sub-badge-pending">Chờ xử lý</span>';
-    const overlayText = viText || origText;
+    const overlayText = viText.trim();
     const atMs = OcrReview.signEvidenceTime(s);
     return `
       ${renderDetailTopbar(
@@ -1151,7 +1221,7 @@ if (typeof document !== 'undefined') {
                 ${(() => {
                   const b = OcrReview.computeSignBoxStyle({ top: 0, height: 220 }, s);
                   const overlayEl = signOverlayPreview
-                    ? `<div class="sign-overlay-sim" style="left:${b.leftPct.toFixed(1)}%;top:${b.topPct.toFixed(1)}%;width:${b.widthPct.toFixed(1)}%;height:${b.heightPct.toFixed(1)}%;background:${escape(s.bgHex || '#111827')};color:${escape(s.fgHex || '#FFFFFF')};font-weight:700;font-size:13px;">${escape(overlayText)}</div>`
+                    ? `<div class="sign-overlay-sim" style="${!overlayText || status === 'rejected' ? 'display:none;' : ''}left:${b.leftPct.toFixed(1)}%;top:${b.topPct.toFixed(1)}%;width:${b.widthPct.toFixed(1)}%;height:${b.heightPct.toFixed(1)}%;background:${escape(s.bgHex || '#111827')};color:${escape(s.fgHex || '#FFFFFF')};font-weight:700;font-size:13px;">${escape(overlayText)}</div>`
                     : `<div class="sign-bbox-live" style="left:${b.leftPct.toFixed(1)}%;top:${b.topPct.toFixed(1)}%;width:${b.widthPct.toFixed(1)}%;height:${b.heightPct.toFixed(1)}%;"><span class="sign-bbox-label${b.flipLabelBelow ? ' flip-below' : ''}">#S${pad3(item.index + 1)} · conf ${Number(s.confidence || 0).toFixed(2)}</span></div>`;
                   return `<div class="sign-frame-stage is-unmeasured" data-sign-stage>${overlayEl}</div>`;
                 })()}

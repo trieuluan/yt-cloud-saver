@@ -5,6 +5,7 @@ pub mod pipeline;
 pub mod ppocr_onnx;
 pub mod signs;
 pub mod suggestion;
+mod vertical_columns;
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;

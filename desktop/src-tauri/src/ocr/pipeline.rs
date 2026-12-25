@@ -235,6 +235,23 @@ pub fn compute_scene_grid_diff(a: &[u8], b: &[u8], width: u32, height: u32) -> (
     (global_mad, max_tile_spike, is_scene_cut)
 }
 
+#[cfg(test)]
+static TRACE_SIGN_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TRACE_EXTRA_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TRACE_DETECT_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TRACE_VERTICAL_OCR_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn append_distinct_signs(existing: &mut Vec<FrameSignCandidate>, candidates: Vec<FrameSignCandidate>) {
+    for cand in candidates {
+        if !existing.iter().any(|other| other.text == cand.text && (other.x - cand.x).abs() < cand.w * 0.5 && (other.y - cand.y).abs() < cand.h * 0.5) {
+            existing.push(cand);
+        }
+    }
+}
+
 fn micro_crop_zoom_boxes(
     backend: &mut dyn OcrBackend,
     raw: &[u8],
@@ -286,6 +303,8 @@ fn micro_crop_zoom_boxes(
         let zoomed = image::imageops::resize(&crop, up_w, up_h, image::imageops::FilterType::Triangle);
         upgraded += 1;
 
+        #[cfg(test)]
+        TRACE_EXTRA_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(z_boxes) = backend.recognize_image(zoomed.as_raw(), up_w, up_h, lang_hint) {
             if let Some(best) = z_boxes
                 .into_iter()
@@ -1368,6 +1387,134 @@ pub async fn probe_hardsub_language_samples(
     Ok(res)
 }
 
+fn process_vertical_columns(
+    sign_backend: &mut dyn OcrBackend,
+    sign_files: &[PathBuf],
+    lang_hint: &str,
+    dialogue_band_top: f32,
+    slot_cands: &mut [Option<Vec<FrameSignCandidate>>],
+) {
+    // Constant-memory O(1) pass: holds at most previous_rgb, current raw_owned, and one temporary adj_rgb.
+    let n = sign_files.len();
+    let mut previous_columns = Vec::new();
+    let mut previous_rgb: Option<Vec<u8>> = None;
+    let mut previous_reads: Vec<Vec<OcrTextBox>> = Vec::new();
+    let extend_slot = |slot_idx: usize, column: &crate::ocr::vertical_columns::Column, text: &str, conf: f32, w: u32, h: u32, slot_cands: &mut [Option<Vec<FrameSignCandidate>>]| {
+        if slot_idx >= sign_files.len() { return; }
+        if slot_cands[slot_idx].as_ref().is_some_and(|existing| existing.iter().any(|c| normalize_ocr_text(&c.text) == normalize_ocr_text(text))) { return; }
+        let Ok(adj_img) = image::open(&sign_files[slot_idx]) else { return; };
+        let adj = adj_img.to_rgb8();
+        let (aw, ah) = adj.dimensions();
+        let adj_rgb = adj.into_raw();
+        if aw != w || ah != h || !crate::ocr::vertical_columns::column_present(column, &adj_rgb, w, h) { return; }
+        let box_item = crate::ocr::vertical_columns::box_from_column(column, text.to_string(), conf, h);
+        let mut cands = extract_frame_signs_full(&[box_item], &adj_rgb, w, h, dialogue_band_top);
+        if let Some(color) = crate::ocr::vertical_columns::stroke_color(column) { for cand in &mut cands { cand.fg_hex = color.clone(); } }
+        let existing = slot_cands[slot_idx].get_or_insert_with(Vec::new);
+        append_distinct_signs(existing, cands);
+    };
+    for s_idx in (0..n).step_by(2) {
+        let Ok(img) = image::open(&sign_files[s_idx]) else { continue; };
+        let rgb_img = img.to_rgb8();
+        let (w, h) = rgb_img.dimensions();
+        let raw_owned = rgb_img.into_raw();
+        let raw = raw_owned.as_slice();
+        if previous_rgb.as_ref().is_some_and(|prev| prev.len() != raw.len()) {
+            previous_columns.clear();
+            previous_reads.clear();
+            previous_rgb = None;
+        }
+        #[cfg(test)]
+        let detect_start = std::time::Instant::now();
+        let columns = if previous_rgb.as_ref().is_some_and(|prev| crate::ocr::vertical_columns::frame_mostly_unchanged(prev, raw, w, h, dialogue_band_top)) {
+            previous_columns.clone()
+        } else {
+            crate::ocr::vertical_columns::find_vertical_columns(raw, w, h, dialogue_band_top)
+        };
+        #[cfg(test)]
+        TRACE_DETECT_US.fetch_add(detect_start.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        if std::env::var_os("YTCS_OCR_TRACE_CLIP").is_some() {
+            eprintln!("VERTICAL frame={} candidates={}", s_idx, columns.len());
+            for column in &columns { eprintln!("VERTICAL frame={} {}", s_idx, crate::ocr::vertical_columns::describe(column)); }
+            if let Some(dir) = std::env::var_os("YTCS_OCR_TRACE_IMAGES") {
+                if let Some(mut annotated) = image::RgbImage::from_raw(w, h, raw_owned.clone()) {
+                    crate::ocr::vertical_columns::draw_columns(&mut annotated, &columns);
+                    let _ = annotated.save(std::path::Path::new(&dir).join(format!("vertical-{s_idx:02}.png")));
+                }
+            }
+        }
+        let mut attempts = 0;
+        let mut reads = vec![Vec::new(); columns.len()];
+        for (column_index, column) in columns.iter().enumerate() {
+            let Some(previous_index) = previous_columns.iter().position(|item| crate::ocr::vertical_columns::match_column(item, column)) else { continue; };
+            let previous = &previous_columns[previous_index];
+            let mut history = previous_reads[previous_index].clone();
+            if let (Some(text), Some(prev_rgb)) = (crate::ocr::vertical_columns::consensus(&history), previous_rgb.as_ref()) {
+                if crate::ocr::vertical_columns::column_unchanged(previous, prev_rgb, column, raw, w, h) {
+                    reads[column_index] = history.clone();
+                    let conf = history.last().map(|r| r.confidence).unwrap_or(0.5).max(0.45);
+                    let box_item = crate::ocr::vertical_columns::box_from_column(column, text.clone(), conf, h);
+                    let mut cands = extract_frame_signs_full(&[box_item], raw, w, h, dialogue_band_top);
+                    if let Some(color) = crate::ocr::vertical_columns::stroke_color(column) { for cand in &mut cands { cand.fg_hex = color.clone(); } }
+                    let existing = slot_cands[s_idx].get_or_insert_with(Vec::new);
+                    append_distinct_signs(existing, cands);
+                    if s_idx + 1 < n { extend_slot(s_idx + 1, column, &text, conf, w, h, slot_cands); }
+                    continue;
+                }
+            }
+            if attempts >= 3 { break; }
+            attempts += 1;
+            #[cfg(test)]
+            TRACE_EXTRA_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(test)]
+            let ocr_start = std::time::Instant::now();
+            let first = if let Some(read) = history.last().cloned() { Some(read) } else {
+                #[cfg(test)]
+                TRACE_EXTRA_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::ocr::vertical_columns::recognize_column(sign_backend, previous, previous_rgb.as_ref().unwrap(), lang_hint, h, false)
+            };
+            let mut second = crate::ocr::vertical_columns::recognize_column(sign_backend, column, raw, lang_hint, h, false);
+            if let Some(first_read) = &first {
+                if second.as_ref().is_none_or(|read| read.text != first_read.text) {
+                    #[cfg(test)]
+                    TRACE_EXTRA_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let alternate = crate::ocr::vertical_columns::recognize_column(sign_backend, column, raw, lang_hint, h, true);
+                    if alternate.as_ref().is_some_and(|read| read.text == first_read.text) { second = alternate; }
+                }
+            }
+            #[cfg(test)]
+            TRACE_VERTICAL_OCR_US.fetch_add(ocr_start.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
+            if history.is_empty() { if let Some(read) = first.clone() { history.push(read); } }
+            if let Some(read) = second.clone() { history.push(read); }
+            if history.len() > 3 { history.remove(0); }
+            if second.is_some() { reads[column_index] = history.clone(); }
+            #[cfg(test)]
+            if std::env::var_os("YTCS_OCR_TRACE_CLIP").is_some() { eprintln!("VERTICAL frame={} previous={:?} current={:?}", s_idx, first, second); }
+            if let (Some(mut first), Some(mut second), Some(text)) = (first, second, crate::ocr::vertical_columns::consensus(&history)) {
+                first.text = text.clone();
+                second.text = text.clone();
+                first.confidence = first.confidence.max(0.45);
+                second.confidence = second.confidence.max(0.45);
+                let (first_conf, second_conf) = (first.confidence, second.confidence);
+                let mut prev_cands = extract_frame_signs_full(&[first], previous_rgb.as_ref().unwrap(), w, h, dialogue_band_top);
+                if let Some(color) = crate::ocr::vertical_columns::stroke_color(previous) { for cand in &mut prev_cands { cand.fg_hex = color.clone(); } }
+                let existing = slot_cands[s_idx - 2].get_or_insert_with(Vec::new);
+                append_distinct_signs(existing, prev_cands);
+                let mut cands = extract_frame_signs_full(&[second], raw, w, h, dialogue_band_top);
+                if let Some(color) = crate::ocr::vertical_columns::stroke_color(column) { for cand in &mut cands { cand.fg_hex = color.clone(); } }
+                let existing = slot_cands[s_idx].get_or_insert_with(Vec::new);
+                append_distinct_signs(existing, cands);
+                if s_idx >= 3 { extend_slot(s_idx - 3, previous, &text, first_conf, w, h, slot_cands); }
+                if s_idx + 1 < n { extend_slot(s_idx + 1, column, &text, second_conf, w, h, slot_cands); }
+            }
+        }
+        previous_columns = columns;
+        previous_rgb = Some(raw_owned);
+        previous_reads = reads;
+    }
+}
+
 pub async fn scan_video_ocr_segment<F>(
     data_dir: &Path,
     ffmpeg: &Path,
@@ -1593,6 +1740,8 @@ where
                         even_has_cands[s_idx] = !prev_even_cands.is_empty();
                         slot_cands[s_idx] = Some(prev_even_cands.clone());
                     } else {
+                        #[cfg(test)]
+                        TRACE_SIGN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let mut boxes = sign_backend.recognize_image(&raw, w, h, &lang_hint)?;
                         micro_crop_zoom_boxes(
                             sign_backend.as_mut(),
@@ -1645,6 +1794,8 @@ where
                         continue;
                     }
 
+                    #[cfg(test)]
+                    TRACE_SIGN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let mut boxes = sign_backend.recognize_image(&raw, w, h, &lang_hint)?;
                     micro_crop_zoom_boxes(
                         sign_backend.as_mut(),
@@ -1658,6 +1809,16 @@ where
                     let cands =
                         extract_frame_signs_full(&boxes, &raw, w, h, dialogue_band_top);
                     slot_cands[s_idx] = Some(cands);
+                }
+
+                if sign_backend.engine_name() == "apple-vision" {
+                    process_vertical_columns(
+                        sign_backend.as_mut(),
+                        &sign_files_for_worker,
+                        &lang_hint,
+                        dialogue_band_top,
+                        &mut slot_cands,
+                    );
                 }
 
                 for (s_idx, cands_opt) in slot_cands.into_iter().enumerate() {
@@ -1840,6 +2001,115 @@ fn add_roi_suggestions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_candidate_does_not_duplicate_full_frame_sign() {
+        let candidate = FrameSignCandidate { text: "甲乙".into(), confidence: 0.7, x: 0.2, y: 0.2, w: 0.04, h: 0.2, fg_hex: "#fff".into(), bg_hex: "#000".into(), solid_plate: false, font_style: "sans".into() };
+        let mut existing = vec![candidate.clone()];
+        append_distinct_signs(&mut existing, vec![candidate]);
+        assert_eq!(existing.len(), 1);
+    }
+
+    #[test]
+    fn vertical_columns_from_frame_zero_do_not_underflow_and_extend_forward() {
+        struct MockColBackend;
+        impl OcrBackend for MockColBackend {
+            fn engine_name(&self) -> &'static str { "apple-vision" }
+            fn recognize_image(&mut self, _rgb: &[u8], _w: u32, _h: u32, _lang: &str) -> Result<Vec<OcrTextBox>, String> {
+                Ok(vec![OcrTextBox { text: "苏红袖".into(), confidence: 0.9, x: 0.1, y: 0.1, width: 0.8, height: 0.8 }])
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("vert-f0-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut img = image::RgbImage::from_pixel(240, 240, image::Rgb([20, 20, 20]));
+        for &(cx, cy) in &[(40u32, 40u32), (40, 62), (40, 84)] {
+            for y in cy..cy + 14 { for x in cx..cx + 14 { img.put_pixel(x, y, image::Rgb([240, 220, 120])); } }
+        }
+        let files: Vec<PathBuf> = (0..4).map(|i| {
+            let p = dir.join(format!("f{i}.png"));
+            img.save(&p).unwrap();
+            p
+        }).collect();
+        let mut slot_cands: Vec<Option<Vec<FrameSignCandidate>>> = vec![None; 4];
+        let mut backend = MockColBackend;
+        process_vertical_columns(&mut backend, &files, "zh", 0.8, &mut slot_cands);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(slot_cands[0].as_ref().is_some_and(|v| v.iter().any(|c| c.text == "苏红袖")));
+        assert!(slot_cands[2].as_ref().is_some_and(|v| v.iter().any(|c| c.text == "苏红袖")));
+        assert!(slot_cands[3].as_ref().is_some_and(|v| v.iter().any(|c| c.text == "苏红袖")));
+    }
+
+    #[test]
+    fn vertical_cue_straddling_segment_boundary_merges_without_splitting() {
+        use crate::ocr::{SignKind, SignReviewStatus, signs::dedupe_and_merge_signs};
+        let mut signs = vec![
+            SignCue {
+                start_ms: 3000, end_ms: 5000, original: "苏红袖".into(), translated: String::new(),
+                x_pct: 16.6, y_pct: 32.2, w_pct: 6.6, h_pct: 36.7,
+                fg_hex: "#ECDEAE".into(), bg_hex: "#070F11".into(),
+                solid_plate: true, font_style: "serif".into(), font_override: None, kind: SignKind::Scene,
+                review_status: SignReviewStatus::Pending, confidence: 0.5,
+                evidence_file: None, evidence_ms: Some(3000), note: String::new(),
+            },
+            SignCue {
+                start_ms: 5000, end_ms: 7000, original: "苏红袖".into(), translated: String::new(),
+                x_pct: 16.6, y_pct: 32.2, w_pct: 6.6, h_pct: 36.7,
+                fg_hex: "#ECDEAE".into(), bg_hex: "#070F11".into(),
+                solid_plate: true, font_style: "serif".into(), font_override: None, kind: SignKind::Scene,
+                review_status: SignReviewStatus::Pending, confidence: 0.5,
+                evidence_file: None, evidence_ms: Some(5000), note: String::new(),
+            },
+        ];
+        dedupe_and_merge_signs(&mut signs);
+        assert_eq!(signs.len(), 1);
+        assert_eq!((signs[0].start_ms, signs[0].end_ms), (3000, 7000));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore]
+    async fn trace_local_scene_ocr() {
+        let video_path = PathBuf::from(std::env::var_os("YTCS_OCR_TRACE_CLIP").expect("YTCS_OCR_TRACE_CLIP"));
+        let ffmpeg = PathBuf::from(std::env::var_os("YTCS_OCR_TRACE_FFMPEG").expect("YTCS_OCR_TRACE_FFMPEG"));
+        let root = std::env::temp_dir().join(format!("ocr-trace-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let tmp_dir = root.join("tmp");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let mut config = AppConfig::default();
+        config.ocr_translate_signs = true;
+        config.ocr_scene_text = true;
+        config.ocr_filter_decorative_signs = true;
+        config.ocr_suggestions = false;
+        let dur_s: f64 = std::env::var("YTCS_OCR_TRACE_DUR_S").ok().and_then(|v| v.parse().ok()).unwrap_or(13.0);
+        let iters: usize = std::env::var("YTCS_OCR_TRACE_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        let session = OcrVideoSession {
+            video_path,
+            video_id: "ocr_trace".into(),
+            engine_name: "apple-vision".into(),
+            locked_roi: LockedRoiInfo {
+                y_top: 0.789, height: 0.201,
+                hardsub_box: HardsubBox { bottom_pct: 6.5, height_pct: 12.0 },
+            },
+            segments: vec![], duration_ms: Some((dur_s * 1000.0) as u64),
+            probe_has_target_hardsub: false, probe_has_han: false,
+        };
+        for iteration in 0..iters {
+            TRACE_SIGN_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+            TRACE_EXTRA_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+            TRACE_DETECT_US.store(0, std::sync::atomic::Ordering::Relaxed);
+            TRACE_VERTICAL_OCR_US.store(0, std::sync::atomic::Ordering::Relaxed);
+            let start = std::time::Instant::now();
+            let (cues, signs) = scan_video_ocr_segment(
+                &data_dir, &ffmpeg, &config, &session, &tmp_dir,
+                iteration, 0.0, dur_s, 50, &|_| {},
+            ).await.unwrap();
+            eprintln!("TRACE iteration={iteration} elapsed_ms={} dialogue={} signs={} sign_vision={} extra_vision={}", start.elapsed().as_millis(), cues.len(), signs.len(), TRACE_SIGN_CALLS.load(std::sync::atomic::Ordering::Relaxed), TRACE_EXTRA_CALLS.load(std::sync::atomic::Ordering::Relaxed));
+            eprintln!("TRACE detector_ms={} vertical_ocr_ms={}", TRACE_DETECT_US.load(std::sync::atomic::Ordering::Relaxed) / 1000, TRACE_VERTICAL_OCR_US.load(std::sync::atomic::Ordering::Relaxed) / 1000);
+            for sign in &signs { eprintln!("TRACE sign={}", serde_json::to_string(sign).unwrap()); }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn local_probe_points_are_evenly_spaced_within_duration() {

@@ -10050,6 +10050,46 @@ esac
         }));
     }
 
+    #[tokio::test]
+    async fn vertical_sign_fake_save_review_translate_glossary() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = std::env::temp_dir().join(format!("ytcs_vertical_fake_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("subtitles")).unwrap();
+        let sign: crate::ocr::SignCue = serde_json::from_value(json!({"startMs":2000,"endMs":3500,"original":"甲乙","translated":"","xPct":12.0,"yPct":25.0,"wPct":4.0,"hPct":20.0,"fgHex":"#eeeecc","bgHex":"#000000","solidPlate":false,"fontStyle":"serif","kind":"scene","reviewStatus":"pending","evidenceMs":2500})).unwrap();
+        save_raw_cache_full(&root, "fake", "hardsub-ocr", Some("fake".into()), None, &[sign], &[], false, 1, 1, None, Some(3500), Some(4000), None).unwrap();
+        let raw_cache = load_raw_cache(&root, "fake").unwrap();
+        assert_eq!(raw_cache.signs[0].evidence_ms, Some(2500));
+        assert_eq!(raw_cache.signs[0].review_status, crate::ocr::SignReviewStatus::Pending);
+        let file_name = "fake_vi.json";
+        let path = root.join("subtitles").join(file_name);
+        let raw = serde_json::to_vec(&json!({"videoId":"fake","targetLang":"vi","source":"hardsub-ocr","cues":[],"signs":raw_cache.signs})).unwrap();
+        fs::write(&path, &raw).unwrap();
+        commit_ocr_review_changes(&root, file_name, &cache_token(&raw), vec![StagedOcrChange {
+            action: "approve_sign".into(), cue_index: 0, expected_start_ms: 2000, expected_original: "甲乙".into(), original: None, translated: None, font_override: None, start_ms: None, end_ms: None, keep_index: None,
+        }], 3).unwrap();
+        let mut bundle: SubtitleBundle = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(bundle.signs[0].review_status, crate::ocr::SignReviewStatus::Approved);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 8192];
+            let count = socket.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..count]).contains("甲乙"));
+            let content = json!({"lines":[{"i":0,"t":"Ten gia"}],"glossary":{"甲乙":"Ten gia"}}).to_string();
+            let body = json!({"choices":[{"message":{"content":content}}]}).to_string();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
+        });
+        let mut config = AppConfig::default();
+        config.ai_provider = "openai".into(); config.ai_profiles.clear(); config.ai_base_url = format!("http://{address}"); config.ai_api_key.clear();
+        let mut memory = TranslationMemory::default();
+        translate_signs_and_enrich_glossary(&config, &mut bundle.signs, None, &mut memory).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(bundle.signs[0].translated, "Ten gia");
+        assert_eq!(memory.to_glossary_map().get("甲乙").map(String::as_str), Some("Ten gia"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn commit_ocr_review_changes_approves_rejects_edits_signs_with_bak_snapshot() {
         let dir = std::env::temp_dir().join(format!("ytcs_sign_commit_{}", uuid::Uuid::new_v4()));

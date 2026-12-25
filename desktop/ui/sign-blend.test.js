@@ -5,6 +5,43 @@ const { Client, framesMatch, framesStill, validCurve, expandChromaticMask, prune
 const sample = () => new Uint8ClampedArray(48 * 27 * 4);
 const bitmap = (width = 10, height = 10) => ({ width, height, close() { this.closed = true; } });
 
+test('pixel rules remain separate from attached text and expose frame coordinates', () => {
+  const { detectRules } = require('./sign-blend.js');
+  const width = 60, height = 40, pixels = new Uint8Array(width * height);
+  for (let x = 4; x < 55; x++) pixels[12 * width + x] = 1;
+  for (let y = 3; y < 35; y++) pixels[y * width + 40] = 1;
+  for (let y = 12; y < 20; y++) for (let x = 15; x < 19; x++) pixels[y * width + x] = 1;
+  const result = detectRules(pixels, width, height, 100, 200);
+  assert.deepEqual(result.regions, [
+    { left: 104, top: 212, width: 51, height: 1 },
+    { left: 140, top: 203, width: 1, height: 32 },
+  ]);
+  assert.equal(result.mask[12 * width + 16], 1);
+  assert.equal(result.mask[13 * width + 16], 0);
+  assert.equal(result.mask[20 * width + 40], 1);
+  assert.deepEqual(detectRules(new Uint8Array(width * height), width, height).regions, []);
+});
+
+test('erase quality rejects remaining ink, broken boundaries and absent strokes', () => {
+  const { measureErase, eraseAccepts } = require('./sign-blend.js');
+  const width = 10, height = 10, mask = new Uint8Array(width * height), pixels = new Uint8ClampedArray(width * height * 4);
+  for (let row = 3; row < 7; row++) for (let col = 3; col < 7; col++) mask[row * width + col] = 1;
+  const fg = { r: 255, g: 255, b: 255 }, bg = { r: 0, g: 0, b: 0 };
+  const clean = measureErase(pixels, mask, width, height, fg, bg);
+  assert.equal(eraseAccepts(clean, 16, 100), true);
+  assert.equal(eraseAccepts(clean, 0, 100), false);
+  pixels.fill(255, (3 * width + 2) * 4, (3 * width + 2) * 4 + 3);
+  assert.ok(measureErase(pixels, mask, width, height, fg, bg).inkRatio > 0);
+  const decoration = new Uint8Array(width * height);
+  decoration[3 * width + 2] = 1;
+  assert.equal(measureErase(pixels, mask, width, height, fg, bg, decoration).inkRatio, 0);
+  pixels.fill(0, (3 * width + 2) * 4, (3 * width + 2) * 4 + 3);
+  for (let index = 0; index < mask.length; index++) if (mask[index]) pixels.fill(255, index * 4, index * 4 + 3);
+  const damaged = measureErase(pixels, mask, width, height, fg, bg);
+  assert.equal(eraseAccepts(damaged, 16, 100), false);
+  assert.ok(damaged.inkRatio > clean.inkRatio && damaged.boundaryMean > clean.boundaryMean);
+});
+
 test('far specks are removed while nearby diacritics remain', () => {
   const main = { area: 20, cw: 8, ch: 10, minX: 10, maxX: 17, minY: 10, maxY: 19, pixels: [0] };
   const near = { area: 2, cw: 2, ch: 1, minX: 12, maxX: 13, minY: 5, maxY: 5, pixels: [1] };
@@ -110,4 +147,156 @@ test('tiny projection tail stays one line while substantial second lines remain'
   const lines = [[2, 39], [41, 44]];
   mergeTailBands(lines, points(100, 16), 2, 44);
   assert.deepEqual(lines, [[2, 39], [41, 44]]);
+});
+
+test('vertical layout keeps words, source columns and forbidden regions separate', () => {
+  const { layoutVerticalSigns } = require('./sign-blend.js');
+  const role = { xPct: 12.36, yPct: 25.36, wPct: 4, hPct: 20.2, translated: 'Tiểu thư giới hắc đạo' };
+  const name = { xPct: 16.67, yPct: 32.27, wPct: 6.67, hPct: 36.7, translated: 'Tô Hồng Tụ', fontStyle: 'serif' };
+  const measure = (text, size) => [...text].length * size * 0.52;
+  const layouts = layoutVerticalSigns([role, name], 720, 406, [], measure);
+  assert.equal(layouts.length, 2);
+  assert.deepEqual(layouts.map((entry) => entry.lines.join(' ')), [role.translated, name.translated]);
+  assert.deepEqual(layouts[0].lines, ['Tiểu thư', 'giới', 'hắc đạo']);
+  assert.deepEqual(layouts[1].lines, ['Tô', 'Hồng', 'Tụ']);
+  assert.ok(layouts[0].bounds.left + layouts[0].bounds.width <= layouts[1].source.left);
+  assert.match(layouts[1].fontFamily, /Segoe UI/);
+  assert.ok(layouts[0].bounds.left + layouts[0].bounds.width <= layouts[1].bounds.left);
+  assert.ok(layouts[1].fontSize > layouts[0].fontSize);
+  const blockedFallback = layoutVerticalSigns([role], 720, 406, [{ left: 0, top: 0, width: 720, height: 406 }], measure);
+  assert.equal(blockedFallback.length, 1);
+  assert.equal(blockedFallback[0].fallback, true);
+  assert.equal(blockedFallback[0].lines.join(' '), role.translated);
+  assert.equal(layoutVerticalSigns([{ ...role, hPct: 2 }], 720, 406, [], measure).length, 0);
+});
+
+test('vertical placement stays centered without obstacles and opens away from either side', () => {
+  const { layoutVerticalSigns } = require('./sign-blend.js');
+  const cue = { xPct: 40, yPct: 10, wPct: 5, hPct: 60, translated: 'Tiểu thư giới hắc đạo' };
+  const measure = (text, size) => [...text].length * size * 0.52;
+  const place = (forbidden) => layoutVerticalSigns([cue], 720, 406, forbidden, measure)[0];
+  const centered = place([]);
+  assert.ok(centered);
+  assert.ok(Math.abs(centered.bounds.left + centered.bounds.width / 2 - (centered.source.left + centered.source.width / 2)) < 0.01);
+  for (const obstacle of [
+    { left: 0, top: 0, width: 288, height: 406 },
+    { left: 324, top: 0, width: 396, height: 406 },
+  ]) {
+    const layout = place([obstacle]);
+    assert.ok(layout);
+    assert.ok(layout.bounds.left >= obstacle.left + obstacle.width || layout.bounds.left + layout.bounds.width <= obstacle.left);
+  }
+});
+
+test('vertical wrapping preserves Vietnamese combining marks', () => {
+  const { layoutVerticalSigns } = require('./sign-blend.js');
+  const text = 'ồ ễ ặ ự Ấ';
+  const [layout] = layoutVerticalSigns([{ xPct: 40, yPct: 10, wPct: 8, hPct: 70, translated: text }], 720, 406, [], (value, size) => [...value].length * size * 0.5);
+  assert.equal(layout.lines.join(' '), text);
+});
+
+test('vertical erase padding does not enter a neighboring source column', () => {
+  const { verticalEraseCue } = require('./sign-blend.js');
+  const role = { xPct: 12, yPct: 25, wPct: 4, hPct: 20 };
+  const name = { xPct: 16.2, yPct: 30, wPct: 7, hPct: 37 };
+  const first = verticalEraseCue(role, [role, name]);
+  const second = verticalEraseCue(name, [role, name]);
+  assert.ok(first.xPct + first.wPct <= name.xPct);
+  assert.ok(second.xPct >= role.xPct + role.wPct);
+  assert.equal(first.eraseOnly, true);
+});
+
+test('vertical layout respects edges and keeps untranslated neighboring source visible', () => {
+  const { layoutVerticalSigns } = require('./sign-blend.js');
+  const measure = (text, size) => [...text].length * size * 0.5;
+  const name = { xPct: 16.7, yPct: 30, wPct: 7, hPct: 37, translated: 'Tô Hồng Tụ' };
+  const forbidden = [{ left: 80, top: 90, width: 40, height: 120 }];
+  for (const [width, height] of [[720, 406], [406, 720]]) {
+    const layouts = layoutVerticalSigns([name], width, height, forbidden, measure);
+    for (const entry of layouts) {
+      assert.ok(entry.bounds.left >= 0 && entry.bounds.left + entry.bounds.width <= width);
+      for (const strip of entry.clearStrips) {
+        assert.ok(strip.left + strip.width <= forbidden[0].left || strip.left >= forbidden[0].left + forbidden[0].width || strip.top + strip.height <= forbidden[0].top || strip.top >= forbidden[0].top + forbidden[0].height);
+      }
+    }
+  }
+  assert.deepEqual(layoutVerticalSigns([{ ...name, translated: '' }], 720, 406, [], measure), []);
+  const tightFallback = layoutVerticalSigns([{ ...name, xPct: 0, wPct: 1, translated: 'Unbreakableword' }], 720, 406, [{ left: 8, top: 0, width: 712, height: 406 }], measure);
+  assert.equal(tightFallback.length, 1);
+  assert.equal(tightFallback[0].fallback, true);
+  assert.equal(tightFallback[0].lines.join(' '), 'Unbreakableword');
+});
+
+test('vertical layout places role flush against a dividing rule between real columns', () => {
+  const { layoutVerticalSigns } = require('./sign-blend.js');
+  const role = { xPct: 12.361111, yPct: 25.36946, wPct: 4.0, hPct: 20.197046, translated: 'Tiểu thư giới hắc đạo' };
+  const name = { xPct: 16.666668, yPct: 32.26601, wPct: 6.666668, hPct: 36.69951, translated: 'Tô Hồng Tụ' };
+  const stageW = 564, stageH = 317, sx = stageW / 640, sy = stageH / 360, gap = stageW * 4 / 1280;
+  const rule = { left: 101 * sx - gap, top: 91 * sy - gap, width: 2 * sx + 2 * gap, height: 108 * sy + 2 * gap };
+  const measure = (text, size) => [...text].length * size * 0.52;
+  const layouts = layoutVerticalSigns([role, name], stageW, stageH, [rule], measure);
+  assert.equal(layouts.length, 2);
+  assert.ok(!layouts[0].fallback && !layouts[1].fallback);
+  assert.deepEqual(layouts[0].lines, ['Tiểu thư', 'giới', 'hắc đạo']);
+  assert.deepEqual(layouts[1].lines, ['Tô', 'Hồng', 'Tụ']);
+  assert.ok(layouts[0].bounds.left >= 0);
+  assert.ok(layouts[0].bounds.left + layouts[0].bounds.width <= rule.left);
+  assert.ok(layouts[1].bounds.left >= rule.left + rule.width);
+});
+
+test('detectRules ignores thick character strokes while keeping thin rules', () => {
+  const { detectRules } = require('./sign-blend.js');
+  const width = 60, height = 40, pixels = new Uint8Array(width * height);
+  // Thick 8px horizontal stroke (e.g. calligraphy bar) — must NOT be treated as a rule
+  for (let y = 10; y < 18; y++) for (let x = 5; x < 45; x++) pixels[y * width + x] = 1;
+  // Thin 2px vertical rule — MUST be detected
+  for (let y = 4; y < 34; y++) { pixels[y * width + 52] = 1; pixels[y * width + 53] = 1; }
+  const result = detectRules(pixels, width, height);
+  assert.equal(result.regions.length, 1);
+  assert.equal(result.regions[0].left, 52);
+  assert.equal(result.regions[0].width, 2);
+  assert.equal(result.mask[12 * width + 20], 0);
+});
+
+test('non-eraseOnly horizontal cues skip detectRules and vertical-only filters', () => {
+  const { runNewAlgorithm } = require('./sign-blend.js');
+  const prevCanvas = globalThis.OffscreenCanvas, prevImageData = globalThis.ImageData;
+  const makeCtx = (w, h, data) => ({
+    font: '',
+    drawImage() {},
+    scale() {},
+    translate() {},
+    clearRect() {},
+    fillText() {},
+    putImageData() {},
+    measureText: (t) => ({ width: String(t).length * 7, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 }),
+    getImageData: (x, y, rw, rh) => {
+      const out = new Uint8ClampedArray(rw * rh * 4);
+      for (let row = 0; row < rh; row++) for (let col = 0; col < rw; col++) {
+        const si = ((y + row) * w + (x + col)) * 4, di = (row * rw + col) * 4;
+        out[di] = data[si]; out[di + 1] = data[si + 1]; out[di + 2] = data[si + 2]; out[di + 3] = data[si + 3];
+      }
+      return { data: out, width: rw, height: rh };
+    }
+  });
+  globalThis.ImageData = class { constructor(data, width, height) { this.data = data; this.width = width; this.height = height; } };
+  globalThis.OffscreenCanvas = class {
+    constructor(w, h) { this.width = w; this.height = h; this.data = new Uint8ClampedArray(w * h * 4); }
+    getContext() { return makeCtx(this.width, this.height, this.data); }
+  };
+  try {
+    const W = 80, H = 40, canvas = new OffscreenCanvas(W, H);
+    canvas.data.fill(240);
+    // Thin horizontal rule across the box + 1px dark speck; non-eraseOnly must NOT run detectRules
+    for (let x = 10; x < 70; x++) { const p = (20 * W + x) * 4; canvas.data[p] = 20; canvas.data[p + 1] = 20; canvas.data[p + 2] = 20; }
+    const sp = (10 * W + 25) * 4; canvas.data[sp] = 20; canvas.data[sp + 1] = 20; canvas.data[sp + 2] = 20;
+    const baseCue = { xPct: 12.5, yPct: 25, wPct: 75, hPct: 50, fgHex: '#141414', bgHex: '#f0f0f0', translated: 'OK' };
+    const horiz = runNewAlgorithm(canvas, baseCue);
+    const erase = runNewAlgorithm(canvas, { ...baseCue, eraseOnly: true });
+    assert.deepEqual(horiz.metrics.forbiddenRegions, []);
+    assert.ok(erase.metrics.forbiddenRegions.length > 0);
+  } finally {
+    globalThis.OffscreenCanvas = prevCanvas;
+    globalThis.ImageData = prevImageData;
+  }
 });
