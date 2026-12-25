@@ -1459,3 +1459,314 @@ test('blended vertical sign survives gradual drift but drops on scene cut or van
     assert.equal(env.getNode('#tpSignOverlay').children[0].dataset.blended, 'false');
   } finally { global.createImageBitmap = savedBitmap; env.cleanup(); }
 });
+
+test('preloaded local sign blends on match, hides stale-frame box during grace, falls back to box on timeout, skips Drive, and cleans up on switch', async () => {
+  const sign1 = { startMs: 1500, endMs: 4000, xPct: 10, yPct: 20, wPct: 30, hPct: 15, translated: 'Bảng hiệu 1' };
+  const sign2 = { startMs: 15000, endMs: 18000, xPct: 10, yPct: 20, wPct: 30, hPct: 15, translated: 'Bảng hiệu 2' };
+  const env = createMockDomEnv({ subResponse: { videoId: 'preload-test', cues: [], signs: [sign1, sign2] } });
+  const savedBitmap = global.createImageBitmap;
+  let mainShade = 10, preloadShade = 10, frameCallback = null, requests = 0;
+  const createdVideos = [];
+  const origAppend = env.container.appendChild;
+  env.container.appendChild = (el) => { el.parentNode = env.container; };
+  try {
+    const originalCreate = global.document.createElement;
+    global.document.createElement = (tag) => {
+      const element = originalCreate(tag);
+      if (tag === 'canvas') {
+        element.getContext = () => ({
+          drawImage(src) { element._shade = src === env.video ? mainShade : preloadShade; },
+          getImageData() { return { data: new Uint8ClampedArray(48 * 27 * 4).fill(element._shade ?? mainShade) }; },
+        });
+      }
+      if (tag === 'video') {
+        const listeners = {};
+        Object.assign(element, {
+          readyState: 4, videoWidth: 640, videoHeight: 360, currentTime: 0,
+          addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+          removeEventListener(ev, fn) { listeners[ev] = (listeners[ev] || []).filter((f) => f !== fn); },
+          pause() { this.paused = true; },
+          removeAttribute(name) { if (name === 'src') this.src = ''; },
+          load() {},
+          remove() { this.removed = true; },
+          _emit(ev) { for (const fn of (listeners[ev] || []).splice(0)) fn(); },
+        });
+        Object.defineProperty(element, 'currentTime', {
+          get() { return this._t || 0; },
+          set(v) { this._t = v; queueMicrotask(() => element._emit('seeked')); },
+        });
+        createdVideos.push(element);
+      }
+      return element;
+    };
+    const { framesMatch, framesStill } = require('./sign-blend.js');
+    class Client {
+      constructor() { this.cache = new Map(); }
+      request() {
+        requests++;
+        return Promise.resolve({ useNew: true, patch: { width: 24, height: 12, close() {} }, patchRect: { x: 0.1, y: 0.2, width: 0.3, height: 0.15 } });
+      }
+      get(key, sample) {
+        const v = this.cache.get(key);
+        return v && framesMatch(v.sample, sample) ? v.result : null;
+      }
+      put(key, sample, result) { this.cache.set(key, { sample, result }); return true; }
+      stopWorker() {} destroy() { this.cache.clear(); }
+    }
+    global.window.SignBlend = { Client, framesMatch, framesStill };
+    global.createImageBitmap = async () => ({ close() {} });
+    env.video.requestVideoFrameCallback = (cb) => { frameCallback = cb; return 1; };
+    env.video.cancelVideoFrameCallback = () => {};
+
+    const step = async (atMs) => {
+      env.video.currentTime = atMs / 1000;
+      frameCallback();
+      await new Promise(setImmediate);
+      env.tick();
+      await new Promise((r) => setTimeout(r, 25));
+    };
+
+    // 1. Drive video (no localPath) never creates hidden preload video
+    env.video.src = 'http://127.0.0.1/stream/drive-test';
+    await env.controller.openVideo({ videoId: 'drive-test' });
+    Object.assign(env.video, { videoWidth: 640, videoHeight: 360, readyState: 4, paused: false });
+    Object.assign(env.getNode('#tpStage'), { clientWidth: 800, clientHeight: 600 });
+    await step(500);
+    assert.equal(createdVideos.length, 0);
+    assert.equal(requests, 0);
+
+    // 2. Local video (with localPath) creates 1 hidden video and preloads sign1
+    env.video.src = 'http://127.0.0.1/stream/preload-test';
+    await env.controller.openVideo({ videoId: 'preload-test', localPath: '/tmp/preload-test.mp4' });
+    Object.assign(env.video, { videoWidth: 640, videoHeight: 360, readyState: 4, paused: false });
+    Object.assign(env.getNode('#tpStage'), { clientWidth: 800, clientHeight: 600 });
+    await step(500);
+    assert.equal(createdVideos.length, 1);
+    assert.equal(requests, 1);
+
+    // 3. Stale pre-cue frame at cue start (mainShade=80 != preloadShade=10) does NOT flash a box during grace
+    mainShade = 80;
+    env.video.currentTime = 1.505;
+    frameCallback();
+    await new Promise(setImmediate);
+    env.tick();
+    assert.equal(env.getNode('#tpSignOverlay').children.length, 0);
+
+    // 4. Next decoded frame matches preload -> blends immediately without ever showing a box
+    mainShade = 10;
+    await step(1525);
+    assert.equal(env.getNode('#tpSignOverlay').children[0].width, 24);
+    assert.equal(requests, 1);
+
+    // 5. Cue 2 preloads with preloadShade=10, but main frame stays mismatched (mainShade=80) -> grace expires -> shows box
+    preloadShade = 10;
+    await step(6500);
+    assert.equal(requests, 2);
+    mainShade = 80;
+    env.video.currentTime = 15.01;
+    frameCallback();
+    await new Promise(setImmediate);
+    env.tick();
+    assert.equal(env.getNode('#tpSignOverlay').children.length, 0);
+    await new Promise((r) => setTimeout(r, 95));
+    frameCallback();
+    assert.equal(env.getNode('#tpSignOverlay').children[0].className, 'tp-sign');
+
+    // 6. Switching video cleans up hidden preload video
+    await env.controller.openVideo({ videoId: 'other-video', localPath: '/tmp/other.mp4' });
+    assert.equal(createdVideos[0].removed, true);
+    assert.equal(createdVideos[0].src, '');
+  } finally {
+    env.container.appendChild = origAppend;
+    global.createImageBitmap = savedBitmap;
+    env.cleanup();
+  }
+});
+
+test('seeking back re-preloads evicted signs without looping on rejected or >12 signs', async () => {
+  const signs = Array.from({ length: 14 }, (_, i) => ({
+    startMs: 1000 + i * 2000,
+    endMs: 2500 + i * 2000,
+    xPct: 10, yPct: 20, wPct: 30, hPct: 15,
+    translated: `Biển ${i}`,
+  }));
+  const env = createMockDomEnv({ subResponse: { videoId: 'evict-test', cues: [], signs } });
+  const savedBitmap = global.createImageBitmap;
+  let frameCallback = null, requests = 0;
+  const origAppend = env.container.appendChild;
+  env.container.appendChild = (el) => { el.parentNode = env.container; };
+  try {
+    const originalCreate = global.document.createElement;
+    global.document.createElement = (tag) => {
+      const element = originalCreate(tag);
+      if (tag === 'canvas') {
+        element.getContext = () => ({
+          drawImage() {},
+          getImageData() { return { data: new Uint8ClampedArray(48 * 27 * 4).fill(15) }; },
+        });
+      }
+      if (tag === 'video') {
+        const listeners = {};
+        Object.assign(element, {
+          readyState: 4, videoWidth: 640, videoHeight: 360,
+          addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+          removeEventListener(ev, fn) { listeners[ev] = (listeners[ev] || []).filter((f) => f !== fn); },
+          pause() { this.paused = true; },
+          removeAttribute(name) { if (name === 'src') this.src = ''; },
+          load() {}, remove() { this.removed = true; },
+          _emit(ev) { for (const fn of (listeners[ev] || []).splice(0)) fn(); },
+        });
+        Object.defineProperty(element, 'currentTime', {
+          get() { return this._t || 0; },
+          set(v) { this._t = v; queueMicrotask(() => element._emit('seeked')); },
+        });
+      }
+      return element;
+    };
+    const { Client, framesMatch, framesStill } = require('./sign-blend.js');
+    class MockClient extends Client {
+      request(_img, cue) {
+        requests++;
+        if (cue.translated === 'Biển 1') return Promise.resolve(null);
+        return Promise.resolve({ useNew: true, patch: { width: 20, height: 10, close() {} }, patchRect: { x: 0.1, y: 0.2, width: 0.3, height: 0.15 } });
+      }
+    }
+    global.window.SignBlend = { Client: MockClient, framesMatch, framesStill };
+    global.createImageBitmap = async () => ({ close() {} });
+    env.video.requestVideoFrameCallback = (cb) => { frameCallback = cb; return 1; };
+    env.video.cancelVideoFrameCallback = () => {};
+    env.video.src = 'http://127.0.0.1/stream/evict-test';
+    await env.controller.openVideo({ videoId: 'evict-test', localPath: '/tmp/evict.mp4' });
+    Object.assign(env.video, { videoWidth: 640, videoHeight: 360, readyState: 4, paused: false });
+    Object.assign(env.getNode('#tpStage'), { clientWidth: 800, clientHeight: 600 });
+
+    const step = async (atMs) => {
+      env.video.currentTime = atMs / 1000;
+      frameCallback();
+      await new Promise(setImmediate);
+      env.tick();
+      await new Promise((r) => setTimeout(r, 25));
+    };
+
+    // Advance forward so all 14 signs are preloaded; sign 0 is evicted from 12-patch cache, sign 1 is rejected (null)
+    for (let t = 500; t <= 27000; t += 2000) await step(t);
+    const reqAfterForward = requests;
+    assert.equal(reqAfterForward, 14);
+    // Re-stepping at 27000 without seeking does NOT loop on rejected sign 1 or evicted signs
+    await step(27100);
+    assert.equal(requests, 14);
+
+    // Seek backwards to 500ms -> clears signPreloadDone -> sign 0 is re-preloaded and blends immediately at 1010ms
+    await step(500);
+    assert.equal(requests, 15);
+    await step(1010);
+    assert.equal(env.getNode('#tpSignOverlay').children[0].width, 20);
+  } finally {
+    env.container.appendChild = origAppend;
+    global.createImageBitmap = savedBitmap;
+    env.cleanup();
+  }
+});
+
+test('stale preload callback cannot clear newer preload state, and mini mode tears down hidden video', async () => {
+  const sign1 = { startMs: 1500, endMs: 4000, xPct: 10, yPct: 20, wPct: 30, hPct: 15, translated: 'Bảng 1' };
+  const env = createMockDomEnv({ subResponse: { videoId: 'seq-test', cues: [], signs: [sign1] } });
+  const savedBitmap = global.createImageBitmap;
+  let frameCallback = null;
+  const resolvers = [];
+  const createdVideos = [];
+  const origAppend = env.container.appendChild;
+  env.container.appendChild = (el) => { el.parentNode = env.container; };
+  try {
+    const originalCreate = global.document.createElement;
+    global.document.createElement = (tag) => {
+      const element = originalCreate(tag);
+      if (tag === 'canvas') {
+        element.getContext = () => ({
+          drawImage() {},
+          getImageData() { return { data: new Uint8ClampedArray(48 * 27 * 4).fill(15) }; },
+        });
+      }
+      if (tag === 'video') {
+        const listeners = {};
+        Object.assign(element, {
+          readyState: 4, videoWidth: 640, videoHeight: 360,
+          addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+          removeEventListener(ev, fn) { listeners[ev] = (listeners[ev] || []).filter((f) => f !== fn); },
+          pause() { this.paused = true; },
+          removeAttribute(name) { if (name === 'src') this.src = ''; },
+          load() {}, remove() { this.removed = true; },
+          _emit(ev) { for (const fn of (listeners[ev] || []).splice(0)) fn(); },
+        });
+        Object.defineProperty(element, 'currentTime', {
+          get() { return this._t || 0; },
+          set(v) { this._t = v; queueMicrotask(() => element._emit('seeked')); },
+        });
+        createdVideos.push(element);
+      }
+      return element;
+    };
+    const { framesMatch, framesStill } = require('./sign-blend.js');
+    class Client {
+      constructor() { this.cache = new Map(); }
+      request() { return new Promise((resolve) => resolvers.push(resolve)); }
+      get(key, sample) { const v = this.cache.get(key); return v && framesMatch(v.sample, sample) ? v.result : null; }
+      put(key, sample, result) { this.cache.set(key, { sample, result }); return true; }
+      stopWorker() {} destroy() { this.cache.clear(); }
+    }
+    global.window.SignBlend = { Client, framesMatch, framesStill };
+    global.createImageBitmap = async () => ({ close() {} });
+    env.video.requestVideoFrameCallback = (cb) => { frameCallback = cb; return 1; };
+    env.video.cancelVideoFrameCallback = () => {};
+    env.video.src = 'http://127.0.0.1/stream/seq-test';
+    await env.controller.openVideo({ videoId: 'seq-test', localPath: '/tmp/seq.mp4' });
+    Object.assign(env.video, { videoWidth: 640, videoHeight: 360, readyState: 4, paused: false });
+    Object.assign(env.getNode('#tpStage'), { clientWidth: 800, clientHeight: 600 });
+
+    // Start preload #1 (pending in resolvers[0])
+    env.video.currentTime = 0.5;
+    frameCallback();
+    await new Promise(setImmediate);
+    env.tick();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(resolvers.length, 1);
+
+    // Switch style to box (teardown) then immediately back to blend and trigger preload #2 (resolvers[1])
+    const clickStyle = (val) => {
+      const opt = { closest: (sel) => sel === '[data-tp-sign-style]' ? opt : null, getAttribute: () => val };
+      env.handlers.click({ target: opt });
+    };
+    clickStyle('box');
+    clickStyle('blend');
+    frameCallback();
+    await new Promise(setImmediate);
+    env.tick();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(resolvers.length, 2);
+
+    // Resolve stale preload #1: must NOT clear signPreloadBusy of preload #2, so next frameCallback must NOT start a 3rd request
+    resolvers[0]({ useNew: true, patch: { width: 20, height: 10, close() {} }, patchRect: { x: 0.1, y: 0.2, width: 0.3, height: 0.15 } });
+    await new Promise(setImmediate);
+    frameCallback();
+    await new Promise(setImmediate);
+    env.tick();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(resolvers.length, 2);
+
+    // Resolve preload #2 cleanly
+    resolvers[1]({ useNew: true, patch: { width: 20, height: 10, close() {} }, patchRect: { x: 0.1, y: 0.2, width: 0.3, height: 0.15 } });
+    await new Promise(setImmediate);
+
+    // Entering mini player tears down the hidden preload video
+    const activeHidden = createdVideos[createdVideos.length - 1];
+    assert.equal(activeHidden.removed, undefined);
+    env.container.classList.add('tp-mini');
+    frameCallback();
+    assert.equal(activeHidden.removed, true);
+    assert.equal(activeHidden.src, '');
+  } finally {
+    env.container.appendChild = origAppend;
+    global.createImageBitmap = savedBitmap;
+    env.cleanup();
+  }
+});
