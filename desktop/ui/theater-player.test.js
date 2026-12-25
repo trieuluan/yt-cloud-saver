@@ -1770,3 +1770,95 @@ test('stale preload callback cannot clear newer preload state, and mini mode tea
     env.cleanup();
   }
 });
+
+test('ensureSignFontsLoaded triggers one vertical re-render without ReferenceError or unhandledrejection', async () => {
+  const rejections = [];
+  const onRej = (err) => rejections.push(err);
+  process.on('unhandledRejection', onRej);
+  let resolveFonts;
+  let loadCalls = 0;
+  let layoutCalls = 0;
+  const origSignBlend = global.window?.SignBlend;
+  const sign = { startMs: 1000, endMs: 3000, original: '苏红袖', translated: 'Tô Hồng Tụ', xPct: 16, yPct: 30, wPct: 7, hPct: 37, fgHex: '#ECDEAE', bgHex: '#0D0C1A', solidPlate: true, fontStyle: 'serif', reviewStatus: 'approved' };
+  const env = createMockDomEnv({ subResponse: { videoId: 'v-fonts', cues: [], signs: [sign] } });
+  const origCreate = global.document.createElement;
+  global.document.createElement = (tag) => {
+    const el = origCreate(tag);
+    if (tag === 'canvas') el.getContext = () => ({ measureText: (t) => ({ width: [...t].length * 10 }) });
+    return el;
+  };
+  try {
+    global.window.SignBlend = {
+      ...require('./sign-blend.js'),
+      ensureSignFontsLoaded() {
+        loadCalls++;
+        return new Promise((r) => { resolveFonts = r; });
+      },
+      layoutVerticalSigns(...args) {
+        layoutCalls++;
+        return require('./sign-blend.js').layoutVerticalSigns(...args);
+      },
+    };
+    const controller = TheaterPlayer.createController({ container: env.container, getServerBase: () => 'http://127.0.0.1:1', invokeCmd: async () => ({}), getPlayerPrefs: () => ({ theaterMode: true, subMode: 'translated', muted: true }) });
+    await controller.openVideo({ videoId: 'v-fonts', title: 'Fonts', duration: 10 }, null, { autoPlay: false });
+    const stage = env.getNode('#tpStage');
+    stage.clientWidth = 1280;
+    stage.clientHeight = 720;
+    env.getNode('#tpSignOverlay').isConnected = true;
+    const v = env.getNode('#tpVideo');
+    v.videoWidth = 1280;
+    v.videoHeight = 720;
+    v.readyState = 4;
+    v.currentTime = 1.5;
+    env.tick();
+    const callsBefore = layoutCalls;
+    assert.ok(callsBefore >= 1);
+    resolveFonts();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(layoutCalls, callsBefore + 1);
+    const loadsAfter = loadCalls;
+    v.currentTime = 1.6;
+    env.tick();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(loadCalls, loadsAfter);
+    assert.equal(rejections.length, 0);
+  } finally {
+    global.document.createElement = origCreate;
+    process.off('unhandledRejection', onRej);
+    global.window.SignBlend = origSignBlend;
+    env.cleanup();
+  }
+});
+
+test('openVideo instantiates SignBlend.Client and calls preloadFonts when video has signs', async () => {
+  const env = createMockDomEnv({
+    subResponse: {
+      videoId: 'v-preload',
+      cues: [],
+      signs: [{ startMs: 1000, endMs: 4000, xPct: 16, yPct: 32, wPct: 6, hPct: 36, translated: 'Tô Hồng Tụ', fgHex: '#ebd293', bgHex: '#0d0c1a' }],
+    },
+  });
+  let clientCreated = 0;
+  let workerPreloaded = 0;
+  const origSignBlend = global.window.SignBlend;
+  class FakeClient {
+    constructor() { clientCreated += 1; }
+    preloadFonts() { workerPreloaded += 1; }
+    destroy() {}
+  }
+  global.window.SignBlend = {
+    Client: FakeClient,
+    ensureSignFontsLoaded: () => Promise.resolve(),
+    layoutVerticalSigns: () => [],
+    appendVerticalSigns: () => {},
+  };
+  try {
+    const controller = TheaterPlayer.createController({ container: env.container, getServerBase: () => 'http://127.0.0.1:1', invokeCmd: async () => ({}), getPlayerPrefs: () => ({ theaterMode: true, subMode: 'translated', muted: true }) });
+    await controller.openVideo({ videoId: 'v-preload', title: 'Preload', duration: 10 }, null, { autoPlay: false });
+    assert.equal(clientCreated, 1);
+    assert.equal(workerPreloaded, 1);
+  } finally {
+    global.window.SignBlend = origSignBlend;
+    env.cleanup();
+  }
+});

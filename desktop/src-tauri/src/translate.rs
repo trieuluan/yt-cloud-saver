@@ -480,7 +480,7 @@ pub fn commit_ocr_review_changes(
                     if let Some(style) = change.font_override.as_deref() {
                         match style {
                             "auto" => { obj.remove("fontOverride"); }
-                            "handwritten" | "serif" | "sans" => {
+                            "brush" | "handwritten" | "serif" | "sans" => {
                                 obj.insert("fontOverride".into(), Value::String(style.to_string()));
                             }
                             _ => return Err("Invalid sign font override".into()),
@@ -10182,6 +10182,64 @@ esac
         assert_eq!(saved.signs[1].review_status, crate::ocr::SignReviewStatus::Rejected);
         assert_eq!(saved.signs[1].translated, "");
         assert_eq!(saved.ocr_review_history.len(), 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn commit_ocr_review_changes_persists_brush_clears_auto_and_rejects_unknown_font_override() {
+        let dir = std::env::temp_dir().join(format!("ytcs_font_override_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("subtitles")).unwrap();
+        let file_name = "fo_vi.json";
+        let initial = json!({
+            "videoId": "fo",
+            "targetLang": "Vietnamese",
+            "source": "hardsub-ocr",
+            "partial": false,
+            "cues": [],
+            "signs": [{
+                "startMs": 2000, "endMs": 3500, "original": "苏红袖", "translated": "Tô Hồng Tụ",
+                "xPct": 16.67, "yPct": 32.27, "wPct": 6.67, "hPct": 36.7,
+                "fgHex": "#ECDEAE", "bgHex": "#0D0C1A", "solidPlate": true,
+                "fontStyle": "sans", "kind": "scene", "reviewStatus": "approved"
+            }]
+        });
+        let raw = serde_json::to_vec(&initial).unwrap();
+        fs::write(dir.join("subtitles").join(file_name), &raw).unwrap();
+
+        // 1. Save "brush"
+        let res_brush = commit_ocr_review_changes(
+            &dir, file_name, &cache_token(&raw),
+            vec![StagedOcrChange {
+                action: "edit_sign".into(), cue_index: 0, expected_start_ms: 2000, expected_original: "苏红袖".into(),
+                original: None, translated: None, font_override: Some("brush".into()), start_ms: None, end_ms: None, keep_index: None,
+            }],
+            3,
+        ).unwrap();
+        let after_brush: SubtitleBundle = serde_json::from_str(&fs::read_to_string(dir.join("subtitles").join(file_name)).unwrap()).unwrap();
+        assert_eq!(after_brush.signs[0].font_override.as_deref(), Some("brush"));
+
+        // 2. Unknown fontOverride is rejected
+        assert!(commit_ocr_review_changes(
+            &dir, file_name, &res_brush.token,
+            vec![StagedOcrChange {
+                action: "edit_sign".into(), cue_index: 0, expected_start_ms: 2000, expected_original: "苏红袖".into(),
+                original: None, translated: None, font_override: Some("comic_unknown".into()), start_ms: None, end_ms: None, keep_index: None,
+            }],
+            3,
+        ).is_err());
+
+        // 3. "auto" clears fontOverride
+        commit_ocr_review_changes(
+            &dir, file_name, &res_brush.token,
+            vec![StagedOcrChange {
+                action: "edit_sign".into(), cue_index: 0, expected_start_ms: 2000, expected_original: "苏红袖".into(),
+                original: None, translated: None, font_override: Some("auto".into()), start_ms: None, end_ms: None, keep_index: None,
+            }],
+            3,
+        ).unwrap();
+        let after_auto: SubtitleBundle = serde_json::from_str(&fs::read_to_string(dir.join("subtitles").join(file_name)).unwrap()).unwrap();
+        assert_eq!(after_auto.signs[0].font_override, None);
+
         let _ = fs::remove_dir_all(dir);
     }
 

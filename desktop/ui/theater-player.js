@@ -271,6 +271,7 @@ const TheaterPlayer = (() => {
     const signSettledKeys = new Set();
     const SIGN_PRELOAD_GRACE_MS = 80;
     const signStates = new Map();
+    let signFontsNotified = false;
     let lastActiveSubMode = 'bilingual';
     let fontSize = 18;
     let subBgMode = 'blur'; // 'transparent' | 'blur' | 'solid'
@@ -1026,8 +1027,9 @@ const TheaterPlayer = (() => {
       const signVideo = container.querySelector('#tpVideo');
       if (signFrameCallback != null) signVideo?.cancelVideoFrameCallback?.(signFrameCallback);
       signFrameCallback = null;
-      signClient?.destroy();
+      signClient?.destroy?.();
       signClient = null;
+      signFontsNotified = false;
       teardownSignPreload();
       signSettledKeys.clear();
       signStates.clear();
@@ -1356,9 +1358,12 @@ const TheaterPlayer = (() => {
                 if (signClient.cache?.has?.(key)) continue;
                 const sample = sampleSign(pv, sign);
                 const vertical = Number(sign.hPct) * pv.videoHeight > Number(sign.wPct) * pv.videoWidth * 1.3;
-                const image = await createImageBitmap(frame);
-                if (!stillValid()) { image.close?.(); break; }
-                const result = await signClient.request(image, vertical ? blend.verticalEraseCue(sign, sources) : sign);
+                const [image, classifyImage] = await Promise.all([
+                  createImageBitmap(frame),
+                  blend.cropClassifyBitmap?.(pv, sign) ?? Promise.resolve(null),
+                ]);
+                if (!stillValid()) { image.close?.(); classifyImage?.close?.(); break; }
+                const result = await signClient.request(image, vertical ? blend.verticalEraseCue(sign, sources) : sign, classifyImage);
                 if (!stillValid()) { result?.patch?.close?.(); break; }
                 if (result && signClient.put(key, sample, result)) {
                   signSettledKeys.add(key);
@@ -1499,10 +1504,10 @@ const TheaterPlayer = (() => {
               const epoch = state.epoch;
               const requestSample = sample;
               const current = () => generation === mediaLoadSeq && signStates.get(key) === state && state.status === 'waiting' && state.epoch === epoch;
-              createImageBitmap(frame).then((image) => {
-                if (!current()) { image.close(); return null; }
+              Promise.all([createImageBitmap(frame), blend.cropClassifyBitmap?.(video, sign) ?? Promise.resolve(null)]).then(([image, classifyImage]) => {
+                if (!current()) { image.close(); classifyImage?.close?.(); return null; }
                 const sources = (subBundle?.signs || []).filter((entry) => now >= entry.startMs && now <= entry.endMs);
-                return signClient.request(image, vertical ? blend.verticalEraseCue(sign, sources) : sign);
+                return signClient.request(image, vertical ? blend.verticalEraseCue(sign, sources) : sign, classifyImage);
               }).then((result) => {
                 if (!result) {
                   if (current()) { state.pending = false; state.retryAt = video.currentTime * 1000 + 200; if (vertical && state.attempts >= 3) state.status = 'box'; }
@@ -1520,7 +1525,7 @@ const TheaterPlayer = (() => {
           signPixelDisabled = true;
           teardownSignPreload();
           for (const existing of signStates.values()) { existing.status = 'box'; existing.result = null; }
-          signClient?.stopWorker();
+          signClient?.stopWorker?.();
           break;
         }
       }
@@ -1569,8 +1574,21 @@ const TheaterPlayer = (() => {
           blocked.push({ left: subRect.left - stageRect.left - rect.left, top: subRect.top - stageRect.top - rect.top, width: subRect.width, height: subRect.height });
         }
         const context = document.createElement('canvas').getContext('2d');
-        const measure = (value, size, font) => { context.font = `700 ${size}px ${font}`; return context.measureText(value).width; };
-        blend.appendVerticalSigns(layer, blend.layoutVerticalSigns(vertical, rect.width, rect.height, blocked, measure), rect.left, rect.top,
+        const measure = (value, size, font, style) => {
+          context.font = `${style === 'brush' ? 400 : 700} ${size}px ${font}`;
+          return context.measureText(value).width;
+        };
+        const resolveVerticalStyle = (sign) => signStates.get(signKey(sign))?.result?.metrics?.inferredFont || sign.fontStyle || 'sans';
+        if (!signFontsNotified) {
+          signFontsNotified = true;
+          blend.ensureSignFontsLoaded?.().then?.(() => {
+            if (!layer.isConnected) return;
+            delete layer.dataset.renderKey;
+            const currentVideo = container.querySelector('#tpVideo');
+            if (currentVideo) renderSigns(activeSceneSigns(currentVideo), currentVideo);
+          });
+        }
+        blend.appendVerticalSigns(layer, blend.layoutVerticalSigns(vertical, rect.width, rect.height, blocked, measure, resolveVerticalStyle), rect.left, rect.top,
           (sign) => {
             const related = vertical.filter((other) => Math.abs((sign.xPct + sign.wPct / 2) - (other.xPct + other.wPct / 2)) <= Math.max(sign.wPct, other.wPct) * 3 && sign.yPct < other.yPct + other.hPct && other.yPct < sign.yPct + sign.hPct);
             const ready = related.every((other) => ['blend', 'box'].includes(signStates.get(signKey(other))?.status));
@@ -1602,11 +1620,13 @@ const TheaterPlayer = (() => {
         el.appendChild(text);
         const bg = /^#[\da-f]{3}([\da-f]{3})?$/i.test(sign.bgHex || '') ? sign.bgHex : '#111827';
         const fullBg = bg.length === 4 ? `#${[...bg.slice(1)].map((digit) => digit + digit).join('')}` : bg;
+        const inferredHoriz = state?.result?.metrics?.inferredFont;
+        const horizStyle = sign.fontOverride && sign.fontOverride !== 'auto' ? sign.fontOverride : (inferredHoriz || sign.fontStyle || 'sans');
         Object.assign(el.style, {
           left: `${bounds.left}px`, top: `${bounds.top}px`, width: `${bounds.width}px`, height: `${bounds.height}px`,
           color: /^#[\da-f]{3}([\da-f]{3})?$/i.test(sign.fgHex || '') ? sign.fgHex : '#ffffff',
           backgroundColor: sign.solidPlate ? bg : `${fullBg}e6`,
-          fontFamily: sign.fontStyle === 'serif' ? 'serif' : 'sans-serif',
+          fontFamily: blend?.pickFontFamily ? blend.pickFontFamily(horizStyle) : (horizStyle === 'serif' ? 'serif' : 'sans-serif'),
         });
         layer.appendChild(el);
         let size = Math.max(8, Math.min(48, bounds.height * 0.65, rect.width / 35));
@@ -2266,7 +2286,7 @@ const TheaterPlayer = (() => {
             corsFallbackTried = true;
             corsResume = { time: Number(v.currentTime) || lastTime || resumePos || 0, paused: isStagedPaused };
             signPixelDisabled = true;
-            signClient?.stopWorker();
+            signClient?.stopWorker?.();
             v.removeAttribute('crossorigin');
             v.load();
             return;
@@ -3217,6 +3237,11 @@ const TheaterPlayer = (() => {
         ]);
         if (loadSeq !== mediaLoadSeq || currentItem?.videoId !== item.videoId) return;
         subBundle = subRes;
+        if (subRes?.signs?.length && typeof window !== 'undefined' && window.SignBlend) {
+          window.SignBlend.ensureSignFontsLoaded?.();
+          if (typeof window.SignBlend.Client === 'function' && typeof window.SignBlend.Client.prototype?.preloadFonts === 'function') signClient ||= new window.SignBlend.Client();
+          signClient?.preloadFonts?.();
+        }
         alignSubToHardsub();
         if (subRes?.partial && typeof SubtitleSource !== 'undefined' && typeof SubtitleMerge !== 'undefined') {
           subtitlePoll = SubtitleSource.pollSubtitles({

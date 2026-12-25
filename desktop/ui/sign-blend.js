@@ -178,15 +178,304 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
     };
   }
 
-  function pickFontFamily(fontStyle) {
-    if (fontStyle === 'handwritten') return '"Marker Felt", "Comic Sans MS", "Segoe UI", sans-serif';
-    if (fontStyle === 'serif') {
-      return 'Georgia, "Times New Roman", "Noto Serif", serif';
+  const SIGN_FONT_SPECS = [
+    ['Protest Revolution', 'fonts/protest-revolution-vietnamese.woff2', '400', 'U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB'],
+    ['Protest Revolution', 'fonts/protest-revolution-latin.woff2', '400', 'U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+FEFF, U+FFFD'],
+    ['Noto Serif', 'fonts/noto-serif-400-vietnamese.woff2', '400', 'U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB'],
+    ['Noto Serif', 'fonts/noto-serif-400-latin.woff2', '400', 'U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+FEFF, U+FFFD'],
+    ['Noto Serif', 'fonts/noto-serif-700-vietnamese.woff2', '700', 'U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB'],
+    ['Noto Serif', 'fonts/noto-serif-700-latin.woff2', '700', 'U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+FEFF, U+FFFD'],
+  ];
+  let signFontsPromise = null;
+  function ensureSignFontsLoaded() {
+    if (signFontsPromise) return signFontsPromise;
+    if (typeof document !== 'undefined' && document.fonts) {
+      const sample = 'Tô Hồng Tụ ặ ủ ơ ư Đ';
+      signFontsPromise = Promise.all([
+        document.fonts.load('400 16px "Protest Revolution"', sample).catch(() => {}),
+        document.fonts.load('400 16px "Noto Serif"', sample).catch(() => {}),
+        document.fonts.load('700 16px "Noto Serif"', sample).catch(() => {}),
+      ]).then(() => document.fonts.ready).catch(() => {});
+      return signFontsPromise;
     }
+    const fontSet = typeof self !== 'undefined' ? self.fonts : null;
+    if (!fontSet || typeof FontFace === 'undefined') { signFontsPromise = Promise.resolve(); return signFontsPromise; }
+    const base = (typeof self !== 'undefined' && self.location?.href) ? self.location.href : '';
+    signFontsPromise = Promise.all(SIGN_FONT_SPECS.map(async ([family, relUrl, weight, unicodeRange]) => {
+      try {
+        const url = base ? new URL(relUrl, base).href : relUrl;
+        const face = new FontFace(family, `url("${url}") format("woff2")`, { weight, style: 'normal', unicodeRange });
+        const loaded = await face.load();
+        fontSet.add(loaded);
+      } catch {}
+    })).then(() => fontSet.ready).catch(() => {});
+    return signFontsPromise;
+  }
+
+  function pickFontFamily(fontStyle) {
+    if (fontStyle === 'brush') return '"Protest Revolution", "Marker Felt", cursive';
+    if (fontStyle === 'handwritten') return '"Marker Felt", "Comic Sans MS", "Segoe UI", sans-serif';
+    if (fontStyle === 'serif') return '"Noto Serif", Georgia, "Times New Roman", serif';
     return '-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", sans-serif';
   }
 
-  function runNewAlgorithm(sourceCanvas, cue) {
+  function resolveSignWeight(style, rawWeight) {
+    if (style === 'brush') return 400;
+    if (style === 'serif') return rawWeight >= 600 ? 700 : 400;
+    return rawWeight;
+  }
+
+  // Precomputed 4-class linear softmax weights on 14 scale-invariant features (fitted on Expanded Tuning Set)
+  const FONT_STYLE_MODEL = {
+    classes: ['brush', 'handwritten', 'serif', 'sans'],
+    means: [0.37671, 2.39678, 2.28607, 0.64102, 0.0495, 0.21477, -0.00774, 0.35707, 0.60674, 0.23452, 0.95543, 0.6332, 0.33358, 0.26686],
+    stds: [0.07307, 0.67663, 0.5347, 0.26245, 0.37638, 0.2295, 0.3475, 0.15532, 0.15683, 0.15772, 0.02769, 0.08126, 0.1159, 0.04957],
+    confThresh: 0.45,
+    W: [
+      [0.2233, 0.1499, 0.6299, -0.0914, -0.3614, -0.8492, -0.0831, -0.0224, -0.3705, -0.8668, 0.3146, -0.3916, -0.3895, -0.1326, 0.7469],
+      [-1.2164, 0.0484, -0.6534, 0.5372, 0.007, -0.8763, -0.0947, 0.3395, 0.1408, -0.463, 0.2178, 0.2073, -1.0265, -0.204, -0.3166],
+      [-0.0199, 0.697, 0.0857, -0.2351, 0.2064, 1.8498, 0.0637, 0.3336, 0.7007, 0.7057, -0.2425, -0.0464, 0.7589, 0.2041, -0.1195],
+      [1.0129, -0.8953, -0.0622, -0.2107, 0.1479, -0.1244, 0.1142, -0.6508, -0.4711, 0.6241, -0.29, 0.2308, 0.6571, 0.1325, -0.3108],
+    ],
+  };
+
+  function extractStyleFeatures(alpha, mask, w, h) {
+    const n = w * h;
+    let fgCount = 0, minX = w, minY = h, maxX = -1, maxY = -1;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (mask[i]) {
+          fgCount++;
+          if (x < minX) minX = x; if (x > maxX) maxX = x;
+          if (y < minY) minY = y; if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (Math.min(maxX - minX + 1, maxY - minY + 1) < 28 || fgCount < 120) return null;
+
+    const dt = new Float32Array(n);
+    const INF = 1e6;
+    for (let i = 0; i < n; i++) dt[i] = mask[i] ? INF : 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (!dt[i]) continue;
+        let v = dt[i];
+        if (x > 0) v = Math.min(v, dt[i - 1] + 1);
+        if (y > 0) v = Math.min(v, dt[i - w] + 1);
+        if (x > 0 && y > 0) v = Math.min(v, dt[i - w - 1] + 1.414);
+        if (x + 1 < w && y > 0) v = Math.min(v, dt[i - w + 1] + 1.414);
+        dt[i] = v;
+      }
+    }
+    for (let y = h - 1; y >= 0; y--) {
+      for (let x = w - 1; x >= 0; x--) {
+        const i = y * w + x;
+        if (!dt[i]) continue;
+        let v = dt[i];
+        if (x + 1 < w) v = Math.min(v, dt[i + 1] + 1);
+        if (y + 1 < h) v = Math.min(v, dt[i + w] + 1);
+        if (x + 1 < w && y + 1 < h) v = Math.min(v, dt[i + w + 1] + 1.414);
+        if (x > 0 && y + 1 < h) v = Math.min(v, dt[i + w - 1] + 1.414);
+        dt[i] = v;
+      }
+    }
+
+    const radii = [], vStrokeR = [], hStrokeR = [];
+    const skel = new Uint8Array(n);
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x;
+        if (!mask[i]) continue;
+        const d = dt[i];
+        const hMax = d >= dt[i - 1] && d >= dt[i + 1] && (d > dt[i - 1] || d > dt[i + 1]);
+        const vMax = d >= dt[i - w] && d >= dt[i + w] && (d > dt[i - w] || d > dt[i + w]);
+        if ((hMax || vMax) && d >= 1) {
+          skel[i] = 1;
+          radii.push(d);
+          if (hMax && !vMax) vStrokeR.push(d);
+          if (vMax && !hMax) hStrokeR.push(d);
+        }
+      }
+    }
+    if (radii.length < 10) return null;
+    radii.sort((a, b) => a - b);
+    const rMean = radii.reduce((s, v) => s + v, 0) / radii.length;
+    const rMed = radii[radii.length >> 1];
+    const rP25 = radii[Math.floor(radii.length * 0.25)];
+    const rP75 = radii[Math.floor(radii.length * 0.75)];
+    const rP90 = radii[Math.floor(radii.length * 0.90)];
+    const rMax = radii[radii.length - 1];
+    const rStd = Math.sqrt(radii.reduce((s, v) => s + (v - rMean) ** 2, 0) / radii.length);
+
+    const rCV = rStd / Math.max(0.5, rMean);
+    const rP90Ratio = rP90 / Math.max(0.8, rP25);
+    const rMaxMedRatio = rMax / Math.max(0.8, rMed);
+    const rIqrRatio = (rP75 - rP25) / Math.max(0.8, rMed);
+    const rSkew = (rMean - rMed) / Math.max(0.2, rStd);
+
+    const vMean = vStrokeR.length ? vStrokeR.reduce((s, v) => s + v, 0) / vStrokeR.length : rMean;
+    const hMean = hStrokeR.length ? hStrokeR.reduce((s, v) => s + v, 0) / hStrokeR.length : rMean;
+    const vhStrokeRatio = Math.log2(Math.max(0.25, Math.min(4.0, vMean / Math.max(0.5, hMean))));
+    const vhCountRatio = Math.log2(Math.max(0.25, Math.min(4.0, (vStrokeR.length + 1) / (hStrokeR.length + 1))));
+
+    const thinFrac = radii.filter((r) => r <= Math.max(1.1, 0.58 * rMed)).length / radii.length;
+    let endpointTotal = 0, sharpTips = 0;
+    for (let y = 2; y < h - 2; y++) {
+      for (let x = 2; x < w - 2; x++) {
+        const i = y * w + x;
+        if (!skel[i]) continue;
+        let nb = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            if (skel[i + dy * w + dx]) nb++;
+          }
+        }
+        if (nb <= 2) {
+          endpointTotal++;
+          if (dt[i] <= Math.max(1.2, 0.60 * rMed)) sharpTips++;
+        }
+      }
+    }
+    const tipFrac = sharpTips / Math.max(1, endpointTotal);
+
+    const bins = new Float32Array(8);
+    const gradAng = new Float32Array(n);
+    const gradMag = new Float32Array(n);
+    let totalEdge = 0, perimCount = 0, orthoSum = 0, curvatSum = 0;
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x;
+        if (mask[i] && (!mask[i - 1] || !mask[i + 1] || !mask[i - w] || !mask[i + w])) perimCount++;
+        const gx = -alpha[i - w - 1] + alpha[i - w + 1] - 2 * alpha[i - 1] + 2 * alpha[i + 1] - alpha[i + w - 1] + alpha[i + w + 1];
+        const gy = -alpha[i - w - 1] - 2 * alpha[i - w] - alpha[i - w + 1] + alpha[i + w - 1] + 2 * alpha[i + w] + alpha[i + w + 1];
+        const mag = Math.hypot(gx, gy);
+        gradMag[i] = mag;
+        if (mag > 0.25) {
+          let ang = Math.atan2(gy, gx);
+          if (ang < 0) ang += Math.PI;
+          gradAng[i] = ang;
+          bins[Math.min(7, Math.floor((ang / Math.PI) * 8))] += mag;
+          totalEdge += mag;
+          orthoSum += mag * Math.cos(4 * ang);
+          if (mask[i] && (!mask[i - 1] || !mask[i + 1] || !mask[i - w] || !mask[i + w])) {
+            let mnb = 0;
+            for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if (mask[i + dy * w + dx]) mnb++;
+            if (mnb <= 4 || mnb === 7) curvatSum++;
+          }
+        }
+      }
+    }
+    let smoothEdges = 0, edgePairs = 0;
+    for (let y = 2; y < h - 2; y++) {
+      for (let x = 2; x < w - 2; x++) {
+        const i = y * w + x;
+        if (gradMag[i] <= 0.5) continue;
+        for (const j of [i + 1, i + w]) {
+          if (gradMag[j] > 0.5) {
+            edgePairs++;
+            if (Math.abs(Math.cos(gradAng[i] - gradAng[j])) > 0.96) smoothEdges++;
+          }
+        }
+      }
+    }
+    const edgeSmoothness = smoothEdges / Math.max(1, edgePairs);
+    const orthoAlign = orthoSum / Math.max(1e-6, totalEdge);
+    let edgeEnt = 0;
+    for (let b = 0; b < 8; b++) {
+      const p = bins[b] / Math.max(1e-6, totalEdge);
+      if (p > 1e-6) edgeEnt -= p * Math.log2(p);
+    }
+    edgeEnt /= 3.0;
+    const inkDensity = fgCount / Math.max(1, (maxX - minX + 1) * (maxY - minY + 1));
+    const contourJitter = curvatSum / Math.max(1, perimCount);
+
+    return [rCV, rP90Ratio, rMaxMedRatio, rIqrRatio, rSkew, vhStrokeRatio, vhCountRatio, thinFrac, tipFrac, orthoAlign, edgeEnt, edgeSmoothness, inkDensity, contourJitter];
+  }
+
+  function scoreStyleFeatures(feat, curveSagitta, spanU, fallbackStyle) {
+    const fallback = fallbackStyle || 'sans';
+    if (validCurve(curveSagitta, spanU) && Math.abs(curveSagitta) >= 5 && spanU > 0 && Math.abs(curveSagitta) >= spanU * 0.025) {
+      return { fontStyle: 'handwritten', confidence: 0.85, uncertain: false };
+    }
+    if (!feat) return { fontStyle: fallback, confidence: 0.35, uncertain: true };
+    const x = feat.map((v, j) => (v - FONT_STYLE_MODEL.means[j]) / FONT_STYLE_MODEL.stds[j]);
+    const logits = FONT_STYLE_MODEL.W.map((row) => row[14] + x.reduce((acc, xv, j) => acc + row[j] * xv, 0));
+    const mx = Math.max(...logits);
+    const exps = logits.map((l) => Math.exp(l - mx));
+    const sumExp = exps.reduce((a, b) => a + b, 0);
+    const probs = exps.map((e) => e / sumExp);
+    let bestIdx = 0;
+    for (let c = 1; c < probs.length; c++) if (probs[c] > probs[bestIdx]) bestIdx = c;
+    const bestProb = +probs[bestIdx].toFixed(2);
+    if (bestProb < FONT_STYLE_MODEL.confThresh) return { fontStyle: fallback, confidence: bestProb, uncertain: true };
+    return { fontStyle: FONT_STYLE_MODEL.classes[bestIdx], confidence: bestProb, uncertain: false };
+  }
+
+  function classifyFontStyleFromRgba(rgba, w, h, fgHex, bgHex, curveSagitta = 0, spanU = 0, fallbackStyle = 'sans') {
+    const fallback = fallbackStyle || 'sans';
+    if (validCurve(curveSagitta, spanU) && Math.abs(curveSagitta) >= 5 && spanU > 0 && Math.abs(curveSagitta) >= spanU * 0.025) {
+      return { fontStyle: 'handwritten', confidence: 0.85, uncertain: false };
+    }
+    if (!rgba || w < 4 || h < 4) return { fontStyle: fallback, confidence: 0.35, uncertain: true };
+    let bg = /^#?([0-9a-f]{6})$/i.test(bgHex || '') ? hexToRgb(bgHex) : null;
+    let fg = /^#?([0-9a-f]{6})$/i.test(fgHex || '') ? hexToRgb(fgHex) : null;
+    bg = bg ? [bg.r, bg.g, bg.b] : null;
+    fg = fg ? [fg.r, fg.g, fg.b] : null;
+    if (!bg || !fg) {
+      const br = [], bgc = [], bb = [];
+      for (let x = 0; x < w; x++) {
+        for (const y of [0, h - 1]) {
+          const p = (y * w + x) * 4;
+          br.push(rgba[p]); bgc.push(rgba[p + 1]); bb.push(rgba[p + 2]);
+        }
+      }
+      br.sort((a, b) => a - b); bgc.sort((a, b) => a - b); bb.sort((a, b) => a - b);
+      const mid = br.length >> 1;
+      if (!bg) bg = [br[mid], bgc[mid], bb[mid]];
+      if (!fg) {
+        let bestD = 0, bestRgb = [255, 255, 255];
+        for (let i = 0; i < w * h; i++) {
+          const p = i * 4;
+          const d = Math.hypot(rgba[p] - bg[0], rgba[p + 1] - bg[1], rgba[p + 2] - bg[2]);
+          if (d > bestD) { bestD = d; bestRgb = [rgba[p], rgba[p + 1], rgba[p + 2]]; }
+        }
+        fg = bestRgb;
+      }
+    }
+    const fgDist = Math.max(25, Math.hypot(fg[0] - bg[0], fg[1] - bg[1], fg[2] - bg[2]));
+    const lo = fgDist * 0.22, hi = fgDist * 0.72;
+    const n = w * h;
+    const alpha = new Float32Array(n);
+    const mask = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const p = i * 4;
+      const d = Math.hypot(rgba[p] - bg[0], rgba[p + 1] - bg[1], rgba[p + 2] - bg[2]);
+      const a = Math.max(0, Math.min(1, (d - lo) / (hi - lo)));
+      alpha[i] = a;
+      if (a >= 0.45) mask[i] = 1;
+    }
+    return scoreStyleFeatures(extractStyleFeatures(alpha, mask, w, h), curveSagitta, spanU, fallback);
+  }
+
+  function cropClassifyBitmap(source, cue) {
+    try {
+      const sw = source?.videoWidth || source?.naturalWidth || 0;
+      const sh = source?.videoHeight || source?.naturalHeight || 0;
+      if (!(sw > 640 && sh > 0 && typeof createImageBitmap === 'function')) return Promise.resolve(null);
+      const sx = Math.max(0, Math.floor((Number(cue.xPct) / 100) * sw));
+      const sy = Math.max(0, Math.floor((Number(cue.yPct) / 100) * sh));
+      const cw = Math.max(4, Math.min(sw - sx, Math.ceil((Number(cue.wPct) / 100) * sw)));
+      const ch = Math.max(4, Math.min(sh - sy, Math.ceil((Number(cue.hPct) / 100) * sh)));
+      const c = makeCanvas(cw, ch);
+      c.getContext('2d').drawImage(source, sx, sy, cw, ch, 0, 0, cw, ch);
+      return createImageBitmap(c).catch(() => null);
+    } catch { return Promise.resolve(null); }
+  }
+
+  function runNewAlgorithm(sourceCanvas, cue, classifyCanvas = null) {
     const t0 = performance.now();
     const W = sourceCanvas.width;
     const H = sourceCanvas.height;
@@ -487,7 +776,7 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
         if (isInterior) {
           const p = i * 4;
           const dist = Math.hypot(data[p] - localBgR[i], data[p + 1] - localBgG[i], data[p + 2] - localBgB[i]);
-          coreSamples.push({ dist, r: data[p], g: data[p + 1], b: data[p + 2] });
+          coreSamples.push({ dist, y, r: data[p], g: data[p + 1], b: data[p + 2] });
         }
       }
     }
@@ -497,7 +786,7 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
         if (cleanMask[i]) {
           const p = i * 4;
           const dist = Math.hypot(data[p] - localBgR[i], data[p + 1] - localBgG[i], data[p + 2] - localBgB[i]);
-          coreSamples.push({ dist, r: data[p], g: data[p + 1], b: data[p + 2] });
+          coreSamples.push({ dist, y: (i / rw) | 0, r: data[p], g: data[p + 1], b: data[p + 2] });
         }
       }
       coreSamples.sort((a, b) => b.dist - a.dist);
@@ -508,9 +797,67 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
     }
 
     let sampledFgHex = cue.fgHex;
+    let fgTopHex = sampledFgHex, fgBotHex = sampledFgHex;
     if (coreSamples.length >= 4) {
       const midSample = coreSamples[Math.floor(coreSamples.length * 0.25)];
       sampledFgHex = toHex(midSample.r, midSample.g, midSample.b);
+      // Sample vertical gradient from eroded interior pixels, taking highest-contrast core per slice
+      const gradPool = [];
+      for (let y = 1; y < rh - 1; y++) {
+        for (let x = 1; x < rw - 1; x++) {
+          const i = y * rw + x;
+          if (!cleanMask[i] || !cleanMask[i - 1] || !cleanMask[i + 1] || !cleanMask[i - rw] || !cleanMask[i + rw]) continue;
+          const p = i * 4;
+          const dist = Math.hypot(data[p] - localBgR[i], data[p + 1] - localBgG[i], data[p + 2] - localBgB[i]);
+          gradPool.push({ dist, y, r: data[p], g: data[p + 1], b: data[p + 2] });
+        }
+      }
+      const usePool = gradPool;
+      if (usePool.length >= 8) {
+        const avgSlice = (arr) => {
+          const core = [...arr].sort((a, b) => b.dist - a.dist).slice(0, Math.max(1, Math.ceil(arr.length * 0.5)));
+          let sr = 0, sg = 0, sb = 0;
+          for (const s of core) { sr += s.r; sg += s.g; sb += s.b; }
+          return [sr / core.length, sg / core.length, sb / core.length];
+        };
+        const rowCounts = new Int32Array(rh);
+        for (const s of usePool) rowCounts[s.y]++;
+        const bands = [];
+        let bStart = -1;
+        for (let y = 0; y < rh; y++) {
+          if (rowCounts[y] > 0) { if (bStart < 0) bStart = y; }
+          else if (bStart >= 0) { bands.push([bStart, y - 1]); bStart = -1; }
+        }
+        if (bStart >= 0) bands.push([bStart, rh - 1]);
+        const validBands = bands.filter(([y0, y1]) => (y1 - y0 + 1) >= 4);
+        const topSamples = [], botSamples = [];
+        if (validBands.length >= 2) {
+          for (const [y0, y1] of validBands) {
+            const sub = usePool.filter((s) => s.y >= y0 && s.y <= y1).sort((a, b) => a.y - b.y);
+            if (sub.length < 4) continue;
+            const k = Math.max(1, Math.floor(sub.length * 0.18));
+            topSamples.push(avgSlice(sub.slice(0, k)));
+            botSamples.push(avgSlice(sub.slice(sub.length - k)));
+          }
+        }
+        let tr, tg, tb, br, bgc, bb;
+        if (topSamples.length >= 2) {
+          const med = (arr, idx) => { const s = arr.map((v) => v[idx]).sort((a, b) => a - b); return s[s.length >> 1]; };
+          tr = med(topSamples, 0); tg = med(topSamples, 1); tb = med(topSamples, 2);
+          br = med(botSamples, 0); bgc = med(botSamples, 1); bb = med(botSamples, 2);
+        } else {
+          const byY = usePool.sort((a, b) => a.y - b.y);
+          const slice = Math.max(2, Math.floor(byY.length * 0.18));
+          [tr, tg, tb] = avgSlice(byY.slice(0, slice));
+          [br, bgc, bb] = avgSlice(byY.slice(byY.length - slice));
+        }
+        if (Math.hypot(tr - br, tg - bgc, tb - bb) >= 22) {
+          fgTopHex = toHex(tr, tg, tb);
+          fgBotHex = toHex(br, bgc, bb);
+        } else {
+          fgTopHex = fgBotHex = sampledFgHex;
+        }
+      }
     }
 
     // Dilate cleanMask gently (<= sqrt(2) px) to remove anti-aliased fringe without blotchiness
@@ -536,6 +883,32 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
 
     // Preserve detected rules even where they touch ink or its expanded fringe.
     for (let i = 0; i < nPix; i++) if (detectedRules.mask[i]) inpaintMask[i] = 0;
+
+    // Fill small enclosed holes inside inpaintMask (thick stroke cores where localBg was contaminated)
+    const holeVis = new Uint8Array(nPix);
+    for (let i = 0; i < nPix; i++) {
+      if (inpaintMask[i] || holeVis[i] || detectedRules.mask[i]) continue;
+      let head = 0, tail = 0, touchesBorder = false;
+      queue[tail++] = i;
+      holeVis[i] = 1;
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % rw, cy = (cur / rw) | 0;
+        if (cx === 0 || cx === rw - 1 || cy === 0 || cy === rh - 1) touchesBorder = true;
+        for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+          const nx = cx + dx, ny = cy + dy;
+          if (nx < 0 || nx >= rw || ny < 0 || ny >= rh) continue;
+          const ni = ny * rw + nx;
+          if (!inpaintMask[ni] && !holeVis[ni] && !detectedRules.mask[ni]) {
+            holeVis[ni] = 1;
+            queue[tail++] = ni;
+          }
+        }
+      }
+      if (!touchesBorder && tail <= 128) {
+        for (let k = 0; k < tail; k++) inpaintMask[queue[k]] = 1;
+      }
+    }
 
     // Refine obstacleMask: exclude inpaintMask (anti-aliased fringe) & tiny <16px specks
     const obsRaw = new Uint8Array(nPix);
@@ -890,9 +1263,15 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
 
     // Compute font sizing & punctuation-first line wrapping
     const tmpCtx = makeCanvas(10, 10).getContext('2d');
-    const inferredFont = Math.abs(curveSagitta) >= 5 && Math.abs(curveSagitta) >= (maxU - minU) * 0.025
-      ? 'handwritten' : cue.fontStyle;
-    const fontFamily = pickFontFamily(cue.fontOverride && cue.fontOverride !== 'auto' ? cue.fontOverride : inferredFont);
+    const classifyRgba = classifyCanvas ? classifyCanvas.getContext('2d').getImageData(0, 0, classifyCanvas.width, classifyCanvas.height).data : data;
+    const classifyW = classifyCanvas ? classifyCanvas.width : rw;
+    const classifyH = classifyCanvas ? classifyCanvas.height : rh;
+    const fontClass = classifyFontStyleFromRgba(classifyRgba, classifyW, classifyH, cue.fgHex, cue.bgHex, curveSagitta, maxU - minU, cue.fontStyle);
+    const inferredFont = fontClass.fontStyle;
+    const fontConfidence = fontClass.confidence;
+    const activeStyle = cue.fontOverride && cue.fontOverride !== 'auto' ? cue.fontOverride : inferredFont;
+    inferredWeight = resolveSignWeight(activeStyle, inferredWeight);
+    const fontFamily = pickFontFamily(activeStyle);
     const rawWords = cue.translated.split(/\s+/);
 
     function wrapWithPunctuation(fontPx, maxW, targetLines) {
@@ -1044,13 +1423,21 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
       ctx.save();
       ctx.translate(textCenterX, textCenterY);
       ctx.rotate(bestAngleDeg * Math.PI / 180);
-      ctx.fillStyle = sampledFgHex;
+      const lineH = sentencePreferred && lines.length === 2 && fSize === fontSize ? lineAdvance : fSize * 1.18;
+      const startY = centerOffsetV - lineH * (lines.length - 1) / 2;
+      if (fgTopHex !== fgBotHex) {
+        const gTop = startY - fSize * 0.55;
+        const gBot = startY + (lines.length - 1) * lineH + fSize * 0.55;
+        const grad = ctx.createLinearGradient(0, gTop, 0, gBot);
+        grad.addColorStop(0, fgTopHex);
+        grad.addColorStop(1, fgBotHex);
+        ctx.fillStyle = grad;
+      } else {
+        ctx.fillStyle = sampledFgHex;
+      }
       ctx.globalAlpha = 0.96;
       ctx.textBaseline = 'middle';
       ctx.font = `${inferredWeight} ${fSize}px ${fontFamily}`;
-
-      const lineH = sentencePreferred && lines.length === 2 && fSize === fontSize ? lineAdvance : fSize * 1.18;
-      const startY = centerOffsetV - lineH * (lines.length - 1) / 2;
 
       if (lines.length === 1 && Math.abs(curveSagitta) >= 1.5) {
         const text = lines[0];
@@ -1326,6 +1713,7 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
         angleDeg: bestAngleDeg,
         curveSagitta: +curveSagitta.toFixed(2),
         inferredFont,
+        fontConfidence,
         inferredLineCount,
         inferredAlign,
         inferredWeight,
@@ -1337,6 +1725,8 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
         curveBest,
         finalLines,
         sampledFgHex,
+        fgTopHex,
+        fgBotHex,
         rejectedNonTextArea,
         pxCheck,
       }
@@ -1347,10 +1737,18 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
 if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope) {
   self.onmessage = async ({ data }) => {
     try {
+      if (data.preloadFonts) { await ensureSignFontsLoaded(); self.postMessage({ id: data.id, preloaded: true }); return; }
+      if (!data.cue?.eraseOnly) await ensureSignFontsLoaded();
       const canvas = makeCanvas(data.image.width, data.image.height);
       canvas.getContext('2d').drawImage(data.image, 0, 0);
       data.image.close?.();
-      const result = runNewAlgorithm(canvas, data.cue);
+      let classifyCanvas = null;
+      if (data.classifyImage) {
+        classifyCanvas = makeCanvas(data.classifyImage.width, data.classifyImage.height);
+        classifyCanvas.getContext('2d').drawImage(data.classifyImage, 0, 0);
+        data.classifyImage.close?.();
+      }
+      const result = runNewAlgorithm(canvas, data.cue, classifyCanvas);
       const patch = result.outCanvas ? result.outCanvas.transferToImageBitmap() : null;
       self.postMessage({ id: data.id, useNew: result.useNew, metrics: result.metrics, elapsedMs: result.elapsedMs, patch, patchRect: result.patchRect }, patch ? [patch] : []);
     } catch (error) { self.postMessage({ id: data.id, error: String(error) }); }
@@ -1394,10 +1792,14 @@ const SignBlend = (() => {
     if (words.length <= 16 && limit > 0) visit(0, []);
     return best;
   }
-  function layoutVerticalSigns(cues, width, height, forbidden = [], measure = (text, size) => text.length * size * 0.6) {
+  function layoutVerticalSigns(cues, width, height, forbidden = [], measure = (text, size) => text.length * size * 0.6, getStyle = null) {
     if (!(width > 0 && height > 0)) return [];
     const overlaps = (a, b) => a.left < b.left + b.width && b.left < a.left + a.width && a.top < b.top + b.height && b.top < a.top + a.height;
     const source = (cue) => ({ left: cue.xPct * width / 100, top: cue.yPct * height / 100, width: cue.wPct * width / 100, height: cue.hPct * height / 100 });
+    const resolveFont = (cue) => {
+      const style = cue.fontOverride && cue.fontOverride !== 'auto' ? cue.fontOverride : (getStyle ? getStyle(cue) : cue.fontStyle || 'sans');
+      return pickFontFamily(style);
+    };
     const boxes = cues.map(source);
     const result = [];
     const order = cues.map((cue, index) => index).sort((a, b) => boxes[b].width - boxes[a].width);
@@ -1405,25 +1807,39 @@ const SignBlend = (() => {
       const cue = cues[index], box = boxes[index], words = String(cue.translated || '').trim().split(/\s+/u).filter(Boolean);
       if (!words.length || box.width <= 0 || box.height <= box.width * 1.3) continue;
       const obstacles = forbidden.concat(boxes.filter((_, other) => other !== index), result.map((entry) => entry.bounds));
-      const minSize = Math.max(9, width * 0.015), maxSize = Math.min(width * 0.032, box.width * 0.7);
+      const font = resolveFont(cue);
+      const style = cue.fontOverride && cue.fontOverride !== 'auto' ? cue.fontOverride : (getStyle ? getStyle(cue) : cue.fontStyle || 'sans');
+      const minSize = Math.max(9, width * 0.015);
+      let maxSize = Math.min(width * 0.055, box.width * 0.72);
+      const centerX = box.left + box.width / 2;
+      for (const entry of result) {
+        if (entry.source.width > box.width * 1.25 && entry.source.top < box.top + box.height && box.top < entry.source.top + entry.source.height
+            && Math.abs((entry.source.left + entry.source.width / 2) - centerX) < width * 0.15) {
+          maxSize = Math.min(maxSize, entry.fontSize * (box.width / entry.source.width) * 0.85);
+        }
+      }
+      maxSize = Math.max(minSize, maxSize);
+      const ruleGap = Math.max(6, width * 0.007);
+      const paddedObstacles = obstacles.map((obs, oIdx) => oIdx < forbidden.length
+        ? { left: obs.left - ruleGap, top: obs.top - ruleGap, width: obs.width + ruleGap * 2, height: obs.height + ruleGap * 2 }
+        : obs);
       let found = null;
       for (let size = maxSize; size >= minSize; size -= 0.5) {
-        const font = pickFontFamily('sans-serif');
-        const largestWord = Math.max(...words.map((word) => measure(word, size, font)));
+        const largestWord = Math.max(...words.map((word) => measure(word, size, font, style)));
         const wanted = Math.max(box.width * 1.15, largestWord + 4);
         const maxWidth = Math.max(wanted, box.width * (box.width < width * 0.055 ? 3.5 : 1.45));
         for (let candidateWidth = wanted; candidateWidth <= maxWidth + 0.1; candidateWidth += Math.max(2, size / 2)) {
-          const wrapped = wrapVerticalWords(words, size, candidateWidth, box.height, font, measure);
+          const wrapped = wrapVerticalWords(words, size, candidateWidth, box.height, font, (t, s, f) => measure(t, s, f, style));
           if (!wrapped) continue;
-          const top = box.top, centerX = box.left + box.width / 2;
-          const flush = obstacles
+          const top = box.top;
+          const flush = paddedObstacles
             .filter((other) => other.top < top + box.height && top < other.top + other.height)
             .flatMap((other) => [other.left - candidateWidth - 0.01, other.left + other.width + 0.01])
             .sort((a, b) => Math.abs(a + candidateWidth / 2 - centerX) - Math.abs(b + candidateWidth / 2 - centerX));
           const candidates = [box.left + (box.width - candidateWidth) / 2, box.left + box.width - candidateWidth, box.left, ...flush];
           for (const left of candidates) {
             const bounds = { left, top, width: candidateWidth, height: box.height };
-            if (left < 0 || top < 0 || left + candidateWidth > width || top + box.height > height || obstacles.some((other) => overlaps(bounds, other))) continue;
+            if (left < 0 || top < 0 || left + candidateWidth > width || top + box.height > height || paddedObstacles.some((other) => overlaps(bounds, other))) continue;
             if (!found || wrapped.score < found.score - 0.1) found = { cue, index, bounds, source: box, lines: wrapped.lines, fontSize: size, fontFamily: font, score: wrapped.score };
             break;
           }
@@ -1431,7 +1847,7 @@ const SignBlend = (() => {
       }
       if (found) result.push(found);
       else {
-        const font = pickFontFamily('sans-serif'), fallbackSize = Math.max(8, minSize);
+        const fallbackSize = Math.max(8, minSize);
         const largestWord = Math.max(...words.map((word) => measure(word, fallbackSize, font)));
         const fallbackWidth = Math.min(width, Math.max(box.width, largestWord + 4));
         const wrapped = wrapVerticalWords(words, fallbackSize, fallbackWidth, box.height, font, measure);
@@ -1479,7 +1895,12 @@ const SignBlend = (() => {
         layer.appendChild(fill);
       }
       const plate = document.createElement('div');
-      plate.className = 'sign-vertical-plate';
+      const bgRgb = hexToRgb(background);
+      const isLightBg = rgbLuma(bgRgb.r, bgRgb.g, bgRgb.b) > 150;
+      const fgTopHex = result?.metrics?.fgTopHex;
+      const fgBotHex = result?.metrics?.fgBotHex;
+      const hasGradient = Boolean(fgTopHex && fgBotHex && fgTopHex !== fgBotHex);
+      plate.className = 'sign-vertical-plate' + (isLightBg ? ' is-light-bg' : '') + (hasGradient ? ' has-gradient' : '');
       Object.assign(plate.style, {
         left: `${left + bounds.left}px`, top: `${top + bounds.top}px`, width: `${bounds.width}px`, height: `${bounds.height}px`,
         backgroundColor: blended ? 'transparent' : background,
@@ -1489,6 +1910,7 @@ const SignBlend = (() => {
       for (const line of lines) {
         const row = document.createElement('span');
         row.textContent = line;
+        if (hasGradient) row.style.backgroundImage = `linear-gradient(180deg, ${fgTopHex}, ${fgBotHex})`;
         plate.appendChild(row);
       }
       layer.appendChild(plate);
@@ -1527,27 +1949,38 @@ const SignBlend = (() => {
       this.bytes = 0;
       this.sequence = 0;
     }
-    request(image, cue) {
+    ensureWorker() {
+      if (!this.worker) {
+        this.worker = this.workerFactory();
+        this.worker.onmessage = ({ data }) => {
+          const pending = this.pending.get(data.id);
+          if (!pending) { data.patch?.close?.(); return; }
+          clearTimeout(pending.timer);
+          this.pending.delete(data.id);
+          if (data.useNew && data.patch && data.patchRect) pending.resolve(data);
+          else { data.patch?.close?.(); pending.resolve(null); }
+        };
+        this.worker.onerror = () => this.stopWorker();
+      }
+      return this.worker;
+    }
+    preloadFonts() {
+      try {
+        this.ensureWorker().postMessage({ id: 0, preloadFonts: true });
+      } catch {}
+    }
+    request(image, cue, classifyImage = null) {
       return new Promise((resolve) => {
         try {
-          if (!this.worker) {
-            this.worker = this.workerFactory();
-            this.worker.onmessage = ({ data }) => {
-              const pending = this.pending.get(data.id);
-              if (!pending) { data.patch?.close?.(); return; }
-              clearTimeout(pending.timer);
-              this.pending.delete(data.id);
-              if (data.useNew && data.patch && data.patchRect) pending.resolve(data);
-              else { data.patch?.close?.(); pending.resolve(null); }
-            };
-            this.worker.onerror = () => this.stopWorker();
-          }
+          this.ensureWorker();
           const id = ++this.sequence;
           const timer = setTimeout(() => this.stopWorker(), 3000);
           this.pending.set(id, { resolve, timer });
-          this.worker.postMessage({ id, image, cue }, [image]);
+          const transfer = classifyImage ? [image, classifyImage] : [image];
+          this.worker.postMessage({ id, image, cue, classifyImage }, transfer);
         } catch {
           image?.close?.();
+          classifyImage?.close?.();
           this.stopWorker();
           resolve(null);
         }
@@ -1581,7 +2014,7 @@ const SignBlend = (() => {
     }
     destroy() { this.stopWorker(); for (const key of this.cache.keys()) this.evict(key); }
   }
-  return { framesMatch, framesStill, framesDrift, inkCount, Client, detectRules, runNewAlgorithm, validCurve, expandChromaticMask, pruneFarInk, mergeTailBands, layoutVerticalSigns, appendVerticalSigns, verticalEraseCue, measureErase, eraseAccepts };
+  return { framesMatch, framesStill, framesDrift, inkCount, Client, detectRules, runNewAlgorithm, validCurve, expandChromaticMask, pruneFarInk, mergeTailBands, layoutVerticalSigns, appendVerticalSigns, verticalEraseCue, measureErase, eraseAccepts, pickFontFamily, resolveSignWeight, classifyFontStyleFromRgba, cropClassifyBitmap, ensureSignFontsLoaded };
 })();
 if (typeof window !== 'undefined') window.SignBlend = SignBlend;
 if (typeof module !== 'undefined') module.exports = SignBlend;

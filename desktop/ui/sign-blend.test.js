@@ -160,7 +160,7 @@ test('vertical layout keeps words, source columns and forbidden regions separate
   assert.deepEqual(layouts[0].lines, ['Tiểu thư', 'giới', 'hắc đạo']);
   assert.deepEqual(layouts[1].lines, ['Tô', 'Hồng', 'Tụ']);
   assert.ok(layouts[0].bounds.left + layouts[0].bounds.width <= layouts[1].source.left);
-  assert.match(layouts[1].fontFamily, /Segoe UI/);
+  assert.match(layouts[1].fontFamily, /Noto Serif/);
   assert.ok(layouts[0].bounds.left + layouts[0].bounds.width <= layouts[1].bounds.left);
   assert.ok(layouts[1].fontSize > layouts[0].fontSize);
   const blockedFallback = layoutVerticalSigns([role], 720, 406, [{ left: 0, top: 0, width: 720, height: 406 }], measure);
@@ -295,6 +295,117 @@ test('non-eraseOnly horizontal cues skip detectRules and vertical-only filters',
     const erase = runNewAlgorithm(canvas, { ...baseCue, eraseOnly: true });
     assert.deepEqual(horiz.metrics.forbiddenRegions, []);
     assert.ok(erase.metrics.forbiddenRegions.length > 0);
+  } finally {
+    globalThis.OffscreenCanvas = prevCanvas;
+    globalThis.ImageData = prevImageData;
+  }
+});
+
+test('pickFontFamily, classifyFontStyleFromRgba, and vertical fontOverride', async () => {
+  const { pickFontFamily, resolveSignWeight, classifyFontStyleFromRgba, cropClassifyBitmap, layoutVerticalSigns, Client } = require('./sign-blend.js');
+  assert.match(pickFontFamily('brush'), /Protest Revolution/);
+  assert.match(pickFontFamily('serif'), /Noto Serif/);
+  assert.match(pickFontFamily('handwritten'), /Marker Felt/);
+  assert.match(pickFontFamily('sans'), /Segoe UI/);
+  assert.equal(resolveSignWeight('brush', 700), 400);
+  assert.equal(resolveSignWeight('serif', 500), 400);
+  assert.equal(resolveSignWeight('serif', 600), 700);
+  assert.equal(resolveSignWeight('sans', 500), 500);
+
+  // Curved text classifies as handwritten; tiny/thin strokes preserve fallbackStyle with uncertain=true
+  const tinyRgba = new Uint8ClampedArray(20 * 20 * 4);
+  assert.equal(classifyFontStyleFromRgba(tinyRgba, 20, 20, '#ffffff', '#000000', 8, 100, 'sans').fontStyle, 'handwritten');
+  const tiny = classifyFontStyleFromRgba(tinyRgba, 20, 20, '#ffffff', '#000000', 0, 0, 'serif');
+  assert.equal(tiny.fontStyle, 'serif');
+  assert.equal(tiny.uncertain, true);
+  assert.ok(tiny.confidence < 0.6);
+
+  // Thin 1px stroke block (rMean < 1.6) returns uncertain=true and preserves cue.fontStyle
+  const thinW = 80, thinH = 30;
+  const thinRgba = new Uint8ClampedArray(thinW * thinH * 4);
+  for (let i = 0; i < thinW * thinH; i++) { thinRgba[i * 4] = 10; thinRgba[i * 4 + 1] = 10; thinRgba[i * 4 + 2] = 20; thinRgba[i * 4 + 3] = 255; }
+  for (let x = 10; x < 70; x++) {
+    for (const y of [8, 15, 22]) { const p = (y * thinW + x) * 4; thinRgba[p] = 240; thinRgba[p + 1] = 240; thinRgba[p + 2] = 240; }
+  }
+  const thinPred = classifyFontStyleFromRgba(thinRgba, thinW, thinH, '#f0f0f0', '#0a0a14', 0, 0, 'sans');
+  assert.equal(thinPred.uncertain, true);
+  assert.equal(thinPred.fontStyle, 'sans');
+
+  // cropClassifyBitmap returns null for <= 640px sources
+  assert.equal(await cropClassifyBitmap({ videoWidth: 640, videoHeight: 360 }, { xPct: 10, yPct: 10, wPct: 20, hPct: 20 }), null);
+
+  // fontOverride wins over inferred getStyle and cue.fontStyle in vertical layout
+  const role = { xPct: 12.36, yPct: 25.36, wPct: 4, hPct: 20.2, translated: 'Tiểu thư giới hắc đạo', fontStyle: 'serif' };
+  const name = { xPct: 16.67, yPct: 32.27, wPct: 6.67, hPct: 36.7, translated: 'Tô Hồng Tụ', fontStyle: 'sans', fontOverride: 'brush' };
+  const measure = (text, size) => [...text].length * size * 0.52;
+  const layouts = layoutVerticalSigns([role, name], 1280, 720, [], measure, (c) => c === role ? 'serif' : 'sans');
+  assert.match(layouts[0].fontFamily, /Noto Serif/);
+  assert.match(layouts[1].fontFamily, /Protest Revolution/);
+  assert.ok(layouts[1].fontSize >= layouts[0].fontSize * 1.6);
+
+  // Client.preloadFonts() attaches onmessage/onerror via ensureWorker so subsequent request() resolves
+  let posted = [];
+  const fakeWorker = { postMessage: (msg) => { posted.push(msg); if (msg.id > 0) fakeWorker.onmessage({ data: { id: msg.id, useNew: true, patch: { close() {} }, patchRect: { x: 0, y: 0, width: 1, height: 1 } } }); } };
+  const client = new Client(() => fakeWorker);
+  client.preloadFonts();
+  assert.equal(typeof fakeWorker.onmessage, 'function');
+  assert.equal(posted[0].preloadFonts, true);
+});
+
+test('runNewAlgorithm preserves thick stroke vertical gradient and keeps thin solid ink uniform', () => {
+  const { runNewAlgorithm } = require('./sign-blend.js');
+  const prevCanvas = globalThis.OffscreenCanvas;
+  const prevImageData = globalThis.ImageData;
+  const makePixelCanvas = (w, h, pixels) => ({
+    width: w,
+    height: h,
+    getContext: () => ({
+      drawImage() {},
+      clearRect() {},
+      fillRect() {},
+      fillText() {},
+      measureText: (t) => ({ width: [...t].length * 8 }),
+      getImageData: (sx, sy, sw, sh) => {
+        const out = new Uint8ClampedArray(sw * sh * 4);
+        for (let y = 0; y < sh; y++) {
+          for (let x = 0; x < sw; x++) {
+            const src = ((sy + y) * w + (sx + x)) * 4;
+            const dst = (y * sw + x) * 4;
+            out[dst] = pixels[src]; out[dst + 1] = pixels[src + 1]; out[dst + 2] = pixels[src + 2]; out[dst + 3] = 255;
+          }
+        }
+        return { data: out };
+      },
+      createImageData: (cw, ch) => ({ data: new Uint8ClampedArray(cw * ch * 4) }),
+      putImageData() {},
+      save() {}, restore() {}, translate() {}, rotate() {}, scale() {}, createLinearGradient: () => ({ addColorStop() {} }),
+      transferToImageBitmap: () => ({ width: w, height: h, close() {} }),
+    }),
+    transferToImageBitmap: () => ({ width: w, height: h, close() {} }),
+  });
+  globalThis.OffscreenCanvas = function (w, h) { return makePixelCanvas(w, h, new Uint8ClampedArray(w * h * 4)); };
+  globalThis.ImageData = class { constructor(data, w, h) { this.data = data; this.width = w; this.height = h; } };
+  try {
+    // 1. Thick stroke with genuine vertical gold gradient (#f5e5b0 -> #d49630)
+    const w = 120, h = 120;
+    const gradPx = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) { gradPx[i * 4] = 13; gradPx[i * 4 + 1] = 12; gradPx[i * 4 + 2] = 26; gradPx[i * 4 + 3] = 255; }
+    for (let y = 20; y < 100; y++) {
+      const t = (y - 20) / 79;
+      const r = Math.round(245 - t * 33), g = Math.round(229 - t * 79), b = Math.round(176 - t * 128);
+      for (let x = 53; x < 67; x++) { const p = (y * w + x) * 4; gradPx[p] = r; gradPx[p + 1] = g; gradPx[p + 2] = b; }
+    }
+    const resGrad = runNewAlgorithm(makePixelCanvas(w, h, gradPx), { xPct: 25, yPct: 10, wPct: 50, hPct: 80, fgHex: '#ecdeae', bgHex: '#0d0c1a', translated: 'Tô Hồng Tụ', eraseOnly: true });
+    assert.notEqual(resGrad.metrics.fgTopHex, resGrad.metrics.fgBotHex);
+
+    // 2. Thin solid dark ink (#53453f) on light paper (#d8d4ce) with slight top/bottom anti-alias fringe
+    const solidPx = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) { solidPx[i * 4] = 216; solidPx[i * 4 + 1] = 212; solidPx[i * 4 + 2] = 206; solidPx[i * 4 + 3] = 255; }
+    for (let y = 30; y < 90; y++) {
+      for (let x = 56; x < 63; x++) { const p = (y * w + x) * 4; solidPx[p] = 83; solidPx[p + 1] = 69; solidPx[p + 2] = 63; }
+    }
+    const resSolid = runNewAlgorithm(makePixelCanvas(w, h, solidPx), { xPct: 25, yPct: 15, wPct: 50, hPct: 70, fgHex: '#53453f', bgHex: '#d8d4ce', translated: 'Im lặng', eraseOnly: true });
+    assert.equal(resSolid.metrics.fgTopHex, resSolid.metrics.fgBotHex);
   } finally {
     globalThis.OffscreenCanvas = prevCanvas;
     globalThis.ImageData = prevImageData;

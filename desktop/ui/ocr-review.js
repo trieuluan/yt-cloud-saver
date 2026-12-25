@@ -608,8 +608,11 @@ if (typeof document !== 'undefined') {
         blocked.push({ left: Number(h.leftPct ?? 0) * stage.clientWidth / 100, top: (100 - Number(h.bottomPct ?? 0) - Number(h.heightPct ?? 0)) * stage.clientHeight / 100, width: Number(h.widthPct ?? 100) * stage.clientWidth / 100, height: Number(h.heightPct ?? 0) * stage.clientHeight / 100 });
       }
       const context = document.createElement('canvas').getContext('2d');
-      const measure = (value, size, font) => { context.font = `700 ${size}px ${font}`; return context.measureText(value).width; };
-      const layouts = window.SignBlend.layoutVerticalSigns(selected, stage.clientWidth, stage.clientHeight, blocked, measure);
+      const measure = (value, size, font, style) => { context.font = `${style === 'brush' ? 400 : 700} ${size}px ${font}`; return context.measureText(value).width; };
+      const selectedFont = panel.querySelector('#sign-edit-font')?.value || 'auto';
+      const verticalWithOverride = selected.map((cue) => cue.xPct === item?.cue?.xPct && cue.yPct === item?.cue?.yPct ? { ...cue, fontOverride: selectedFont } : cue);
+      const resolveStyle = (cue) => patches.get(`${cue.xPct}:${cue.yPct}`)?.metrics?.inferredFont || cue.fontStyle || 'sans';
+      const layouts = window.SignBlend.layoutVerticalSigns(verticalWithOverride, stage.clientWidth, stage.clientHeight, blocked, measure, resolveStyle);
       window.SignBlend.appendVerticalSigns(stage, layouts, 0, 0, (cue) => patches.get(`${cue.xPct}:${cue.yPct}`), stage.clientWidth, stage.clientHeight);
       if (notice) notice.textContent = layouts.some((entry) => entry.fallback || !patches.has(`${entry.cue.xPct}:${entry.cue.yPct}`)) ? 'Dùng hộp che cho chữ dọc.' : '';
       return selected;
@@ -617,10 +620,15 @@ if (typeof document !== 'undefined') {
     if (vertical) renderVertical(Number(img.dataset.signFrameMs));
     box.style.display = !vertical && item && signStatusOf(item) !== 'rejected' && text ? '' : 'none';
     box.textContent = text;
+    if (!vertical && item && typeof window !== 'undefined' && window.SignBlend?.pickFontFamily) {
+      const selFont = panel.querySelector('#sign-edit-font')?.value || 'auto';
+      box.style.fontFamily = window.SignBlend.pickFontFamily(selFont !== 'auto' ? selFont : (item.cue.fontStyle || 'sans'));
+    }
     if (!vertical && box.style.display === 'none') return;
     signPreviewTimer = setTimeout(async () => {
       const notice = panel.querySelector('[data-sign-motion-status]');
       if (!item || !text || !img.naturalWidth || !window.SignBlend || (typeof latestPlayerPrefs !== 'undefined' && latestPlayerPrefs.signStyle === 'box')) return;
+      await window.SignBlend.ensureSignFontsLoaded?.();
       const current = () => version === signPreviewVersion && stage.isConnected && signOverlayPreview;
       const cue = { ...item.cue, translated: text, fontOverride: panel.querySelector('#sign-edit-font')?.value || 'auto' };
       const loadImage = (url) => new Promise((resolve, reject) => {
@@ -654,11 +662,14 @@ if (typeof document !== 'undefined') {
           still = true;
           const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = Math.max(1, Math.round(640 * next.image.naturalHeight / next.image.naturalWidth));
           canvas.getContext('2d').drawImage(next.image, 0, 0, canvas.width, canvas.height);
-          const bitmap = await createImageBitmap(canvas);
-          if (!current()) { bitmap.close(); return; }
+          const [bitmap, classifyBitmap] = await Promise.all([
+            createImageBitmap(canvas),
+            window.SignBlend.cropClassifyBitmap?.(next.image, cue) ?? Promise.resolve(null),
+          ]);
+          if (!current()) { bitmap.close(); classifyBitmap?.close?.(); return; }
           signPreviewClient ||= new window.SignBlend.Client();
           const sources = allSigns().filter((entry) => Number(entry.cue.startMs) <= next.at && next.at <= Number(entry.cue.endMs)).map((entry) => entry.cue);
-          result = await signPreviewClient.request(bitmap, vertical ? window.SignBlend.verticalEraseCue(cue, sources) : cue);
+          result = await signPreviewClient.request(bitmap, vertical ? window.SignBlend.verticalEraseCue(cue, sources) : cue, classifyBitmap);
           if (!current()) { result?.patch?.close?.(); return; }
           if (result) { selected = next; break; }
         }
@@ -675,10 +686,13 @@ if (typeof document !== 'undefined') {
             const other = { ...entry.cue, translated: staged[OcrReview.key(entry)]?.translated ?? entry.cue.translated, eraseOnly: true };
             const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = Math.max(1, Math.round(640 * selected.image.naturalHeight / selected.image.naturalWidth));
             canvas.getContext('2d').drawImage(selected.image, 0, 0, canvas.width, canvas.height);
-            const bitmap = await createImageBitmap(canvas);
-            if (!current()) { bitmap.close(); break; }
+            const [bitmap, classifyBitmap] = await Promise.all([
+              createImageBitmap(canvas),
+              window.SignBlend.cropClassifyBitmap?.(selected.image, other) ?? Promise.resolve(null),
+            ]);
+            if (!current()) { bitmap.close(); classifyBitmap?.close?.(); break; }
             const sources = allSigns().filter((candidate) => Number(candidate.cue.startMs) <= selected.at && selected.at <= Number(candidate.cue.endMs)).map((candidate) => candidate.cue);
-            const patch = await signPreviewClient.request(bitmap, window.SignBlend.verticalEraseCue(other, sources));
+            const patch = await signPreviewClient.request(bitmap, window.SignBlend.verticalEraseCue(other, sources), classifyBitmap);
             if (!current()) { patch?.patch?.close?.(); break; }
             if (patch) patches.set(`${other.xPct}:${other.yPct}`, patch);
           }
@@ -699,6 +713,9 @@ if (typeof document !== 'undefined') {
         img.addEventListener('load', () => { if (current()) { setSignFrameTime(img, selected.at); syncSignFrameStages(); } }, { once: true });
         img.src = selected.image.src;
         if (notice) notice.textContent = selected.index > 1 ? 'Đầu câu còn chuyển động, Theater hiện hộp trước.' : '';
+        if (result.metrics?.inferredFont && (!cue.fontOverride || cue.fontOverride === 'auto') && box) {
+          box.style.fontFamily = window.SignBlend.pickFontFamily(result.metrics.inferredFont);
+        }
         const patch = document.createElement('canvas');
         patch.dataset.signPatch = '';
         patch.width = result.patch.width; patch.height = result.patch.height;
@@ -1248,7 +1265,7 @@ if (typeof document !== 'undefined') {
             </div>
             <div class="text-box">
               <label class="box-label" for="sign-edit-font">Kiểu chữ</label>
-              <select id="sign-edit-font">${[['auto', 'Tự động'], ['handwritten', 'Viết tay'], ['serif', 'Có chân'], ['sans', 'Không chân']].map(([value, label]) => `<option value="${value}"${fontOverride === value ? ' selected' : ''}>${label}</option>`).join('')}</select>
+              <select id="sign-edit-font">${[['auto', 'Tự động'], ['brush', 'Nét cọ'], ['handwritten', 'Viết tay'], ['serif', 'Có chân'], ['sans', 'Không chân']].map(([value, label]) => `<option value="${value}"${fontOverride === value ? ' selected' : ''}>${label}</option>`).join('')}</select>
             </div>
             <div class="coord-note">
               <div class="coord-note-row">
