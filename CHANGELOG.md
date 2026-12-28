@@ -2,6 +2,24 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.10] - 2026-12-29
+
+### Added
+- **Telegram (bản thử):** Telegram is off by default. The app connects to Telegram only when this feature is enabled. Search groups and topics, read messages (read-only, never sends or edits), and play videos, including ones shared by message link, without downloading the entire file first; thumbnails are shown when available. It uses the official Telegram API but is not a Telegram-published app; accounts may be restricted for excessive calls.
+- **Library and navigation:** New sidebar layout with Cloud Library, Playlists & Channels (series grouping), import of videos from this computer, command palette (⌘K / Ctrl+K) and three dark theme presets.
+- **Theater player:** Theater view with subtitle and voice controls, mini player, seek and playback speed memory.
+- **Progressive subtitles:** Translated cues appear while the job is still running, with a job detail panel showing the cue list.
+- **Scene text (OCR):** Detection, including vertical names, review with bulk actions and grouping of duplicate text, and translated text blended into the picture during playback.
+
+### Changed
+- **Window size:** Default window is now 1280×820 (minimum 1080×700).
+
+### Fixed
+- **Player:** Better loading, warm-up and seeking for Drive streams; mini player click and seek-bar overlap; theater subtitle position and menus.
+- **Subtitle jobs:** Saving from the gallery, retrying, deleting and menu locking behave correctly; OpenAI models that reject `temperature` no longer fail with HTTP 400.
+- **OCR review:** Fixed blocked saving, duplicate frames and lost scroll position.
+- **Drive and temp files:** Drive status stays in sync with the server port; orphaned temporary folders are cleaned up.
+
 ## [1.4.9] - 2026-12-20
 
 ### Fixed
