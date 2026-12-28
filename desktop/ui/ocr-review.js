@@ -311,7 +311,120 @@ const OcrReview = (() => {
     const duration = Math.max(0, Number(cue.endMs) - Number(cue.startMs));
     return Number(cue.startMs) + Math.min(Math.max(0, duration - 1), Math.floor(duration * index / 4));
   };
-  return { duplicateLabels, isDuplicate, hanCount, safeTrim, differs, canApply, actionable, problemLabel, categoryOf, evidenceStats, matches, bulk, undoEntries, previousDecision, isOcrSource, jobCaches, hasReview, reviewQueue, signCues, originalParts, isProtected, nextPending, firstPending, snapshotState, decisionChanges, items, key, status, counts, filtered, jumpIndex, charDiffHtml, resolveViewState, summarizeHistory, filterHistoryEntries, findHistoryJumpTarget, computeContainedImageRect, computeSignBoxStyle, legacySignFrame, signEvidenceTime, signPreviewTime };
+
+  // --- Chữ cảnh grouping (YTCL-211): pure helpers, no DOM/staged/history access. ---
+  const normSignText = (text) => String(text || '').trim();
+  // Groups pending, non-split sign items by identical original text. Approved/rejected cues
+  // (statusOf !== 'pending') and manually split-out keys are never grouped, so they are
+  // untouched by any group action. Singletons (no duplicate original left) are dropped.
+  const groupSignItems = (signItems, statusOf, splitKeys = new Set()) => {
+    const map = new Map();
+    for (const item of signItems) {
+      if (statusOf(item) !== 'pending' || splitKeys.has(key(item))) continue;
+      const k = normSignText(item.cue.original);
+      if (!map.has(k)) map.set(k, []);
+      map.get(k).push(item);
+    }
+    for (const [k, arr] of map) if (arr.length < 2) map.delete(k);
+    return map;
+  };
+  // A group "conflicts" when two or more of its members already carry different non-empty
+  // translations (nothing to do with whatever is currently being typed into the shared field).
+  const signTranslationConflict = (members) => {
+    const distinct = [...new Set(members.map((m) => normSignText(m.cue.translated)).filter(Boolean))];
+    return { conflict: distinct.length >= 2, distinct };
+  };
+  // The one translation every member of a group must end up with when the shared field is empty:
+  // the single distinct non-empty translation already on a member (else '' = let AI translate once).
+  const sharedSignTranslation = (members) => {
+    const { distinct } = signTranslationConflict(members);
+    return distinct.length === 1 ? distinct[0] : '';
+  };
+  // Same population as the existing "Duyệt mục tin cậy cao" (conf >= threshold, pending),
+  // minus every member of a conflicted group (split a cue out first to free it from that rule).
+  const reliableSignTargets = (signItems, statusOf, splitKeys = new Set(), threshold = 0.85) => {
+    const groups = groupSignItems(signItems, statusOf, splitKeys);
+    const conflicted = new Set();
+    for (const [k, members] of groups) if (signTranslationConflict(members).conflict) conflicted.add(k);
+    return signItems.filter((item) => statusOf(item) === 'pending' && Number(item.cue.confidence || 0) >= threshold && !conflicted.has(normSignText(item.cue.original)));
+  };
+  // Approves one cue on its own: `draft` is the text in its own field (undefined = never typed,
+  // '' = cleared on purpose, so AI translates it on save).
+  const signApproveChange = ({ index, cue }, draft) => {
+    const translated = normSignText(draft ?? cue.translated);
+    const action = translated !== normSignText(cue.translated) ? 'edit_sign' : 'approve_sign';
+    return { action, cueIndex: index, expectedStartMs: cue.startMs, expectedOriginal: cue.original, original: cue.original, translated };
+  };
+  // Only approved signs without a translation go to AI; a split cue's own text is never replaced.
+  const signsNeedingTranslation = (changes) => changes.filter((c) => ['approve_sign', 'edit_sign'].includes(c.action) && !normSignText(c.translated));
+  // Staged changes for "Duyệt mục tin cậy cao": cues of a duplicate group take the group's one
+  // translation (same rule as "Duyệt cả N"); lone cues keep their own.
+  const reliableSignChanges = (signItems, statusOf, splitKeys = new Set(), splitDrafts = {}, groupDrafts = {}, threshold = 0.85) => {
+    const groups = groupSignItems(signItems, statusOf, splitKeys);
+    return reliableSignTargets(signItems, statusOf, splitKeys, threshold).map((item) => {
+      const group = splitKeys.has(key(item)) ? null : groups.get(normSignText(item.cue.original));
+      const draft = group ? normSignText(groupDrafts[normSignText(item.cue.original)]) || sharedSignTranslation(group) : splitDrafts[key(item)];
+      return { key: key(item), index: item.index, change: signApproveChange(item, draft) };
+    });
+  };
+  // Builds the same staged-change shape the single-cue approve/reject handlers already use
+  // (action/cueIndex/expectedStartMs/expectedOriginal/original/translated) for every member of
+  // a group action. Never touches startMs/xPct/queueIdentity/etc — those stay on the cue.
+  const groupSignChanges = (members, kind, draftTranslation = '') => {
+    const draft = normSignText(draftTranslation);
+    const shared = sharedSignTranslation(members);
+    return members.map((item) => {
+      const cue = item.cue;
+      if (kind === 'reject') {
+        return { key: key(item), index: item.index, change: { action: 'reject_sign', cueIndex: item.index, expectedStartMs: cue.startMs, expectedOriginal: cue.original, original: cue.original, translated: '' } };
+      }
+      const translated = draft || shared;
+      const action = translated !== (cue.translated || '') ? 'edit_sign' : 'approve_sign';
+      return { key: key(item), index: item.index, change: { action, cueIndex: item.index, expectedStartMs: cue.startMs, expectedOriginal: cue.original, original: cue.original, translated } };
+    });
+  };
+  // Dedupe identical original strings before a batch AI-translate call so every cue of a group
+  // gets the exact same translated string back, instead of one LLM call per cue (which the
+  // backend does not guarantee to answer identically for the same input).
+  const dedupeTranslateBatch = (texts) => {
+    const uniqueTexts = [];
+    const seen = new Map();
+    const mapBack = texts.map((text) => {
+      if (seen.has(text)) return seen.get(text);
+      const idx = uniqueTexts.length;
+      uniqueTexts.push(text);
+      seen.set(text, idx);
+      return idx;
+    });
+    return { uniqueTexts, mapBack };
+  };
+  // Reverts exactly one history entry's staged keys to their prior value, regardless of whether
+  // later unrelated entries exist in the history array (used by "Hoàn tác nhóm").
+  const applyUndoEntry = (stagedObj, entry) => {
+    for (const k of entry.keys) {
+      if (entry.prev[k]) stagedObj[k] = entry.prev[k];
+      else delete stagedObj[k];
+    }
+  };
+
+  // "Hoàn tác nhóm": revert one history entry by id and strip its keys from the later entries, so a
+  // later generic undo cannot bring back a state that sat on top of the undone group action.
+  const undoHistoryEntry = (stagedObj, history, id) => {
+    const idx = history.findIndex((entry) => entry.id === id);
+    if (idx < 0) return null;
+    const [entry] = history.splice(idx, 1);
+    applyUndoEntry(stagedObj, entry);
+    const gone = new Set(entry.keys);
+    for (let i = history.length - 1; i >= idx; i--) {
+      const later = history[i];
+      later.keys = later.keys.filter((k) => !gone.has(k));
+      for (const k of gone) delete later.prev[k];
+      if (!later.keys.length) history.splice(i, 1);
+    }
+    return entry;
+  };
+
+  return { duplicateLabels, isDuplicate, hanCount, safeTrim, differs, canApply, actionable, problemLabel, categoryOf, evidenceStats, matches, bulk, undoEntries, previousDecision, isOcrSource, jobCaches, hasReview, reviewQueue, signCues, originalParts, isProtected, nextPending, firstPending, snapshotState, decisionChanges, items, key, status, counts, filtered, jumpIndex, charDiffHtml, resolveViewState, summarizeHistory, filterHistoryEntries, findHistoryJumpTarget, computeContainedImageRect, computeSignBoxStyle, legacySignFrame, signEvidenceTime, signPreviewTime, normSignText, groupSignItems, signTranslationConflict, reliableSignTargets, groupSignChanges, sharedSignTranslation, reliableSignChanges, signApproveChange, signsNeedingTranslation, dedupeTranslateBatch, applyUndoEntry, undoHistoryEntry };
 })();
 
 if (typeof module !== 'undefined') module.exports = OcrReview;
@@ -327,6 +440,12 @@ if (typeof document !== 'undefined') {
   let bulkMenuOpen = false;
   let historyFilter = 'all', historySearch = '', historyJumpInput = '', historyJumpKey = null, historyShowUnchanged = false, historyExpandInitialized = false, historyExpandAll = false, historyRenderCap = 50;
   const historyExpandedKeys = new Set();
+  // Chữ cảnh grouping (YTCL-211): view-only state, never written to the sub file.
+  let signSplitKeys = new Set(); // keys manually split out of their group ("Tách khỏi nhóm")
+  let signSplitDrafts = {}; // key of a split cue -> its own translation draft text
+  let signGroupDrafts = {}; // groupKey (trimmed original) -> shared translation draft text
+  let signGroupToggles = new Map(); // toggle id -> explicit expand/collapse override
+  let signGroupSeq = 0;
   const formatBytes = (bytes) => {
     const n = Math.max(0, Number(bytes) || 0);
     if (n < 1024) return `${n} B`;
@@ -365,6 +484,7 @@ if (typeof document !== 'undefined') {
     const full = time(ms);
     return full.startsWith('00:') ? full.slice(3) : full;
   };
+  const groupTime = (ms) => time(ms).slice(0, -2); // HH:MM:SS.s as in the approved mockup
   const fmtCount = (n) => String(Math.max(0, Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
   const escape = (val) => (typeof escapeHtml === 'function' ? escapeHtml(val) : String(val ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char])));
 
@@ -440,6 +560,9 @@ if (typeof document !== 'undefined') {
     if (st?.action === 'reject_sign') return 'rejected';
     return item.cue.reviewStatus || 'approved';
   };
+
+  // Live groups of pending, non-split sign cues sharing identical original text (YTCL-211).
+  const activeSignGroups = () => OcrReview.groupSignItems(allSigns(), signStatusOf, signSplitKeys);
 
   const allItems = () => {
     if (!bundle) return [];
@@ -1009,7 +1132,7 @@ if (typeof document !== 'undefined') {
     const signs = allSigns();
     const signPendingCount = signs.filter((it) => signStatusOf(it) === 'pending').length;
     const signDecoCount = signs.filter((it) => it.cue.kind === 'decorative').length;
-    const signHighConfCount = signs.filter((it) => signStatusOf(it) === 'pending' && Number(it.cue.confidence || 0) >= 0.85).length;
+    const signHighConfCount = OcrReview.reliableSignTargets(signs, signStatusOf, signSplitKeys).length;
     const isSignTab = filter === 'sign';
     const visible = visibleItems(items, signs);
     visibleKeys = visible.map(OcrReview.key);
@@ -1063,23 +1186,153 @@ if (typeof document !== 'undefined') {
             <div class="queue-row-top">
               <span class="cue-id">#S${pad3(item.index + 1)}</span>
               ${kindBadge}
+              ${signSplitKeys.has(k) ? '<span class="sub-badge sub-badge-manual">Đã tách</span>' : ''}
               <span class="mono-time">${time(s.startMs)} – ${time(s.endMs)}</span>
               ${confPill}
             </div>
             <div class="queue-text">${escape(origText)}</div>
-            <div class="queue-sub">${subLineHtml}</div>
+            ${signSplitKeys.has(k) && status === 'pending'
+              ? `<input type="text" class="sg-input" data-sign-draft="${escape(k)}" value="${escape(signSplitDrafts[k] ?? s.translated ?? '')}" placeholder="Bản dịch riêng (trống: dịch AI)" aria-label="Bản dịch riêng của #S${pad3(item.index + 1)}" />`
+              : `<div class="queue-sub">${subLineHtml}</div>`}
           </div>
           <div class="queue-right">
             ${statusBadge}
             <button type="button" class="sub-btn sub-btn-xs${status === 'approved' ? ' sub-btn-success' : ''}" data-sign-approve="${item.index}" title="Duyệt giữ &amp; dịch AI">✓ Duyệt</button>
             <button type="button" class="sub-btn sub-btn-xs${status === 'rejected' ? ' sub-btn-danger' : ''}" data-sign-reject="${item.index}" title="Bỏ chữ cảnh này">✕ Bỏ</button>
+            ${signSplitKeys.has(k) ? `<button type="button" class="sub-btn sub-btn-xs" data-sign-merge="${item.index}" title="Gộp lại vào nhóm trùng">↩ Gộp lại nhóm</button>` : ''}
             <button type="button" class="sub-btn sub-btn-sm" data-open-item="${escape(k)}">Mở ›</button>
           </div>
         </div>
       `;
     };
+
+    // Collapsed row for a live group of pending, non-split sign cues sharing the same original text.
+    const renderSignGroupCard = (groupKey, members) => {
+      const { conflict, distinct } = OcrReview.signTranslationConflict(members);
+      const draft = signGroupDrafts[groupKey] || OcrReview.sharedSignTranslation(members);
+      const toggleId = `grp:${groupKey}`;
+      const expanded = signGroupToggles.has(toggleId) ? signGroupToggles.get(toggleId) : conflict;
+      const timesShort = [...members].sort((a, b) => a.cue.startMs - b.cue.startMs).map((m) => groupTime(m.cue.startMs)).join(' · ');
+      const sample = members.find((m) => m.cue.evidenceFile || OcrReview.legacySignFrame(m.cue))?.cue;
+      const boxStyle = sample ? OcrReview.computeSignBoxStyle({ top: 0, height: 40 }, sample) : null;
+      const thumbHtml = sample
+        ? `<div class="queue-thumb queue-thumb-sign"><img data-evidence="${escape(sample.evidenceFile || '')}"${OcrReview.legacySignFrame(sample) ? ` data-sign-thumb="${members.find((m) => m.cue === sample).index}"` : ''} alt=""><div class="sign-frame-stage is-unmeasured" data-sign-stage><div class="bbox-tag" style="left:${boxStyle.leftPct.toFixed(1)}%;top:${boxStyle.topPct.toFixed(1)}%;width:${boxStyle.widthPct.toFixed(1)}%;height:${boxStyle.heightPct.toFixed(1)}%;"></div></div></div>`
+        : `<div class="queue-thumb-empty">Chữ<br>cảnh</div>`;
+      const approveDisabled = (conflict && !draft.trim()) || busy;
+      return `
+        <div class="sg">
+        <div class="queue-row">
+          ${thumbHtml}
+          <div class="queue-main">
+            <div class="queue-row-top">
+              <span class="sub-badge sub-badge-duplicate">${members.length} lần</span>
+              <span class="mono-time">${timesShort}</span>
+            </div>
+            <div class="queue-text">${escape(members[0].cue.original)}</div>
+            <input type="text" class="sg-input" data-sg-draft="${escape(groupKey)}"${conflict ? ' data-sg-conflict="1"' : ''} value="${escape(draft)}" placeholder="${conflict ? `Nhập một bản dịch để thay cho cả ${members.length}` : 'Bản dịch chung (trống: dịch AI)'}" aria-label="Bản dịch cho cả nhóm ${escape(members[0].cue.original)}" />
+            ${conflict ? `<div class="sg-conflict" role="status"><strong>${distinct.length} bản dịch khác nhau.</strong> Chọn một, nhập mới, hoặc tách cue.${distinct.map((t) => `<button type="button" class="sub-btn sub-btn-xs" data-sg-use-translation="${escape(groupKey)}" data-sg-use-text="${escape(t)}">Dùng “${escape(t)}”</button>`).join('')}</div>` : ''}
+          </div>
+          <div class="queue-right">
+            <span class="sub-badge sub-badge-pending">Chờ duyệt</span>
+            <button type="button" class="sub-btn sub-btn-xs${approveDisabled ? '' : ' sub-btn-success'}" data-sg-approve="${escape(groupKey)}" ${approveDisabled ? 'disabled' : ''}>✓ Duyệt cả ${members.length}</button>
+            <button type="button" class="sub-btn sub-btn-xs" data-sg-reject="${escape(groupKey)}" ${busy ? 'disabled' : ''}>✕ Bỏ cả ${members.length}</button>
+            <button type="button" class="sub-btn sub-btn-sm" data-sg-toggle="${escape(toggleId)}" aria-expanded="${expanded}">${expanded ? 'Thu gọn ▴' : 'Xem từng cue ▾'}</button>
+          </div>
+        </div>
+        ${expanded ? `<div class="sg-children">${members.map((item) => renderSignGroupChild(item)).join('')}</div>` : ''}
+        </div>
+      `;
+    };
+
+    const renderSignGroupChild = (item) => {
+      const s = item.cue;
+      const vi = (s.translated || '').trim();
+      const boxStyle = OcrReview.computeSignBoxStyle({ top: 0, height: 40 }, s);
+      const thumbHtml = s.evidenceFile || OcrReview.legacySignFrame(s)
+        ? `<div class="queue-thumb queue-thumb-sign"><img data-evidence="${escape(s.evidenceFile || '')}"${OcrReview.legacySignFrame(s) ? ` data-sign-thumb="${item.index}"` : ''} alt=""><div class="sign-frame-stage is-unmeasured" data-sign-stage><div class="bbox-tag" style="left:${boxStyle.leftPct.toFixed(1)}%;top:${boxStyle.topPct.toFixed(1)}%;width:${boxStyle.widthPct.toFixed(1)}%;height:${boxStyle.heightPct.toFixed(1)}%;"></div></div></div>`
+        : `<div class="queue-thumb-empty">Chữ<br>cảnh</div>`;
+      return `
+        <div class="sg-child">
+          ${thumbHtml}
+          <div class="queue-main">
+            <div class="queue-row-top"><span class="cue-id">#S${pad3(item.index + 1)}</span><span class="mono-time">${time(s.startMs)} – ${time(s.endMs)}</span></div>
+            <div class="queue-sub">${vi ? `<strong>${escape(vi)}</strong>` : 'Chưa có bản dịch'}${s.note ? ` · ${escape(s.note)}` : ''}</div>
+          </div>
+          <div class="queue-right">
+            <button type="button" class="sub-btn sub-btn-xs" data-sign-split="${item.index}" aria-label="Tách #S${pad3(item.index + 1)} khỏi nhóm">Tách khỏi nhóm</button>
+            <button type="button" class="sub-btn sub-btn-xs" data-sign-reject="${item.index}">✕ Bỏ</button>
+            <button type="button" class="sub-btn sub-btn-xs" data-open-item="${escape(OcrReview.key(item))}">Mở ›</button>
+          </div>
+        </div>
+      `;
+    };
+
+    // Collapsed summary for a group action already staged (approve/reject "cả N"), so it stays
+    // undoable as a single unit via "Hoàn tác nhóm" regardless of what else has happened since.
+    const renderSignDoneGroupCard = (entry, memberItems) => {
+      const isApp = entry.groupAction === 'approve';
+      const toggleId = `done:${entry.id}`;
+      const expanded = signGroupToggles.get(toggleId) || false;
+      const timesShort = [...memberItems].sort((a, b) => a.cue.startMs - b.cue.startMs).map((m) => groupTime(m.cue.startMs)).join(' · ');
+      const translatedShown = isApp ? (entry.translated || memberItems[0].cue.translated || staged[OcrReview.key(memberItems[0])]?.translated || '') : '';
+      return `
+        <div class="sg">
+        <div class="queue-row selected">
+          <div class="queue-thumb-empty">Chữ<br>cảnh</div>
+          <div class="queue-main">
+            <div class="queue-row-top">
+              <span class="sub-badge sub-badge-duplicate">${memberItems.length} lần</span>
+              <span class="mono-time">${timesShort}</span>
+            </div>
+            <div class="queue-text">${escape(memberItems[0].cue.original)}</div>
+            ${isApp && translatedShown ? `<div class="queue-sub" role="status"><strong>Bản dịch:</strong> ${escape(translatedShown)} — đã áp dụng cho ${memberItems.length} cue</div>` : ''}
+          </div>
+          <div class="queue-right">
+            <span class="sub-badge sub-badge-done">${isApp ? `✓ Đã duyệt ${memberItems.length} cue` : `✕ Đã bỏ ${memberItems.length} cue`}</span>
+            <button type="button" class="sub-btn sub-btn-sm sub-btn-amber" data-sg-undo-group="${escape(entry.id)}" ${busy ? 'disabled' : ''}>↶ Hoàn tác nhóm</button>
+            <button type="button" class="sub-btn sub-btn-sm" data-sg-toggle="${escape(toggleId)}" aria-expanded="${expanded}">${expanded ? 'Thu gọn ▴' : 'Xem từng cue ▾'}</button>
+          </div>
+        </div>
+        ${expanded ? `<div class="sg-children">${memberItems.map((item) => renderSignRow(item)).join('')}</div>` : ''}
+        </div>
+      `;
+    };
+
+    const signRowsHtml = () => {
+      // Built from the same `signs` array `visible` was derived from (not a fresh allSigns()
+      // call), so members can be matched below without relying on object identity surviving
+      // across separately-constructed arrays.
+      const activeGroups = OcrReview.groupSignItems(signs, signStatusOf, signSplitKeys);
+      const seen = new Set();
+      let html = '';
+      for (const item of visible) {
+        const k = OcrReview.key(item);
+        if (seen.has(k)) continue;
+        const originalKey = OcrReview.normSignText(item.cue.original);
+        const liveMembers = activeGroups.get(originalKey);
+        if (liveMembers && liveMembers.some((m) => OcrReview.key(m) === k)) {
+          for (const m of liveMembers) seen.add(OcrReview.key(m));
+          html += renderSignGroupCard(originalKey, liveMembers);
+          continue;
+        }
+        const doneEntry = [...history].reverse().find((entry) => entry.kind === 'sign-group' && entry.keys.includes(k));
+        if (doneEntry) {
+          const memberItems = doneEntry.keys.map((kk) => signs.find((x) => OcrReview.key(x) === kk)).filter(Boolean);
+          const wantStatus = doneEntry.groupAction === 'approve' ? 'approved' : 'rejected';
+          if (memberItems.length >= 2 && memberItems.every((m) => signStatusOf(m) === wantStatus) && memberItems.every((m) => visible.includes(m))) {
+            for (const m of memberItems) seen.add(OcrReview.key(m));
+            html += renderSignDoneGroupCard(doneEntry, memberItems);
+            continue;
+          }
+        }
+        seen.add(k);
+        html += renderSignRow(item);
+      }
+      return html;
+    };
+
     const rowsHtml = isSignTab
-      ? (visible.length ? visible.map(renderSignRow).join('') : onlyPending ? pendingEmpty : `<div class="ocr-review-empty">${signs.length ? 'Đang ẩn chữ trang trí trên áo; bỏ chọn bộ lọc để xem.' : 'Không có chữ cảnh nào trong file phụ đề này.'}</div>`)
+      ? (visible.length ? signRowsHtml() : onlyPending ? pendingEmpty : `<div class="ocr-review-empty">${signs.length ? 'Đang ẩn chữ trang trí trên áo; bỏ chọn bộ lọc để xem.' : 'Không có chữ cảnh nào trong file phụ đề này.'}</div>`)
       : visible.length
       ? visible.map((item) => {
           const k = OcrReview.key(item);
@@ -1186,22 +1439,21 @@ if (typeof document !== 'undefined') {
           <button type="button" class="sub-btn" data-pending-view="pending" aria-pressed="${onlyPending}" title="Chỉ hiện các mục chưa xử lý">Chưa xử lý <span>${fmtCount(pendingCount)}</span></button>
         </div>` : ''}
       </div>
-      ${isSignTab ? `
-        <div class="sign-subbar">
-          <div class="sign-subbar-left">
-            <span class="sign-subbar-note" title="Không tự dịch tràn lan: chỉ dịch AI và hiển thị các chữ cảnh được duyệt."><strong>Không tự dịch tràn lan:</strong> chỉ dịch AI &amp; hiển thị các chữ cảnh được duyệt.</span>
-            ${signDecoCount ? `<label class="inline-toggle"><input type="checkbox" data-toggle-hide-deco ${hideDecorativeSigns ? 'checked' : ''} /><span>Ẩn chữ trang trí trên áo (${signDecoCount})</span></label>` : ''}
-          </div>
-          <div class="sign-subbar-actions">
-            <button type="button" class="sub-btn sub-btn-sm sub-btn-teal" data-sign-approve-reliable ${!signHighConfCount || busy ? 'disabled' : ''}>✓ Duyệt mục tin cậy cao (${signHighConfCount})</button>
-            <button type="button" class="sub-btn sub-btn-sm" data-sign-reject-remaining ${!signPendingCount || busy ? 'disabled' : ''}>✕ Bỏ mục chờ còn lại</button>
-          </div>
-        </div>
-      ` : ''}
-
       ${message ? `<div class="ocr-review-notice" style="margin:10px 16px 0;" role="status">${escape(message)}</div>` : ''}
 
       <div class="queue-scroll">
+        ${isSignTab ? `
+          <div class="sign-subbar">
+            <div class="sign-subbar-left">
+              <span class="sign-subbar-note" title="Không tự dịch tràn lan: chỉ dịch AI và hiển thị các chữ cảnh được duyệt."><strong>Không tự dịch tràn lan:</strong> chỉ dịch AI &amp; hiển thị các chữ cảnh được duyệt.</span>
+              ${signDecoCount ? `<label class="inline-toggle"><input type="checkbox" data-toggle-hide-deco ${hideDecorativeSigns ? 'checked' : ''} /><span>Ẩn chữ trang trí trên áo (${signDecoCount})</span></label>` : ''}
+            </div>
+            <div class="sign-subbar-actions">
+              <button type="button" class="sub-btn sub-btn-sm sub-btn-teal" data-sign-approve-reliable ${!signHighConfCount || busy ? 'disabled' : ''}>✓ Duyệt mục tin cậy cao (${signHighConfCount})</button>
+              <button type="button" class="sub-btn sub-btn-sm" data-sign-reject-remaining ${!signPendingCount || busy ? 'disabled' : ''}>✕ Bỏ mục chờ còn lại</button>
+            </div>
+          </div>
+        ` : ''}
         <div class="queue-list">${rowsHtml}</div>
       </div>
 
@@ -2411,12 +2663,20 @@ if (typeof document !== 'undefined') {
   const undo = () => {
     const entry = history.pop();
     if (!entry) return;
-    for (const k of entry.keys) {
-      if (entry.prev[k]) staged[k] = entry.prev[k];
-      else delete staged[k];
-    }
+    OcrReview.applyUndoEntry(staged, entry);
     if (entry.currentKey) currentKey = entry.currentKey;
     if (entry.viewState) viewState = entry.viewState;
+    saveError = '';
+    message = '';
+    render();
+  };
+
+  // "Hoàn tác nhóm": reverts exactly one group action's staged keys, wherever it sits in the
+  // history stack, even if other unrelated actions were staged afterwards (unlike the generic
+  // Hoàn tác button above, which only ever pops the most recent entry).
+  const undoHistoryEntryById = (id) => {
+    if (!OcrReview.undoHistoryEntry(staged, history, id)) return;
+    signGroupToggles.delete(`done:${id}`);
     saveError = '';
     message = '';
     render();
@@ -2471,16 +2731,18 @@ if (typeof document !== 'undefined') {
     message = '';
     render();
     try {
-      const needSignTranslate = changes.filter(
-        (c) => ['approve_sign', 'edit_sign'].includes(c.action) && !String(c.translated || '').trim(),
-      );
+      const needSignTranslate = OcrReview.signsNeedingTranslation(changes);
       if (needSignTranslate.length) {
-        const translatedList = await invoke('translate_review_signs', {
-          fileName,
-          items: needSignTranslate.map((c) => c.original || c.expectedOriginal),
-        });
+        // Dedupe identical original text (e.g. every cue of a grouped sign) into one request each,
+        // so the whole group gets back the exact same translated string instead of one independent
+        // LLM call per cue, which the backend does not guarantee to answer identically.
+        const { uniqueTexts, mapBack } = OcrReview.dedupeTranslateBatch(
+          needSignTranslate.map((c) => c.original || c.expectedOriginal),
+        );
+        const translatedList = await invoke('translate_review_signs', { fileName, items: uniqueTexts });
         needSignTranslate.forEach((c, idx) => {
-          if (translatedList?.[idx]) c.translated = translatedList[idx];
+          const t = translatedList?.[mapBack[idx]];
+          if (t) c.translated = t;
         });
       }
       const result = await invoke('commit_ocr_review_changes', {
@@ -2492,6 +2754,10 @@ if (typeof document !== 'undefined') {
       token = result.token;
       staged = {};
       history = [];
+      signSplitKeys = new Set();
+      signGroupDrafts = {};
+      signSplitDrafts = {};
+      signGroupToggles = new Map();
       busy = false;
       saveError = '';
       previewFilter = 'all';
@@ -2552,6 +2818,10 @@ if (typeof document !== 'undefined') {
     currentKey = null;
     staged = {};
     history = [];
+    signSplitKeys = new Set();
+    signGroupDrafts = {};
+    signSplitDrafts = {};
+    signGroupToggles = new Map();
     busy = false;
     message = '';
     previewFilter = 'all';
@@ -2655,7 +2925,18 @@ if (typeof document !== 'undefined') {
   });
 
   panel.addEventListener('input', (event) => {
-    if (event.target.id === 'sign-edit-vi') {
+    if (event.target.matches('[data-sg-draft]')) {
+      const groupKey = event.target.dataset.sgDraft;
+      signGroupDrafts[groupKey] = event.target.value;
+      // No render(): replacing the input mid-IME composition breaks Telex/VNI. Only toggle the button.
+      const approveBtn = panel.querySelector(`[data-sg-approve="${CSS.escape(groupKey)}"]`);
+      if (approveBtn) {
+        approveBtn.disabled = busy || (!!event.target.dataset.sgConflict && !event.target.value.trim());
+        approveBtn.classList.toggle('sub-btn-success', !approveBtn.disabled);
+      }
+    } else if (event.target.matches('[data-sign-draft]')) {
+      signSplitDrafts[event.target.dataset.signDraft] = event.target.value; // no render(), same IME reason
+    } else if (event.target.id === 'sign-edit-vi') {
       scheduleSignPreview();
     } else if (event.target.id === 'ocr-edit-text') {
       const val = event.target.value;
@@ -2995,7 +3276,7 @@ if (typeof document !== 'undefined') {
       if (!sign) return;
       const k = `sign:${sIdx}`;
       history.push({ keys: [k], prev: { [k]: staged[k] ? { ...staged[k] } : null }, viewState, currentKey });
-      staged[k] = {
+      staged[k] = isApp && signSplitKeys.has(k) ? OcrReview.signApproveChange({ index: sIdx, cue: sign }, signSplitDrafts[k]) : {
         action: isApp ? 'approve_sign' : 'reject_sign',
         cueIndex: sIdx,
         expectedStartMs: sign.startMs,
@@ -3011,25 +3292,73 @@ if (typeof document !== 'undefined') {
     if (button.hasAttribute('data-sign-approve-reliable') || button.hasAttribute('data-sign-reject-remaining')) {
       const isReliable = button.hasAttribute('data-sign-approve-reliable');
       const signs = allSigns();
-      const targets = signs.filter((it) => signStatusOf(it) === 'pending' && (!isReliable || Number(it.cue.confidence || 0) >= 0.85));
+      const targets = isReliable
+        ? OcrReview.reliableSignChanges(signs, signStatusOf, signSplitKeys, signSplitDrafts, signGroupDrafts)
+        : signs.filter((it) => signStatusOf(it) === 'pending').map((it) => ({
+          key: OcrReview.key(it),
+          change: { action: 'reject_sign', cueIndex: it.index, expectedStartMs: it.cue.startMs, expectedOriginal: it.cue.original, original: it.cue.original, translated: '' },
+        }));
       if (!targets.length) return;
       const keys = [], prev = {};
-      for (const it of targets) {
-        const k = OcrReview.key(it);
+      for (const { key: k, change } of targets) {
         keys.push(k);
         prev[k] = staged[k] ? { ...staged[k] } : null;
-        staged[k] = {
-          action: isReliable ? 'approve_sign' : 'reject_sign',
-          cueIndex: it.index,
-          expectedStartMs: it.cue.startMs,
-          expectedOriginal: it.cue.original,
-          original: it.cue.original,
-          translated: isReliable ? (it.cue.translated || '') : '',
-        };
+        staged[k] = change;
       }
       history.push({ keys, prev, viewState, currentKey });
       message = isReliable ? `Đã duyệt nhanh ${keys.length} chữ cảnh độ tin cậy cao.` : `Đã bỏ qua ${keys.length} chữ cảnh đang chờ.`;
       render();
+      return;
+    }
+
+    if (button.dataset.sgApprove !== undefined || button.dataset.sgReject !== undefined) {
+      const isApp = button.dataset.sgApprove !== undefined;
+      const groupKey = isApp ? button.dataset.sgApprove : button.dataset.sgReject;
+      const members = activeSignGroups().get(groupKey);
+      if (!members || members.length < 2) return;
+      const draft = signGroupDrafts[groupKey] || '';
+      if (isApp && OcrReview.signTranslationConflict(members).conflict && !draft.trim()) return;
+      const keys = [], prev = {};
+      for (const { key: k, index, change } of OcrReview.groupSignChanges(members, isApp ? 'approve' : 'reject', draft)) {
+        keys.push(k);
+        prev[k] = staged[k] ? { ...staged[k] } : null;
+        staged[k] = change;
+      }
+      history.push({ id: `sg-${++signGroupSeq}`, keys, prev, viewState, currentKey, kind: 'sign-group', groupAction: isApp ? 'approve' : 'reject', translated: isApp ? draft.trim() : '' });
+      delete signGroupDrafts[groupKey];
+      message = isApp ? `Đã duyệt ${keys.length} chữ cảnh “${members[0].cue.original}”.` : `Đã bỏ ${keys.length} chữ cảnh “${members[0].cue.original}”.`;
+      render();
+      return;
+    }
+
+    if (button.dataset.sgUseTranslation !== undefined) {
+      signGroupDrafts[button.dataset.sgUseTranslation] = button.dataset.sgUseText || '';
+      render();
+      return;
+    }
+
+    if (button.dataset.sgToggle !== undefined) {
+      const id = button.dataset.sgToggle;
+      signGroupToggles.set(id, button.getAttribute('aria-expanded') !== 'true');
+      render();
+      return;
+    }
+
+    if (button.dataset.signSplit !== undefined) {
+      signSplitKeys.add(`sign:${Number(button.dataset.signSplit)}`);
+      render();
+      return;
+    }
+
+    if (button.dataset.signMerge !== undefined) {
+      signSplitKeys.delete(`sign:${Number(button.dataset.signMerge)}`);
+      delete signSplitDrafts[`sign:${Number(button.dataset.signMerge)}`];
+      render();
+      return;
+    }
+
+    if (button.dataset.sgUndoGroup !== undefined) {
+      undoHistoryEntryById(button.dataset.sgUndoGroup);
       return;
     }
 

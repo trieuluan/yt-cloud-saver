@@ -1995,6 +1995,12 @@ select:focus {
   color: var(--sub-text-2);
   flex-shrink: 0;
   flex-wrap: wrap;
+  /* Lives inside .queue-scroll; pinned to the top of the scroll area on desktop (same visual
+     result as the old layout where it sat above the scroller). On narrow screens (below) it
+     scrolls away with the list instead, per Owner decision (YTCL-211). */
+  position: sticky;
+  top: 0;
+  z-index: 4;
 }
 
 .sign-subbar-left,
@@ -2595,6 +2601,86 @@ select:focus {
 .queue-row.selected {
   background: #171d2b;
   border-color: var(--sub-blue-bd);
+}
+
+/* Chữ cảnh grouping (YTCL-211) */
+@media (max-width: 1000px) { .ocr-review .queue-row-top .mono-time { white-space: normal; } }
+.queue-main { min-width: 0; }
+.sg-input {
+  width: 100%;
+  max-width: 520px;
+  margin-top: 4px;
+  padding: 6px 9px;
+  font-size: 12px;
+  color: var(--sub-text);
+  background: #0f1115;
+  border: 1px solid #5b6678;
+  border-radius: 6px;
+}
+.sg-input::placeholder { color: #9aa3b2; }
+.sg-conflict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: #fde68a;
+}
+.sg {
+  border: 1px solid var(--sub-border-strong);
+  border-radius: 10px;
+  flex-shrink: 0;
+}
+.sg > .queue-row { border: 0; }
+.sg-children {
+  border-top: 1px solid var(--sub-border-strong);
+  padding: 0 12px 0 38px;
+}
+.sg-child {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+}
+.sg-children .queue-row { padding: 8px 0; background: none; border: 0; border-radius: 0; }
+.sg-child + .sg-child, .sg-children .queue-row + .queue-row { border-top: 1px solid var(--sub-border-strong); }
+.sg-child .queue-main { flex: 1; }
+@media (max-width: 700px) {
+  .sg-children { padding: 0 10px; }
+  .sg-child { flex-wrap: wrap; }
+  .sg-child .queue-main { flex: 1 1 0; }
+  /* Owner decision (YTCL-211 #4): on narrow screens the sign toolbar scrolls away with the
+     list instead of staying pinned (it already lives inside .queue-scroll, see ocr-review.js). */
+  .ocr-review .sign-subbar {
+    position: static;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .ocr-review .sign-subbar-left {
+    flex: none;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  .ocr-review .sign-subbar-left .inline-toggle { white-space: normal; flex: 1 1 auto; }
+  .ocr-review .sign-subbar-note { white-space: normal; overflow: visible; text-overflow: clip; }
+  .ocr-review .sign-subbar-actions {
+    flex: none;
+    width: 100%;
+    display: flex;
+    gap: 6px;
+    align-items: stretch;
+    white-space: normal;
+  }
+  .ocr-review .sign-subbar-actions .sub-btn { flex: 1 1 0; min-width: 0; padding-inline: 6px; white-space: normal; }
+  /* Rows (YTCL-211 mockup): thumb + text on top, buttons wrap to their own line, no horizontal scroll. */
+  .ocr-review .queue-scroll { overflow-x: hidden; }
+  .ocr-review .queue-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; }
+  .ocr-review .queue-main { flex: 1 1 0; }
+  .ocr-review .queue-right { flex: 1 0 100%; flex-wrap: wrap; justify-content: flex-start; }
+  .ocr-review .mono-time { white-space: normal; }
+  .ocr-review .queue-sub { white-space: normal; overflow: visible; text-overflow: clip; }
+  .ocr-review .queue-thumb, .ocr-review .queue-thumb-empty { width: 56px; min-width: 56px; height: 36px; }
 }
 
 .queue-thumb {

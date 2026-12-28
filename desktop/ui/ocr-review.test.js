@@ -1568,3 +1568,253 @@ require('node:test')('scheduleSignPreview skips start-of-cue scene cut, allows g
   assert.equal(img.dataset.signFrameMs, '1300');
   assert.equal(box.style.transform, 'rotate(35.7deg)');
 });
+
+// --- YTCL-211: Chữ cảnh grouping ---
+{
+  const sitem = (index, original, translated, confidence = 0.9, reviewStatus = null) =>
+    ({ source: 'sign', index, cue: { original, translated, confidence, startMs: index * 1000, endMs: index * 1000 + 500, xPct: 1 + index, yPct: 2 + index, reviewStatus } });
+  const statusOf = (staged) => (item) => {
+    const st = staged[OcrReview.key(item)];
+    if (st?.action === 'approve_sign' || st?.action === 'edit_sign') return 'approved';
+    if (st?.action === 'reject_sign') return 'rejected';
+    return item.cue.reviewStatus || 'pending';
+  };
+
+  // Gom nhóm: >=2 cue chờ duyệt cùng original -> 1 nhóm; singleton không gom.
+  {
+    const items = [sitem(0, '芝芝莓莓', ''), sitem(1, '芝芝莓莓', ''), sitem(2, '男主', '')];
+    const groups = OcrReview.groupSignItems(items, statusOf({}));
+    assert.equal(groups.size, 1);
+    assert.deepEqual([...groups.keys()], ['芝芝莓莓']);
+    assert.equal(groups.get('芝芝莓莓').length, 2);
+  }
+
+  // Cue đã duyệt/đã từ chối không bao giờ bị gom, dù original trùng.
+  {
+    const items = [sitem(0, 'X', '', 0.9, 'approved'), sitem(1, 'X', ''), sitem(2, 'X', '')];
+    const groups = OcrReview.groupSignItems(items, statusOf({}));
+    assert.equal(groups.get('X').length, 2); // chỉ 2 cue pending, không tính cue đã duyệt
+  }
+
+  // Xung đột bản dịch: >=2 bản dịch khác nhau (đã có sẵn) -> conflict=true; cùng bản dịch hoặc rỗng -> false.
+  {
+    const conflicted = OcrReview.groupSignItems([sitem(0, 'E', 'Trứng gà'), sitem(1, 'E', 'Tiệm trứng gà')], statusOf({})).get('E');
+    assert.equal(OcrReview.signTranslationConflict(conflicted).conflict, true);
+    assert.deepEqual(OcrReview.signTranslationConflict(conflicted).distinct.sort(), ['Trứng gà', 'Tiệm trứng gà'].sort());
+    const agreeing = OcrReview.groupSignItems([sitem(0, 'F', 'Cơm'), sitem(1, 'F', 'Cơm')], statusOf({})).get('F');
+    assert.equal(OcrReview.signTranslationConflict(agreeing).conflict, false);
+    const blank = OcrReview.groupSignItems([sitem(0, 'G', ''), sitem(1, 'G', '')], statusOf({})).get('G');
+    assert.equal(OcrReview.signTranslationConflict(blank).conflict, false);
+  }
+
+  // Tách khỏi nhóm / gộp lại: split loại cue khỏi nhóm (group tụt xuống <2 thành viên thì biến mất);
+  // bỏ split trả cue về nhóm.
+  {
+    const items = [sitem(0, '鸡鸡蛋', ''), sitem(1, '鸡鸡蛋', '')];
+    const split = new Set([OcrReview.key(items[0])]);
+    assert.equal(OcrReview.groupSignItems(items, statusOf({}), split).has('鸡鸡蛋'), false);
+    split.delete(OcrReview.key(items[0]));
+    assert.equal(OcrReview.groupSignItems(items, statusOf({})).get('鸡鸡蛋').length, 2);
+  }
+
+  // Duyệt nhóm: bản dịch chung áp cho mọi cue còn trong nhóm; giữ nguyên startMs/xPct/cueIndex.
+  {
+    const items = [sitem(3, 'H', ''), sitem(7, 'H', '')];
+    const changes = OcrReview.groupSignChanges(items, 'approve', 'Bản dịch chung');
+    assert.equal(changes.length, 2);
+    changes.forEach(({ change }, i) => {
+      assert.equal(change.action, 'edit_sign');
+      assert.equal(change.translated, 'Bản dịch chung');
+      assert.equal(change.cueIndex, items[i].index);
+      assert.equal(change.expectedStartMs, items[i].cue.startMs);
+      assert.equal(change.expectedOriginal, items[i].cue.original);
+    });
+  }
+
+  // Duyệt nhóm với ô trống: mỗi cue giữ bản dịch sẵn có của chính nó (không ép về chung) -> approve_sign.
+  {
+    const items = [sitem(0, 'I', 'sẵn có'), sitem(1, 'I', 'sẵn có')];
+    const changes = OcrReview.groupSignChanges(items, 'approve', '');
+    assert.equal(changes[0].change.translated, 'sẵn có');
+    assert.equal(changes[0].change.action, 'approve_sign');
+  }
+
+  // Bỏ cả nhóm: mọi cue reject_sign, bản dịch rỗng.
+  {
+    const items = [sitem(0, 'J', 'x'), sitem(1, 'J', 'x')];
+    const changes = OcrReview.groupSignChanges(items, 'reject', 'bất kỳ gì đang gõ');
+    for (const { change } of changes) { assert.equal(change.action, 'reject_sign'); assert.equal(change.translated, ''); }
+  }
+
+  // Nút "tin cậy cao" bỏ qua CẢ nhóm xung đột (kể cả thành viên đủ conf), vẫn lấy cue lẻ và nhóm đồng thuận đủ conf.
+  {
+    const items = [
+      sitem(0, 'conflict', 'A', 0.95), sitem(1, 'conflict', 'B', 0.95), // nhóm xung đột, conf cao -> loại cả 2
+      sitem(2, 'standalone', '', 0.9), // lẻ, đủ conf -> lấy
+      sitem(3, 'agree', 'C', 0.9), sitem(4, 'agree', 'C', 0.9), // nhóm đồng thuận, đủ conf -> lấy cả 2
+      sitem(5, 'lowconf', '', 0.5), // lẻ, thiếu conf -> loại
+    ];
+    const targets = OcrReview.reliableSignTargets(items, statusOf({}));
+    assert.deepEqual(targets.map((it) => it.index).sort((a, b) => a - b), [2, 3, 4]);
+  }
+
+  // Tách cue khỏi nhóm xung đột đưa nó trở lại diện "tin cậy cao" (phần còn lại của nhóm xung đột vẫn bị loại nếu vẫn xung đột).
+  {
+    const items = [sitem(0, 'K', 'A', 0.95), sitem(1, 'K', 'B', 0.95)];
+    const split = new Set([OcrReview.key(items[0])]);
+    const targets = OcrReview.reliableSignTargets(items, statusOf({}), split);
+    // #0 tách ra -> đủ điều kiện riêng; #1 còn lại một mình không còn đủ 2 thành viên để thành
+    // nhóm xung đột nữa, nên cũng đủ điều kiện (khác với lúc cả 2 còn nhóm, bị loại cả cặp).
+    assert.deepEqual(targets.map((it) => it.index).sort((a, b) => a - b), [0, 1]);
+  }
+
+  // dedupeTranslateBatch: cùng text -> cùng chỉ số, đảm bảo 1 lệnh dịch áp cho mọi cue trùng chữ.
+  {
+    const { uniqueTexts, mapBack } = OcrReview.dedupeTranslateBatch(['A', 'B', 'A', 'A', 'C']);
+    assert.deepEqual(uniqueTexts, ['A', 'B', 'C']);
+    assert.deepEqual(mapBack, [0, 1, 0, 0, 2]);
+  }
+
+  // Hoàn tác nhóm sau khi đã có thao tác khác: tìm đúng entry theo id (không phải LIFO), trả cue về
+  // trạng thái/bản dịch cũ của riêng nhóm đó, giữ nguyên thao tác không liên quan.
+  {
+    const staged = {};
+    const groupEntry = {
+      id: 'sg-1',
+      keys: ['sign:0', 'sign:1'],
+      prev: { 'sign:0': null, 'sign:1': null },
+    };
+    staged['sign:0'] = { action: 'approve_sign', cueIndex: 0, translated: 'Cơm' };
+    staged['sign:1'] = { action: 'approve_sign', cueIndex: 1, translated: 'Cơm' };
+    const otherEntry = { id: 'sg-2', keys: ['sign:9'], prev: { 'sign:9': null } };
+    staged['sign:9'] = { action: 'reject_sign', cueIndex: 9 };
+    let history = [groupEntry, otherEntry];
+
+    const idx = history.findIndex((e) => e.id === 'sg-1');
+    const [removed] = history.splice(idx, 1);
+    OcrReview.applyUndoEntry(staged, removed);
+
+    assert.equal(staged['sign:0'], undefined);
+    assert.equal(staged['sign:1'], undefined);
+    assert.deepEqual(staged['sign:9'], { action: 'reject_sign', cueIndex: 9 }); // không đụng thao tác khác
+    assert.deepEqual(history.map((e) => e.id), ['sg-2']); // chỉ gỡ đúng entry nhóm, giữ entry còn lại
+  }
+
+  // Thời gian/vị trí của cue không bao giờ bị groupSignChanges hay groupSignItems đổi (chỉ tạo staged change riêng).
+  {
+    const cue = { original: 'L', translated: '', confidence: 0.9, startMs: 5000, endMs: 5500, xPct: 12.3, yPct: 45.6 };
+    const item = { source: 'sign', index: 4, cue };
+    const other = { source: 'sign', index: 9, cue: { ...cue } };
+    const before = JSON.stringify(cue);
+    OcrReview.groupSignChanges([item, other], 'approve', 'Bản dịch');
+    OcrReview.groupSignItems([item, other], statusOf({}));
+    assert.equal(JSON.stringify(cue), before);
+    assert.equal(cue.startMs, 5000);
+    assert.equal(cue.xPct, 12.3);
+  }
+
+  // Mục 2: nhóm có 1 cue đã dịch + cue trống, ô chung trống -> cả nhóm dùng đúng bản dịch đó.
+  {
+    const items = [sitem(0, 'L', 'Trứng gà'), sitem(1, 'L', ''), sitem(2, 'L', '  Trứng gà ')];
+    assert.equal(OcrReview.sharedSignTranslation(items), 'Trứng gà');
+    const ch = OcrReview.groupSignChanges(items, 'approve', '');
+    assert.deepEqual(ch.map((c) => c.change.translated), ['Trứng gà', 'Trứng gà', 'Trứng gà']);
+    assert.deepEqual(ch.map((c) => c.change.action), ['approve_sign', 'edit_sign', 'edit_sign']);
+    // xung đột (2 bản dịch) -> không có bản chung; ô chung nhập tay vẫn thắng
+    const conf = [sitem(0, 'L', 'A'), sitem(1, 'L', 'B'), sitem(2, 'L', '')];
+    assert.equal(OcrReview.sharedSignTranslation(conf), '');
+    assert.deepEqual(OcrReview.groupSignChanges(conf, 'approve', 'C').map((c) => c.change.translated), ['C', 'C', 'C']);
+  }
+
+  // Mục 2: "Duyệt mục tin cậy cao" theo cùng quy tắc; nhóm xung đột vẫn bị bỏ qua; cue lẻ giữ bản dịch riêng.
+  {
+    const items = [sitem(0, 'L', 'Trứng gà'), sitem(1, 'L', ''), sitem(2, 'K', 'A'), sitem(3, 'K', 'B'), sitem(4, 'M', 'Riêng')];
+    const out = OcrReview.reliableSignChanges(items, statusOf({}));
+    assert.deepEqual(out.map((c) => [c.index, c.change.translated]), [[0, 'Trứng gà'], [1, 'Trứng gà'], [4, 'Riêng']]);
+    assert.equal(out.length, OcrReview.reliableSignTargets(items, statusOf({})).length); // số nút = số cue thật sự duyệt
+  }
+
+  // Mục 3: duyệt nhóm -> bỏ riêng 1 cue -> Hoàn tác nhóm -> Hoàn tác chung: cue về đúng trạng thái trước khi duyệt nhóm.
+  {
+    const staged = { 'sign:5': { action: 'edit_sign', cueIndex: 5, translated: 'cũ' } }; // đã có từ trước
+    const hist = [];
+    const gk = ['sign:0', 'sign:1', 'sign:5'];
+    hist.push({ id: 'sg-1', keys: gk, prev: { 'sign:0': null, 'sign:1': null, 'sign:5': { ...staged['sign:5'] } } });
+    for (const k of gk) staged[k] = { action: 'approve_sign', translated: 'X' };
+    hist.push({ keys: ['sign:1'], prev: { 'sign:1': { ...staged['sign:1'] } } }); // bỏ riêng cue 1
+    staged['sign:1'] = { action: 'reject_sign' };
+    hist.push({ keys: ['sign:9', 'sign:0'], prev: { 'sign:9': null, 'sign:0': { ...staged['sign:0'] } } }); // thao tác khác, có 1 key của nhóm
+    staged['sign:9'] = { action: 'reject_sign' };
+    staged['sign:0'] = { action: 'edit_sign', translated: 'Y' };
+
+    OcrReview.undoHistoryEntry(staged, hist, 'sg-1');
+    assert.equal(staged['sign:0'], undefined);
+    assert.equal(staged['sign:1'], undefined);
+    assert.deepEqual(staged['sign:5'], { action: 'edit_sign', cueIndex: 5, translated: 'cũ' });
+    assert.equal(hist.length, 1); // mục chỉ có sign:1 bị xóa; mục còn lại mất key nhóm
+    assert.deepEqual(hist[0].keys, ['sign:9']);
+    assert.deepEqual(Object.keys(hist[0].prev), ['sign:9']);
+    OcrReview.applyUndoEntry(staged, hist.pop()); // Hoàn tác chung
+    assert.equal(staged['sign:9'], undefined);
+    assert.equal(staged['sign:0'], undefined); // không bị duyệt lại
+    assert.equal(staged['sign:1'], undefined);
+    assert.equal(OcrReview.undoHistoryEntry(staged, [], 'nope'), null);
+  }
+
+  // Cue đã tách: bản dịch riêng giữ nguyên khi duyệt và lưu cùng nhóm; hoàn tác đúng; ô trống thì dịch AI.
+  {
+    const items = [sitem(0, '餐具自取', ''), sitem(1, '餐具自取', ''), sitem(2, '餐具自取', '')];
+    const split = new Set(['sign:0']);
+    const staged = {};
+    const own = OcrReview.signApproveChange(items[0], ' Lấy bát đũa tại đây ');
+    assert.deepEqual(own, { action: 'edit_sign', cueIndex: 0, expectedStartMs: 0, expectedOriginal: '餐具自取', original: '餐具自取', translated: 'Lấy bát đũa tại đây' });
+    const entry = { keys: ['sign:0'], prev: { 'sign:0': null } };
+    staged['sign:0'] = own;
+    const rest = OcrReview.groupSignItems(items, statusOf(staged), split).get('餐具自取');
+    for (const c of OcrReview.groupSignChanges(rest, 'approve', 'Tự lấy bát đũa')) staged[c.key] = c.change;
+    assert.deepEqual(Object.values(staged).map((c) => c.translated), ['Lấy bát đũa tại đây', 'Tự lấy bát đũa', 'Tự lấy bát đũa']);
+    assert.deepEqual(OcrReview.signsNeedingTranslation(Object.values(staged)), []);
+    // Nhóm để trống: chỉ cue của nhóm đi dịch AI, cue tách không bị ghi đè.
+    const blank = [own, ...OcrReview.groupSignChanges(rest, 'approve', '').map((c) => c.change)];
+    assert.deepEqual(OcrReview.signsNeedingTranslation(blank).map((c) => c.cueIndex), [1, 2]);
+    OcrReview.applyUndoEntry(staged, entry);
+    assert.equal(staged['sign:0'], undefined);
+    assert.equal(staged['sign:1'].translated, 'Tự lấy bát đũa');
+    // Có sẵn bản dịch: chưa gõ thì giữ; xóa trắng thì dịch AI.
+    const had = sitem(5, 'X', 'Cũ');
+    assert.deepEqual([OcrReview.signApproveChange(had).action, OcrReview.signApproveChange(had).translated], ['approve_sign', 'Cũ']);
+    assert.equal(OcrReview.signsNeedingTranslation([OcrReview.signApproveChange(had, '')]).length, 1);
+    // "Tin cậy cao" cũng dùng chữ trong ô riêng, và không lấy bản dịch của nhóm.
+    const mixed = [items[0], sitem(1, '餐具自取', 'Nhóm'), items[2]];
+    const bulk = (drafts) => OcrReview.reliableSignChanges(mixed, statusOf({}), split, drafts).map((c) => c.change.translated);
+    assert.deepEqual(bulk({ 'sign:0': 'Riêng' }), ['Riêng', 'Nhóm', 'Nhóm']);
+    assert.deepEqual(bulk({}), ['', 'Nhóm', 'Nhóm']);
+  }
+
+  // "Tin cậy cao" dùng chữ đang gõ ở ô chung của nhóm, theo quy tắc "Duyệt cả N".
+  {
+    const run = (items, drafts) => OcrReview.reliableSignChanges(items, statusOf({}), new Set(), {}, drafts).map((c) => [c.index, c.change.translated]);
+    const g = [sitem(0, 'G', ''), sitem(1, 'G', 'Có sẵn'), sitem(2, 'G', '')];
+    assert.deepEqual(run(g, { G: ' Nháp ' }), [[0, 'Nháp'], [1, 'Nháp'], [2, 'Nháp']]); // có chữ: dùng chữ
+    assert.deepEqual(run(g, { G: '  ' }), [[0, 'Có sẵn'], [1, 'Có sẵn'], [2, 'Có sẵn']]); // trống: bản chung sẵn có
+    const blank = OcrReview.reliableSignChanges([sitem(0, 'H', ''), sitem(1, 'H', '')], statusOf({}), new Set(), {}, {}).map((c) => c.change);
+    assert.equal(OcrReview.dedupeTranslateBatch(OcrReview.signsNeedingTranslation(blank).map((c) => c.original)).uniqueTexts.length, 1); // dịch AI 1 lần cho cả nhóm
+    // Nhóm xung đột vẫn bị bỏ qua dù ô có chữ; chữ nháp không bị đụng.
+    const drafts = { K: 'Nháp K', L: 'Nháp L' };
+    assert.deepEqual(run([sitem(0, 'K', 'A'), sitem(1, 'K', 'B')], drafts), []);
+    // Nhóm chỉ một phần đủ ngưỡng: cue đủ ngưỡng nhận chữ nháp, cue còn lại vẫn chờ; nháp còn nguyên.
+    const part = [sitem(0, 'L', '', 0.9), sitem(1, 'L', '', 0.5), sitem(2, 'L', '', 0.95)];
+    assert.deepEqual(run(part, drafts), [[0, 'Nháp L'], [2, 'Nháp L']]);
+    assert.deepEqual(drafts, { K: 'Nháp K', L: 'Nháp L' });
+    // Hoàn tác: cue về chờ duyệt, nháp vẫn còn.
+    const staged = {};
+    const out = OcrReview.reliableSignChanges(part, statusOf(staged), new Set(), {}, drafts);
+    const entry = { keys: out.map((c) => c.key), prev: Object.fromEntries(out.map((c) => [c.key, null])) };
+    for (const c of out) staged[c.key] = c.change;
+    assert.deepEqual(part.map(statusOf(staged)), ['approved', 'pending', 'approved']);
+    OcrReview.applyUndoEntry(staged, entry);
+    assert.deepEqual(part.map(statusOf(staged)), ['pending', 'pending', 'pending']);
+    assert.equal(drafts.L, 'Nháp L');
+  }
+}
+console.log('YTCL-211 sign grouping: OK');
