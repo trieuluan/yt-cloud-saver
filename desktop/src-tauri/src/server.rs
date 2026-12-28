@@ -77,6 +77,7 @@ pub struct ServerState {
     pub library_meta: Arc<LibraryMetaManager>,
     pub server_port: Arc<AtomicU16>,
     pub app_handle: tauri::AppHandle,
+    pub telegram: Arc<crate::telegram::StreamRegistry>,
 }
 
 #[derive(Deserialize)]
@@ -142,10 +143,16 @@ async fn post_config(
     State(st): State<ServerState>,
     Json(patch): Json<ConfigPatch>,
 ) -> impl IntoResponse {
-    match save_config(&st.data_dir, patch) {
+    match save_config(&st.data_dir, without_app_only_fields(patch)) {
         Ok(config) => (StatusCode::OK, Json(json!({ "config": config }))),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err }))),
     }
+}
+
+/// Switching Telegram on or off is for the app window only, never over HTTP.
+fn without_app_only_fields(mut patch: ConfigPatch) -> ConfigPatch {
+    patch.telegram_enabled = None;
+    patch
 }
 
 async fn get_dirs(
@@ -562,6 +569,103 @@ async fn serve_local_file_range(path: &std::path::Path, headers: &HeaderMap) -> 
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// Only loopback may reach the Telegram stream, whatever `config.json` says.
+/// The `Host` check is what stops DNS rebinding: a name that resolves to
+/// 127.0.0.1 still arrives with that name in the header.
+fn is_loopback_host(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        // Strip the port, but only when what is left is a bare name or a
+        // bracketed IPv6 address — never from the middle of `::1`.
+        Some((h, port))
+            if !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
+                && (h.ends_with(']') || !h.contains(':')) =>
+        {
+            h
+        }
+        _ => host,
+    };
+    matches!(name, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+}
+
+/// Plays one Telegram video, straight from Telegram, nothing on disk.
+/// The group id and message id never travel over HTTP — only this token does.
+async fn stream_telegram(State(st): State<ServerState>, Path(token): Path<String>, headers: HeaderMap) -> Response {
+    let cfg = load_config(&st.data_dir);
+    telegram_stream_response(&st.telegram, cfg.telegram_enabled, &cfg.host, &token, &headers).await
+}
+
+async fn telegram_stream_response(
+    registry: &crate::telegram::StreamRegistry,
+    enabled: bool,
+    bind_host: &str,
+    token: &str,
+    headers: &HeaderMap,
+) -> Response {
+    let host_ok = headers.get(header::HOST).and_then(|v| v.to_str().ok()).is_some_and(is_loopback_host);
+    if !host_ok || !is_loopback_host(bind_host) {
+        return (StatusCode::FORBIDDEN, "loopback only").into_response();
+    }
+    let found = match enabled {
+        true => registry.take_if(token).await,
+        false => None,
+    };
+    let Some((file, mime)) = found else {
+        return (StatusCode::NOT_FOUND, "stream not found").into_response();
+    };
+
+    let total_len = file.total_len();
+    if total_len == 0 {
+        return (StatusCode::NOT_FOUND, "telegram_empty_file").into_response();
+    }
+    let (status, start, end) = match headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        Some(range_val) => match parse_byte_range(range_val, total_len) {
+            Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+            None => {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Body::empty())
+                    .unwrap();
+            }
+        },
+        None => (StatusCode::OK, 0, total_len - 1),
+    };
+
+    // One chunk per step: dropping the connection (a seek, or closing the
+    // player) stops the stream after at most one chunk of wasted download.
+    let stream = futures_util::stream::unfold(Some((file, start)), move |state| async move {
+        let (file, pos) = state?;
+        if pos > end {
+            return None;
+        }
+        let stop = end.min(pos + crate::telegram::CHUNK_SIZE - 1 - (pos % crate::telegram::CHUNK_SIZE));
+        match file.read_range(pos, stop).await {
+            Ok(bytes) if bytes.is_empty() => None,
+            Ok(bytes) => {
+                let next = pos + bytes.len() as u64;
+                Some((Ok(axum::body::Bytes::from(bytes)), Some((file, next))))
+            }
+            Err(e) => Some((Err(std::io::Error::other(e.code())), None)),
+        }
+    });
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_LENGTH, (end + 1 - start).to_string())
+        .header("X-Ytcs-Stream-Source", "telegram");
+    if status == StatusCode::PARTIAL_CONTENT {
+        builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}"));
+    }
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 #[derive(Deserialize)]
 struct StreamWarmup {
     video_id: String,
@@ -906,6 +1010,7 @@ pub async fn start_server(state: ServerState) {
         .route("/stream/warmup", post(warmup_stream))
         .route("/stream/{video_id}", get(stream_video))
         .route("/stream-info/{video_id}", get(get_stream_info))
+        .route("/telegram/stream/{token}", get(stream_telegram))
         .route("/thumb/{video_id}", get(get_thumb))
         .route("/tts", get(get_tts))
         .route("/tts/prepare", post(post_tts_prepare))
@@ -1170,5 +1275,125 @@ mod http_api_tests {
         assert_eq!(jobs.list().await.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod telegram_route_tests {
+    use super::*;
+    use crate::telegram::{ChunkSource, ChunkedFile, FloodGate, StreamRegistry, TgError, CHUNK_SIZE};
+    use std::future::Future;
+    use std::pin::Pin;
+
+    struct Fake(u64);
+    impl ChunkSource for Fake {
+        fn total_len(&self) -> u64 {
+            self.0
+        }
+        fn fetch_chunk(&self, index: u64) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TgError>> + Send + '_>> {
+            Box::pin(async move {
+                let base = index * CHUNK_SIZE;
+                let n = CHUNK_SIZE.min(self.0.saturating_sub(base));
+                Ok((0..n).map(|i| ((base + i) % 251) as u8).collect())
+            })
+        }
+    }
+
+    fn file_of(len: u64) -> Arc<ChunkedFile> {
+        Arc::new(ChunkedFile::new(Arc::new(Fake(len)), Arc::new(FloodGate::default())))
+    }
+
+    fn curl(args: &[&str]) -> String {
+        let mut full = vec!["--max-time", "10"];
+        full.extend_from_slice(args);
+        let out = std::process::Command::new("curl").args(&full).output().expect("curl available");
+        assert!(out.status.success(), "curl {full:?} failed: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn telegram_stream_guards_token_host_and_origin() {
+        let registry: Arc<StreamRegistry> = Arc::default();
+        let len = CHUNK_SIZE * 2 + 100;
+        let stale = registry.publish(file_of(len), "video/mp4").await;
+        let token = registry.publish(file_of(len), "video/mp4").await;
+
+        let app = Router::new()
+            .route(
+                "/telegram/stream/{token}",
+                get(|State(reg): State<Arc<StreamRegistry>>, Path(t): Path<String>, h: HeaderMap| async move {
+                    telegram_stream_response(&reg, true, "127.0.0.1", &t, &h).await
+                }),
+            )
+            .layer(axum::middleware::from_fn(reject_foreign_origin))
+            .with_state(registry.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let url = |t: &str| format!("http://127.0.0.1:{port}/telegram/stream/{t}");
+
+        let code = |args: &[&str]| curl(&[&["-s", "-o", "/dev/null", "-w", "%{http_code}"], args].concat());
+
+        // Wrong token and the token of a previously opened video are both 404.
+        assert_eq!(code(&[&url("not-a-token")]), "404");
+        assert_eq!(code(&[&url(&stale)]), "404");
+
+        // A hostname that is not loopback is refused, which blocks DNS rebinding.
+        assert_eq!(code(&["-H", "Host: evil.example", &url(&token)]), "403");
+
+        // The existing Origin guard still applies to this route.
+        assert_eq!(code(&["-H", "Origin: https://evil.example", &url(&token)]), "403");
+
+        // Range past the end of the file.
+        assert_eq!(code(&["-H", &format!("Range: bytes={}-", len + 10), &url(&token)]), "416");
+
+        // A middle range comes back as 206 with the right bytes and no caching.
+        let start = CHUNK_SIZE + 10;
+        let head = curl(&["-s", "-D", "-", "-o", "/dev/null", "-H", &format!("Range: bytes={start}-{}", start + 4), &url(&token)]);
+        let head = head.to_lowercase();
+        assert!(head.contains("206 partial content"), "{head}");
+        assert!(head.contains(&format!("content-range: bytes {start}-{}/{len}", start + 4)), "{head}");
+        assert!(head.contains("cache-control: no-store"), "{head}");
+        assert!(head.contains("x-ytcs-stream-source: telegram"), "{head}");
+
+        let out = std::env::temp_dir().join(format!("ytcs-tg-range-{}", uuid::Uuid::new_v4()));
+        curl(&["-s", "-o", out.to_str().unwrap(), "-H", &format!("Range: bytes={start}-{}", start + 4), &url(&token)]);
+        let want: Vec<u8> = (start..=start + 4).map(|i| (i % 251) as u8).collect();
+        assert_eq!(std::fs::read(&out).unwrap(), want, "bytes served must be the bytes asked for");
+        let _ = std::fs::remove_file(&out);
+
+        // Logging out voids the live token too.
+        registry.clear().await;
+        assert_eq!(code(&[&url(&token)]), "404");
+    }
+
+    #[tokio::test]
+    async fn off_or_empty_streams_are_refused_cleanly() {
+        let registry = StreamRegistry::default();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1".parse().unwrap());
+        let token = registry.publish(file_of(10), "video/mp4").await;
+        let off = telegram_stream_response(&registry, false, "127.0.0.1", &token, &headers).await;
+        assert_eq!(off.status(), StatusCode::NOT_FOUND);
+        let token = registry.publish(file_of(0), "video/mp4").await;
+        headers.insert(header::RANGE, "bytes=0-".parse().unwrap());
+        let empty = telegram_stream_response(&registry, true, "127.0.0.1", &token, &headers).await;
+        assert_eq!(empty.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn http_config_cannot_switch_telegram() {
+        let patch: ConfigPatch = serde_json::from_str(r#"{"telegramEnabled":true}"#).unwrap();
+        assert!(without_app_only_fields(patch).telegram_enabled.is_none());
+    }
+
+    #[test]
+    fn only_loopback_hosts_pass() {
+        for ok in ["127.0.0.1", "127.0.0.1:1420", "localhost", "localhost:3000", "[::1]", "[::1]:80"] {
+            assert!(is_loopback_host(ok), "{ok}");
+        }
+        for bad in ["evil.example", "0.0.0.0", "192.168.1.5:1420", "127.0.0.1.evil.example", ""] {
+            assert!(!is_loopback_host(bad), "{bad}");
+        }
     }
 }

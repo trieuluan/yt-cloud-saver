@@ -244,9 +244,14 @@ const TheaterPlayer = (() => {
     onPlayLibraryItem,
     onOpenAiSettings,
     onTheaterModeChange,
+    // An item with `streamUrl` is not a library video: no thumbnail, subtitles,
+    // saved position or queue. The host draws its own panel through these.
+    onExternalMounted,
+    onExternalBack,
     escapeHtml = (s) => String(s || '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])),
   }) {
     let currentItem = null;
+    let externalCleanup = null;
     let currentSeries = null;
     let activeQueueIds = [];
     let isShuffleActive = false;
@@ -1023,6 +1028,8 @@ const TheaterPlayer = (() => {
     };
 
     const teardownMedia = () => {
+      externalCleanup?.();
+      externalCleanup = null;
       subtitlePoll?.stop();
       subtitlePoll = null;
       mediaLoadSeq += 1;
@@ -1092,7 +1099,7 @@ const TheaterPlayer = (() => {
 
     const persistProgress = async (force = false) => {
       const v = container.querySelector('#tpVideo');
-      if (!v || !currentItem?.videoId) return;
+      if (!v || !currentItem?.videoId || currentItem.streamUrl) return;
       const item = currentItem;
       const now = Date.now();
       if (!force && now - lastSavedAt < 5000) return;
@@ -1986,6 +1993,7 @@ const TheaterPlayer = (() => {
     };
 
     const getNextTargetVideoId = () => {
+      if (currentItem?.streamUrl) return null;
       const q = activeQueueIds.length ? activeQueueIds : getBaseQueueIds();
       return getNextQueueVideoId(q, currentItem?.videoId);
     };
@@ -2116,13 +2124,15 @@ const TheaterPlayer = (() => {
       }
 
       const base = getServerBase();
-      const streamUrl = `${base}/stream/${encodeURIComponent(currentItem.videoId)}`;
-      const thumbUrl = `${base}/thumb/${encodeURIComponent(currentItem.videoId)}`;
+      const external = Boolean(currentItem.streamUrl);
+      const streamUrl = currentItem.streamUrl || `${base}/stream/${encodeURIComponent(currentItem.videoId)}`;
+      const thumbUrl = external ? '' : `${base}/thumb/${encodeURIComponent(currentItem.videoId)}`;
       const nextVid = getNextTargetVideoId();
       const nextItem = nextVid ? librarySnapshot.find((i) => i.videoId === nextVid) : null;
-      const sourceText = currentItem.localPath
-        ? '✓ Đã lưu về máy · Phát offline'
-        : 'Phát trực tiếp từ Google Drive';
+      const sourceText = external
+        ? 'Phát trực tiếp từ Telegram'
+        : currentItem.localPath ? '✓ Đã lưu về máy · Phát offline' : 'Phát trực tiếp từ Google Drive';
+      const loadingLabel = external ? 'Đang mở video từ Telegram…' : currentItem.localPath ? 'Đang nạp video…' : 'Đang kết nối Google Drive…';
 
       const resumePos = Number(currentItem.playback?.positionSec || 0);
       const resumeDur = Number(currentItem.playback?.durationSec || currentItem.durationSec || 0);
@@ -2148,7 +2158,7 @@ const TheaterPlayer = (() => {
         </div>
         <div class="tp-mode-strip">
           <div class="tp-breadcrumb">
-            <button class="btn-ghost btn-xs" type="button" data-tp-back>← Thư viện Cloud</button>
+            <button class="btn-ghost btn-xs" type="button" data-tp-back>← ${external ? 'Danh sách Telegram' : 'Thư viện Cloud'}</button>
             <span id="tpSourcePill" class="tp-source-badge">${sourceText}</span>
             <span class="tp-crumb-title" title="${escapeHtml(currentItem.title)}">${escapeHtml(currentItem.title)}</span>
           </div>
@@ -2172,7 +2182,7 @@ const TheaterPlayer = (() => {
               <div id="tpSignOverlay" class="tp-sign-overlay" aria-hidden="true"></div>
               <div id="tpLoadingOverlay" class="tp-loading${isStagedPaused ? ' hidden' : ''}" role="status" aria-live="polite">
                 <div class="tp-loading-spinner" aria-hidden="true"></div>
-                <span id="tpLoadingText">${currentItem.localPath ? 'Đang nạp video…' : 'Đang kết nối Google Drive…'}</span>
+                <span id="tpLoadingText">${loadingLabel}</span>
                 <button id="tpRetry" type="button" class="hidden">↻ Thử tải lại</button>
               </div>
               <div class="tp-mini-stage-actions">
@@ -2403,6 +2413,8 @@ const TheaterPlayer = (() => {
         v.onplaying = () => { finishLoading(); recoverLoading(); };
         v.ontimeupdate = recoverLoading;
         v.onerror = () => {
+          // The host's overlay explains a Telegram failure.
+          if (currentItem?.streamUrl) { failed = true; setLoading(false); return; }
           if (!corsFallbackTried) {
             corsFallbackTried = true;
             corsResume = { time: Number(v.currentTime) || lastTime || resumePos || 0, paused: isStagedPaused };
@@ -2928,9 +2940,11 @@ const TheaterPlayer = (() => {
       }
       if (e.target.closest('#tpMiniPlay')) { togglePlayback(container.querySelector('#tpVideo')); return; }
       if (e.target.closest('[data-tp-back]')) {
+        const external = Boolean(currentItem?.streamUrl);
         teardownMedia();
         persistProgress(true);
-        if (onBackToGallery) onBackToGallery();
+        if (external) onExternalBack?.();
+        else if (onBackToGallery) onBackToGallery();
         return;
       }
       if (e.target.closest('#tpResumePlayBtn')) {
@@ -3349,6 +3363,11 @@ const TheaterPlayer = (() => {
         subLoading = false;
         return;
       }
+      if (currentItem.streamUrl) {
+        subLoading = false;
+        externalCleanup = onExternalMounted?.(container, currentItem) || null;
+        return;
+      }
 
       const base = getServerBase();
       try {
@@ -3444,6 +3463,18 @@ const TheaterPlayer = (() => {
       }
     };
 
+    /** Stops an external source and empties the player. */
+    const closeExternal = () => {
+      if (!currentItem?.streamUrl) return;
+      teardownMedia();
+      const v = container.querySelector('#tpVideo');
+      v?.pause?.();
+      v?.removeAttribute?.('src');
+      v?.load?.();
+      currentItem = null;
+      container.innerHTML = '';
+    };
+
     const destroy = () => {
       clearTimeout(videoClickTimer);
       clearTimeout(cueSearchTimer);
@@ -3457,6 +3488,7 @@ const TheaterPlayer = (() => {
       ensureDefaultVideo,
       syncLibraryContext,
       pausePlayback,
+      closeExternal,
       render: mountPlayerShell,
       destroy,
       getCurrentItem: () => currentItem,

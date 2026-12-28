@@ -475,6 +475,60 @@ pub fn backend(_data_dir: &Path) -> Backend {
     })
 }
 
+/// Keychain or nothing, for secrets that must never land in a file or in RAM
+/// only: the Telegram app keys (`telegram/app`) and session (`telegram/session`).
+/// Unlike [`get`]/[`set`]/[`delete`] these never read an env var, never fall
+/// back to the file vault or the session map, and never report success when
+/// the keychain failed. Errors are fixed codes, so no key or phone number can
+/// travel in a message.
+pub mod keychain_only {
+    use super::{with_active, StoreDelete, StoreRead, StoreWrite};
+
+    pub const UNAVAILABLE: &str = "keychain_unavailable";
+    pub const READ_FAILED: &str = "keychain_read_failed";
+    pub const WRITE_FAILED: &str = "keychain_write_failed";
+    pub const DELETE_FAILED: &str = "keychain_delete_failed";
+
+    pub fn get(id: &str) -> Result<Option<String>, &'static str> {
+        with_active(|_cache, backend| {
+            if !backend.is_available() {
+                return Err(UNAVAILABLE);
+            }
+            match backend.get_password(id) {
+                StoreRead::Found(v) => Ok(Some(v)),
+                StoreRead::NotFound => Ok(None),
+                StoreRead::Error => Err(READ_FAILED),
+            }
+        })
+    }
+
+    pub fn set(id: &str, value: &str) -> Result<(), &'static str> {
+        with_active(|_cache, backend| {
+            if !backend.is_available() {
+                return Err(UNAVAILABLE);
+            }
+            match backend.set_password(id, value) {
+                StoreWrite::Ok => Ok(()),
+                StoreWrite::Error => Err(WRITE_FAILED),
+            }
+        })
+    }
+
+    /// Reports the failure instead of swallowing it, so logging out can tell
+    /// the Owner the session is still on this machine.
+    pub fn delete(id: &str) -> Result<(), &'static str> {
+        with_active(|_cache, backend| {
+            if !backend.is_available() {
+                return Err(UNAVAILABLE);
+            }
+            match backend.delete_credential(id) {
+                StoreDelete::Deleted => Ok(()),
+                StoreDelete::Error => Err(DELETE_FAILED),
+            }
+        })
+    }
+}
+
 // --- keyring ---------------------------------------------------------------
 
 fn keyring_service() -> String {
@@ -800,6 +854,10 @@ pub(crate) mod test_support {
 
         pub(crate) fn set_on_read(&self, hook: Arc<dyn Fn() + Send + Sync>) {
             *self.on_read.lock().unwrap() = Some(hook);
+        }
+
+        pub(crate) fn set_available(&self, available: bool) {
+            self.available.store(available, Ordering::SeqCst);
         }
 
         pub(crate) fn inject_read_errors(&self, count: usize) {
@@ -1171,6 +1229,90 @@ mod cache_tests {
             assert_eq!(get(&d, "ai/gemini"), None);
             assert!(!fake.contains("ai/gemini"));
             let _ = fs::remove_dir_all(&d);
+        }
+    }
+}
+
+#[cfg(test)]
+mod keychain_only_tests {
+    use super::*;
+
+    const APP: &str = "telegram/app";
+    const SESSION: &str = "telegram/session";
+
+    #[test]
+    fn round_trips_through_the_keychain_only() {
+        let fake = Arc::new(test_support::FakeKeyring::new());
+        let _guard = test_support::install_fake_backend(fake.clone());
+
+        assert_eq!(keychain_only::get(SESSION), Ok(None));
+        keychain_only::set(SESSION, "session-bytes").unwrap();
+        assert_eq!(keychain_only::get(SESSION), Ok(Some("session-bytes".into())));
+        keychain_only::delete(SESSION).unwrap();
+        assert_eq!(keychain_only::get(SESSION), Ok(None));
+    }
+
+    #[test]
+    fn a_broken_keychain_never_falls_back_to_a_file_vault() {
+        let dir = std::env::temp_dir().join(format!("ytcs-keychain-only-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = Arc::new(test_support::FakeKeyring::new());
+        fake.set_available(false);
+        let _guard = test_support::install_fake_backend(fake.clone());
+
+        assert_eq!(keychain_only::set(APP, "api-hash"), Err(keychain_only::UNAVAILABLE));
+        assert_eq!(keychain_only::get(APP), Err(keychain_only::UNAVAILABLE));
+        assert_eq!(keychain_only::delete(APP), Err(keychain_only::UNAVAILABLE));
+        assert!(!vault_path(&dir).exists(), "no vault file may be created");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_and_write_failures_are_reported_not_swallowed() {
+        let fake = Arc::new(test_support::FakeKeyring::new());
+        let _guard = test_support::install_fake_backend(fake.clone());
+
+        fake.inject_read_errors(1);
+        assert_eq!(keychain_only::get(APP), Err(keychain_only::READ_FAILED));
+        fake.inject_write_errors(1);
+        assert_eq!(keychain_only::set(APP, "x"), Err(keychain_only::WRITE_FAILED));
+    }
+
+    #[test]
+    fn a_failed_logout_delete_is_reported() {
+        let fake = Arc::new(test_support::FakeKeyring::new());
+        fake.seed(SESSION, "session-bytes");
+        let _guard = test_support::install_fake_backend(fake.clone());
+
+        fake.inject_delete_errors(1);
+        assert_eq!(keychain_only::delete(SESSION), Err(keychain_only::DELETE_FAILED));
+        // Second attempt succeeds, so the UI can offer a retry.
+        assert_eq!(keychain_only::delete(SESSION), Ok(()));
+        assert_eq!(keychain_only::get(SESSION), Ok(None));
+    }
+
+    #[test]
+    fn env_vars_cannot_substitute_for_the_keychain() {
+        let fake = Arc::new(test_support::FakeKeyring::new());
+        let _guard = test_support::install_fake_backend(fake.clone());
+        let var = env_var_for(APP);
+        // SAFETY: single-threaded test, variable removed right after the check.
+        unsafe { std::env::set_var(&var, "from-env") };
+        let got = keychain_only::get(APP);
+        unsafe { std::env::remove_var(&var) };
+        assert_eq!(got, Ok(None), "the strict path must ignore the environment");
+    }
+
+    #[test]
+    fn error_codes_leak_nothing() {
+        for code in [
+            keychain_only::UNAVAILABLE,
+            keychain_only::READ_FAILED,
+            keychain_only::WRITE_FAILED,
+            keychain_only::DELETE_FAILED,
+        ] {
+            assert!(code.starts_with("keychain_"));
+            assert!(code.is_ascii() && !code.contains(' '));
         }
     }
 }

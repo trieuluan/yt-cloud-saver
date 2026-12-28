@@ -1,0 +1,630 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const TelegramView = require('./telegram-view.js');
+const TheaterPlayer = require('./theater-player.js');
+
+const tick = () => new Promise((r) => setImmediate(r));
+
+function harness(handlers) {
+  const calls = [];
+  const played = [];
+  let interval = null;
+  const countdownNode = { textContent: '' };
+  const container = { innerHTML: '', dataset: {}, querySelectorAll: (q) => (q === '[data-countdown]' ? [countdownNode] : []), querySelector: () => null, addEventListener() {} };
+  const invoke = async (cmd, args) => {
+    calls.push([cmd, args]);
+    const h = handlers[cmd];
+    const out = typeof h === 'function' ? await h(args) : h;
+    if (out instanceof Error) throw out.message;
+    return out;
+  };
+  const timers = { setInterval: (fn) => { interval = fn; return 1; }, setTimeout: (fn) => { fn(); return 0; }, clearInterval: () => { interval = null; }, performance: { now: () => 1000 } };
+  const ctrl = TelegramView.createController({ container, invoke, openPlayer: (s) => played.push(s), timers });
+  return { ctrl, container, calls, played, countdownNode, second: async () => { interval?.(); await tick(); await tick(); } };
+}
+
+const video = (id, extra = {}) => ({ messageId: id, fileName: `E${id}.mp4`, caption: '', groupedId: null, size: 1.42 * 1073741824, duration: 2712, date: 1765548240, kind: 'MP4', ...extra });
+const listing = {
+  telegram_status: { enabled: true, hasKeys: true, hasSession: true },
+  telegram_connect: true,
+  telegram_chats: { chats: [{ id: -1001, name: 'Hội Quán · 动画', kind: 'forum' }], more: false },
+  telegram_topics: [{ id: 5, title: 'Tam Thể · 三体', date: 1765548240 }],
+};
+
+test('login walks keys, phone, wrong code, right code, password', async () => {
+  let codes = 0;
+  const h = harness({
+    telegram_status: { enabled: true, hasKeys: false, hasSession: false },
+    telegram_connect: false,
+    telegram_request_code: null,
+    telegram_submit_code: () => (++codes === 1 ? new Error('telegram_bad_code') : 'password'),
+    telegram_submit_password: 'done',
+    telegram_chats: { chats: [], more: false },
+  });
+  await h.ctrl.open();
+  assert.equal(h.ctrl.state().view, 'keys');
+  await h.ctrl.act('keys', { apiId: '1', apiHash: 'x' });
+  assert.equal(h.ctrl.state().view, 'phone');
+  await h.ctrl.act('phone', { dial: '+84', number: '000 000 0000' });
+  assert.equal(h.ctrl.state().view, 'code');
+  assert.match(h.container.innerHTML, /\+84 ••• ••• 0000/);
+  await h.ctrl.act('code', { code: '1 1 1 1 1' });
+  assert.equal(h.ctrl.state().view, 'code');
+  assert.match(h.container.innerHTML, /Mã không đúng/);
+  await h.ctrl.act('code', { code: '22222' });
+  assert.equal(h.ctrl.state().view, 'password');
+  await h.ctrl.act('password', { password: 'p' });
+  assert.equal(h.ctrl.state().view, 'list');
+});
+
+test('keychain failure has its own screen', async () => {
+  const h = harness({ telegram_status: new Error('keychain_unavailable') });
+  await h.ctrl.open();
+  assert.match(h.container.innerHTML, /Không mở được keychain/);
+});
+
+test('flood counts down, blocks buttons, then retries once', async () => {
+  let asked = 0;
+  const h = harness({ ...listing, telegram_chats: () => (++asked === 1 ? new Error('telegram_flood') : listing.telegram_chats), telegram_wait: { waitSecs: 2 } });
+  await h.ctrl.open();
+  assert.match(h.container.innerHTML, /00:02/);
+  assert.match(h.container.innerHTML, /data-act="reload" disabled/);
+  await h.second();
+  assert.equal(h.countdownNode.textContent, '00:01');
+  assert.equal(asked, 1, 'nothing is sent while waiting');
+  await h.second();
+  assert.equal(asked, 2);
+  assert.match(h.container.innerHTML, /Tam Thể/);
+});
+
+test('a flood wait on videos never claims the topic is empty', async () => {
+  const h = harness({ ...listing, telegram_videos: new Error('telegram_flood'), telegram_wait: { waitSecs: 5 } });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: String(listing.telegram_topics[0].id) });
+  assert.doesNotMatch(h.container.innerHTML, /không có video/);
+  assert.match(h.container.innerHTML, /Chưa tải được danh sách video/);
+});
+
+test('hostile and Chinese names are escaped; empty topic says so', async () => {
+  const evil = '<img src=x onerror=alert(1)> 三体';
+  let empty = false;
+  const h = harness({
+    ...listing,
+    telegram_chats: { chats: [{ id: -1001, name: evil }], more: false },
+    telegram_topics: [{ id: 5, title: evil, date: null }],
+    telegram_videos: () => ({ videos: empty ? [] : [video(1, { fileName: evil, caption: evil, kind: 'MKV' })], nextOffset: null, total: 1 }),
+  });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '5' });
+  assert.doesNotMatch(h.container.innerHTML, /<img/);
+  assert.match(h.container.innerHTML, /&lt;img src=x onerror=alert\(1\)&gt; 三体/);
+  assert.match(h.container.innerHTML, /Có thể không phát được/);
+  empty = true;
+  await h.ctrl.act('topic', { id: '5' });
+  assert.match(h.container.innerHTML, /Chủ đề này không có video/);
+});
+
+test('loading more appends without repeats and shows loaded / total', async () => {
+  const h = harness({
+    ...listing,
+    telegram_videos: ({ offsetId }) => (offsetId
+      ? { videos: [video(2), video(1)], nextOffset: null, total: 4 }
+      : { videos: [video(3), video(2)], nextOffset: 2, total: 4 }),
+  });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '5' });
+  assert.match(h.container.innerHTML, />2 đã tải</);
+  await h.ctrl.act('more');
+  assert.deepEqual(h.ctrl.state().videos.map((v) => v.messageId), [3, 2, 1]);
+  assert.match(h.container.innerHTML, />3</);
+  await h.ctrl.act('more');
+  assert.equal(h.calls.filter(([c]) => c === 'telegram_videos').length, 2, 'no request once exhausted');
+});
+
+test('play passes only ids to the backend and hands the URL to the player', async () => {
+  const h = harness({
+    ...listing,
+    telegram_videos: { videos: [video(9)], nextOffset: null, total: 1 },
+    telegram_open: { streamUrl: 'http://127.0.0.1:1/telegram/stream/t', kind: 'MP4' },
+  });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '5' });
+  await h.ctrl.act('play', { id: '9' });
+  assert.deepEqual(h.calls.at(-1), ['telegram_open', { chatId: -1001, messageId: 9 }]);
+  assert.equal(h.played[0].topicName, 'Tam Thể · 三体');
+  assert.equal(h.played[0].clickedAt, 1000);
+});
+
+test('logout offline says to revoke the device; switching off forgets the screen', async () => {
+  const h = harness({ ...listing, telegram_logout: false });
+  await h.ctrl.open();
+  await h.ctrl.act('logout', { forgetKeys: false });
+  assert.equal(h.ctrl.state().view, 'phone');
+  assert.match(h.container.innerHTML, /Cài đặt › Thiết bị/);
+  h.ctrl.reset();
+  assert.equal(h.container.innerHTML, '');
+});
+
+test('a revoked session returns to login', async () => {
+  const h = harness({ ...listing, telegram_videos: new Error('telegram_session') });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '5' });
+  assert.equal(h.ctrl.state().view, 'phone');
+  assert.match(h.container.innerHTML, /không còn hiệu lực/);
+});
+
+test('meter measures start, seek and real stops only', () => {
+  let t = 100;
+  const meter = TelegramView.createMeter(100, () => t);
+  meter.waiting();
+  t = 1900; meter.playing();
+  meter.seeking(); meter.waiting(); t = 4200; meter.seeked(); meter.playing();
+  meter.waiting(); meter.waiting(); meter.playing();
+  assert.deepEqual(meter.values, { startMs: 1800, seekMs: 2300, stalls: 1 });
+});
+
+test('failure overlay follows the backend reason before the container', () => {
+  const f = TelegramView.failureKind;
+  assert.equal(f({ waitSecs: 9 }, 4, 'MP4'), 'waiting');
+  assert.equal(f({ waitSecs: 0, playError: 'telegram_session' }, 2, 'MP4'), 'expired');
+  assert.equal(f({ waitSecs: 0, playError: 'telegram_network' }, 4, 'MKV'), 'retry');
+  assert.equal(f({ waitSecs: 0, playError: null }, 4, 'MKV'), 'unsupported');
+  assert.equal(f({ waitSecs: 0, playError: null }, 2, 'MP4'), 'retry');
+});
+
+test('player: a Telegram source never touches the Drive library API', async () => {
+  const saved = { document: global.document, fetch: global.fetch, cancelAnimationFrame: global.cancelAnimationFrame, requestAnimationFrame: global.requestAnimationFrame };
+  const fetched = [];
+  const invoked = [];
+  const video = { play: async () => {}, pause() {}, load() {}, removeAttribute() {}, addEventListener() {}, currentTime: 30, duration: 100, paused: false };
+  const node = () => ({ classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, style: {}, addEventListener() {}, setAttribute() {}, contains: () => false, querySelector: () => null, querySelectorAll: () => [], appendChild() {}, insertBefore() {}, append() {}, focus() {}, remove() {} });
+  const nodes = {};
+  const container = { ...node(), innerHTML: '', querySelector: (q) => (q === '#tpVideo' ? video : (nodes[q] ||= node())) };
+  global.document = { addEventListener() {}, removeEventListener() {}, createElement: node, activeElement: null };
+  global.fetch = async (url) => { fetched.push(url); return { ok: false }; };
+  global.cancelAnimationFrame = () => {};
+  global.requestAnimationFrame = () => 0;
+  let mounted = 0;
+  let cleaned = 0;
+  try {
+    const player = TheaterPlayer.createController({
+      container,
+      invokeCmd: async (cmd) => { invoked.push(cmd); return {}; },
+      onExternalMounted: () => { mounted += 1; return () => { cleaned += 1; }; },
+    });
+    await player.openVideo({ videoId: 'telegram-9', title: '<b>x</b>', streamUrl: 'http://127.0.0.1:1/telegram/stream/t' });
+    assert.match(container.innerHTML, /telegram\/stream\/t/);
+    assert.match(container.innerHTML, /Danh sách Telegram/);
+    assert.doesNotMatch(container.innerHTML, /\/thumb\/|Google Drive|<b>x<\/b>/);
+    player.pausePlayback();
+    player.closeExternal();
+    assert.deepEqual(fetched, []);
+    assert.deepEqual(invoked.filter((c) => c === 'save_playback_progress'), []);
+    assert.equal(mounted, 1);
+    assert.equal(cleaned, 1);
+    assert.equal(player.getCurrentItem(), null);
+    player.destroy();
+    // Let the player's deferred focus handlers run while the fake document exists.
+    await new Promise((r) => setTimeout(r, 300));
+  } finally {
+    Object.assign(global, saved);
+  }
+});
+
+test('app wiring: off hides the menu, leaving the player ends the video, no copy-link button', () => {
+  const app = fs.readFileSync(`${__dirname}/app.js`, 'utf8');
+  const html = fs.readFileSync(`${__dirname}/index.html`, 'utf8');
+  assert.match(html, /id="navTelegram" class="nav-btn hidden"/);
+  assert.match(html, /API chính thức của Telegram/);
+  assert.match(app, /onTelegramVideo && tab !== 'player'[\s\S]{0,120}closeExternal\(\)[\s\S]{0,80}telegram_close/);
+  assert.doesNotMatch(html + fs.readFileSync(`${__dirname}/telegram-view.js`, 'utf8'), /Chép liên kết/);
+});
+
+const { describe, seasonOf, norm, highlight } = TelegramView;
+const titles = (videos, complete = true) => describe(videos, complete).map((r) => r.title);
+
+test('search ignores case and accents, đ is d, Chinese matches inside', () => {
+  assert.ok(norm('Đấu Phá Thương Khung').includes(norm('dau pha')));
+  assert.ok(norm('Võ Phu 贴地武夫').includes(norm('地武')));
+  assert.ok(norm('MỄ LẠC'.normalize('NFD')).includes(norm('me lac')));
+  assert.equal(highlight('Góc Mễ Lạc', 'me lac'), 'Góc <mark>Mễ Lạc</mark>');
+  assert.equal(highlight('<b>', 'b'), '&lt;<mark>b</mark>&gt;');
+});
+
+test('a season only when the caption says so', () => {
+  for (const [text, n] of [['Mùa 47', 47], ['MÙA 5 tập 2', 5], ['Phim X - Season 3', 3], ['第6季', 6], ['年番第十二季', 12], ['Mùa 47\nXem Mùa 47', 47]]) assert.equal(seasonOf(text), n, text);
+  for (const text of ['', 'vosi5bq.6', 'mua 2 tặng 1', 'Mùa xuân 2024', 'Mùa 2024', 'Mùa 1-3', 'Season 1 & 2', 'Mùa 5.5', 'Mùa 1, xem tiếp Mùa 2', 'Mùa47x', '第季']) assert.equal(seasonOf(text), 0, text);
+});
+
+test('titles: caption, then file name, then the message id', () => {
+  assert.deepEqual(titles([video(3, { caption: 'Dòng một\nDòng hai' }), video(2), video(1, { fileName: null })]), ['Dòng một\nDòng hai', 'E2.mp4', 'Video 1']);
+  assert.equal(describe([video(3, { caption: 'x' })], true)[0].file, 'E3.mp4');
+});
+
+test('equal captions get part numbers that paging does not renumber', () => {
+  const same = (id, extra) => video(id, { caption: 'Mùa 47\nVietsub', ...extra });
+  assert.deepEqual(titles([same(12), same(11), video(5)]), ['Mùa 47 · Phần 1\nVietsub', 'Mùa 47 · Phần 2\nVietsub', 'E5.mp4']);
+  // The group reaches the end of what is loaded: no number yet.
+  assert.deepEqual(titles([same(12), same(11)], false), ['Mùa 47\nVietsub', 'Mùa 47\nVietsub']);
+  // Numbers in the file names say the order outright, whatever was posted first.
+  assert.deepEqual(titles([same(12, { fileName: 'a.1.mp4' }), same(11, { fileName: 'a.2.mp4' })], false), ['Mùa 47 · Phần 1\nVietsub', 'Mùa 47 · Phần 2\nVietsub']);
+  assert.match(titles([video(2, { caption: 'd'.repeat(80) }), video(1, { caption: 'd'.repeat(80) })])[0], /^Phần 1 · d/);
+});
+
+test('one captioned album member names the others, also across two pages', async () => {
+  const page1 = [video(30), video(22, { groupedId: '9' })];
+  const page2 = [video(21, { groupedId: '9' }), video(20, { groupedId: '9', caption: 'Mùa 3' })];
+  const h = harness({
+    ...listing,
+    telegram_videos: ({ offsetId }) => (offsetId ? { videos: page2, nextOffset: 20, total: 9 } : { videos: page1, nextOffset: 22, total: 9 }),
+  });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '5' });
+  assert.equal(h.calls.filter(([c]) => c === 'telegram_videos').length, 2, 'the cut album pulls one more page');
+  const rows = describe(h.ctrl.state().videos, false);
+  assert.deepEqual(rows.filter((r) => r.video.groupedId).map((r) => r.caption), ['Mùa 3', 'Mùa 3', 'Mùa 3']);
+  assert.match(h.container.innerHTML, /Mùa 3 · 3 video đã tải/);
+  assert.match(h.container.innerHTML, /Không ghi mùa · 1 video đã tải/);
+  // Two different captions in one album: nobody else borrows either.
+  assert.deepEqual(titles([video(3, { groupedId: '1', caption: 'a' }), video(2, { groupedId: '1', caption: 'b' }), video(1, { groupedId: '1' })]), ['a', 'b', 'E1.mp4']);
+});
+
+test('no season anywhere means no group headers', async () => {
+  const h = harness({ ...listing, telegram_videos: { videos: [video(1)], nextOffset: null, total: 1 } });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '5' });
+  assert.doesNotMatch(h.container.innerHTML, /tg-sec/);
+});
+
+const topic = (id, title, preview = {}) => ({ id, title, date: 1765548240, preview: { sender: '', text: '', video: false, service: false, ...preview } });
+const group = {
+  ...listing,
+  telegram_topics: [topic(1, 'General'), topic(5, 'Tam Thể · 三体', { video: true }), topic(7, 'Đấu Phá', { sender: 'Út', text: 'hay quá' }), topic(8, 'Nhóm Chat')],
+};
+const statuses = (h) => Object.fromEntries(h.ctrl.state().topics.map((t) => [t.id, h.ctrl.state().status[t.id] || (t.preview.video ? 'has' : 'unknown')]));
+
+test('labels: nothing is "no video" after a failed or unfinished search', async () => {
+  let answer = new Error('telegram_network');
+  const h = harness({ ...group, telegram_videos: () => answer });
+  await h.ctrl.open();
+  assert.match(h.container.innerHTML, /Có video 1.*Không có video 0.*Chưa kiểm 3/s);
+  await h.ctrl.act('topic', { id: '7' });
+  assert.equal(statuses(h)[7], 'unknown');
+  assert.doesNotMatch(h.container.innerHTML, /Chủ đề này không có video/);
+  answer = { videos: [], nextOffset: 40, total: 500 };
+  await h.ctrl.act('topic', { id: '7' });
+  assert.equal(statuses(h)[7], 'unknown');
+  assert.match(h.container.innerHTML, /Chưa thấy video trong phần đã tải/);
+  answer = { videos: [], nextOffset: null, total: 0 };
+  await h.ctrl.act('topic', { id: '7' });
+  assert.equal(statuses(h)[7], 'none');
+  assert.match(h.container.innerHTML, /Chủ đề này không có video/);
+});
+
+test('a channel without topics has its own empty state', async () => {
+  const h = harness({ ...listing, telegram_chats: { chats: [{ id: -1001, name: 'Kênh', kind: 'channel' }], more: false }, telegram_topics: [], telegram_videos: { videos: [], nextOffset: null, total: 0 } });
+  await h.ctrl.open();
+  assert.match(h.container.innerHTML, /Kênh này không dùng chủ đề/);
+  await h.ctrl.act('topic', { id: '0' });
+  assert.match(h.container.innerHTML, /Kênh này không có video/);
+});
+
+test('searching topics is local, moves with the arrows and Esc clears', async () => {
+  const h = harness(group);
+  await h.ctrl.open();
+  const before = h.calls.length;
+  await h.ctrl.act('topicQuery', { value: 'dau' });
+  assert.match(h.container.innerHTML, /<mark>Đấu<\/mark> Phá/);
+  assert.doesNotMatch(h.container.innerHTML, />General</);
+  await h.ctrl.act('topicQuery', { value: 'zzz' });
+  assert.match(h.container.innerHTML, /Không có chủ đề nào khớp/);
+  await h.ctrl.act('clearTopic');
+  assert.match(h.container.innerHTML, />General</);
+  await h.ctrl.act('pick');
+  await h.ctrl.act('groupQuery', { value: 'hoi quan' });
+  assert.match(h.container.innerHTML, /<mark>Hội Quán<\/mark>/);
+  assert.equal(h.calls.length, before, 'typing never calls Telegram');
+});
+
+const scanner = (pages, extra = {}) => harness({
+  ...group,
+  telegram_scan: ({ filter, offsetId }) => {
+    const out = pages[`${filter}:${offsetId}`];
+    return typeof out === 'function' ? out() : out;
+  },
+  ...extra,
+});
+const page = (topics, next, total = 0, unknown = 0) => ({ topics, unknown, total, next });
+const scanCalls = (h) => h.calls.filter(([c]) => c === 'telegram_scan').length;
+
+test('scan: counts first, then runs, then says which topics have none', async () => {
+  const h = scanner({ '0:0': page([1], 900, 150), '1:0': page([], null, 0), '2:0': page([], null, 0), '0:900': page([7], 800), '0:800': page([], null) });
+  await h.ctrl.open();
+  await h.ctrl.act('scan');
+  assert.equal(scanCalls(h), 3, 'stops to report the count over 3 filters');
+  assert.match(h.container.innerHTML, /Cần thêm khoảng 2 lượt/);
+  assert.equal(statuses(h)[8], 'unknown');
+  await h.ctrl.act('scanRun');
+  assert.deepEqual(statuses(h), { 1: 'has', 5: 'has', 7: 'has', 8: 'none' });
+});
+
+test('scan: a video with no topic keeps every other topic unchecked', async () => {
+  for (const bad of [page([7], null, 2, 1), page([7, 999], null, 2)]) {
+    const h = scanner({ '0:0': bad, '1:0': page([], null), '2:0': page([], null) });
+    await h.ctrl.open();
+    await h.ctrl.act('scan');
+    assert.deepEqual(statuses(h), { 1: 'unknown', 5: 'has', 7: 'has', 8: 'unknown' });
+    assert.match(h.container.innerHTML, /1 video không rõ chủ đề/);
+  }
+});
+
+test('scan: flood wait pauses, concludes nothing, and resumes where it stopped', async () => {
+  let flooded = true;
+  const h = scanner({
+    '0:0': page([1], 900, 150), '1:0': page([], null), '2:0': page([], null),
+    '0:900': () => (flooded ? new Error('telegram_flood') : page([], null)),
+  }, { telegram_wait: { waitSecs: 1 } });
+  await h.ctrl.open();
+  await h.ctrl.act('scan');
+  await h.ctrl.act('scanRun');
+  assert.match(h.container.innerHTML, /Đã tạm dừng, chưa kết luận|Đã tạm dừng/);
+  assert.equal(statuses(h)[8], 'unknown');
+  await h.ctrl.act('scanRun');
+  assert.equal(scanCalls(h), 4, 'nothing is sent while waiting');
+  flooded = false;
+  await h.second();
+  await h.ctrl.act('scanRun');
+  assert.equal(statuses(h)[8], 'none');
+});
+
+test('scan: stopping or changing group drops the late answer', async () => {
+  for (const leave of [(h) => h.ctrl.act('scanStop'), (h) => h.ctrl.act('chat', { id: '-2' }), (h) => h.ctrl.reset()]) {
+    let release;
+    const h = scanner({ '0:0': () => new Promise((r) => { release = r; }) });
+    await h.ctrl.open();
+    const running = h.ctrl.act('scan');
+    await leave(h);
+    release(page([8], null));
+    await running;
+    assert.equal(scanCalls(h), 1);
+    assert.equal(h.ctrl.state().scan, null);
+    assert.equal(h.ctrl.state().status[8], undefined);
+  }
+});
+
+test('older conversations are appended and the open group stays', async () => {
+  let fail = false;
+  const h = harness({
+    ...group,
+    telegram_chats: (args) => {
+      if (fail) return new Error('telegram_network');
+      return args?.older
+        ? { chats: [{ id: -1001, name: 'trùng' }, { id: -2, name: 'Nhóm cũ' }], more: false }
+        : { chats: [{ id: -1001, name: 'Mới', kind: 'forum' }], more: true };
+    },
+  });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '5' }).catch(() => {});
+  const topics = h.ctrl.state().topics;
+  fail = true;
+  await h.ctrl.act('older');
+  assert.equal(h.ctrl.state().chats.length, 1);
+  assert.equal(h.ctrl.state().moreChats, true);
+  fail = false;
+  await h.ctrl.act('older');
+  assert.deepEqual(h.ctrl.state().chats.map((c) => c.name), ['Mới', 'Nhóm cũ']);
+  assert.equal(h.ctrl.state().chatId, -1001);
+  assert.equal(h.ctrl.state().topics, topics);
+});
+
+test('scan can be started again while a topic is open, and keeps the videos', async () => {
+  const h = scanner({ '0:0': page([1], 900, 150), '1:0': page([], null), '2:0': page([], null) }, { telegram_videos: { videos: [video(9)], nextOffset: null, total: 1 } });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '5' });
+  assert.match(h.container.innerHTML, /data-act="scan"[^>]*>Kiểm tra cả nhóm/);
+  await h.ctrl.act('scan');
+  assert.equal(scanCalls(h), 3);
+  assert.match(h.container.innerHTML, /data-act="scanRun"/);
+  assert.deepEqual(h.ctrl.state().videos.map((v) => v.messageId), [9]);
+  assert.match(h.container.innerHTML, /data-act="play"/);
+  await h.ctrl.act('scanStop');
+  assert.match(h.container.innerHTML, /Kiểm tra cả nhóm/, 'after Cancel it is offered again');
+  await h.ctrl.act('scan');
+  await h.ctrl.act('scanStop');
+  // A finished scan, or nothing left unchecked, hides it.
+  const done = scanner({ '0:0': page([1, 7, 8], null, 3), '1:0': page([], null) }, { telegram_videos: { videos: [video(9)], nextOffset: null, total: 1 } });
+  await done.ctrl.open();
+  await done.ctrl.act('topic', { id: '5' });
+  await done.ctrl.act('scan');
+  await done.ctrl.act('scanStop');
+  assert.doesNotMatch(done.container.innerHTML, /Kiểm tra cả nhóm/);
+});
+
+test('the badge icon has a size of its own', () => {
+  const css = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
+  assert.match(css, /\.tg-badge svg \{ width: 12px; height: 12px; \}/);
+});
+
+test('v3: S1/S01 season parsing, linked video dedupe, and opening right sourceChatId', async () => {
+  assert.equal(TelegramView.seasonOf('S1 https://t.me/c/4307086989/1/791'), 1);
+  assert.equal(TelegramView.seasonOf('S02 - Tập 3'), 2);
+  const rows = TelegramView.describe([
+    { ...video(791, { sourceChatId: -1009, sourceType: 'linked', linkCaption: 'S1 https://t.me/c/4307086989/1/791', caption: 'Tập 1' }) },
+    { ...video(791, { sourceChatId: -1009, sourceType: 'linked', linkCaption: 'S1 https://t.me/c/4307086989/1/791', caption: 'Tập 1' }) },
+    { ...video(791, { sourceChatId: -1001, sourceType: 'direct', caption: 'Bản gốc' }) },
+  ], true);
+  assert.equal(rows.length, 2, 'dedupes same (sourceChatId, messageId) while keeping same messageId across chats');
+  assert.equal(rows[0].season, 1);
+
+  const h = harness({
+    ...group,
+    telegram_videos: {
+      videos: [{ ...video(791), sourceChatId: -1009, sourceType: 'linked', sourceUrl: 't.me/c/4307086989/1/791', linkCaption: 'S1 https://t.me/c/4307086989/1/791' }],
+      nextOffset: null,
+      total: 1,
+    },
+  });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '5' });
+  await h.ctrl.act('play', { id: '791', chatId: '-1009' });
+  const openCall = h.calls.find(([c]) => c === 'telegram_open');
+  assert.deepEqual(openCall[1], { chatId: -1009, messageId: 791 });
+  assert.equal(h.played[0].sourceType, 'linked');
+  assert.equal(h.played[0].sourceUrl, 't.me/c/4307086989/1/791');
+});
+
+test('v3: two tabs Video/Tin nhắn, 40-msg paging, and link error states', async () => {
+  const h = harness({
+    ...group,
+    telegram_videos: { videos: [], nextOffset: null, total: 0 },
+    telegram_messages: ({ offsetId }) => offsetId
+      ? { messages: [{ messageId: 10, sender: 'Út', text: 'Tin cũ hơn', date: 1700000000, service: false, video: null, links: [] }], nextOffset: null, total: 2 }
+      : {
+          messages: [{
+            messageId: 20, sender: 'Bot', text: 'S1 https://t.me/c/1/2/3', date: 1700000100, service: false, video: null,
+            links: [
+              { url: 't.me/c/1/2/3', status: 'not_joined', detail: 'Nhóm bạn chưa tham gia — app không tự vào nhóm', videos: [] },
+              { url: 't.me/c/1/2/4', status: 'text_only', detail: 'Tin đích chỉ có chữ, không chứa video đính kèm', videos: [] },
+            ],
+          }],
+          nextOffset: 20,
+          total: 2,
+        },
+  });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '5' });
+  await h.ctrl.act('tab', { id: 'messages' });
+  assert.match(h.container.innerHTML, /Nhóm bạn chưa tham gia/);
+  assert.match(h.container.innerHTML, /Tin đích chỉ có chữ/);
+  assert.match(h.container.innerHTML, /Chế độ chỉ đọc/);
+  await h.ctrl.act('moreMsgs');
+  assert.match(h.container.innerHTML, /Tin cũ hơn/);
+});
+
+test('v3: scan filter 2 marks topics with links as link_unknown and scans 2 URL pages when video/file are empty', async () => {
+  const h = scanner({
+    '0:0': page([1], null, 1),
+    '1:0': page([], null, 0),
+    '2:0': { topics: [], linkTopics: [], unknown: 0, total: 150, next: 500 },
+    '2:500': { topics: [], linkTopics: [8], unknown: 0, total: 150, next: null },
+  });
+  await h.ctrl.open();
+  await h.ctrl.act('scan');
+  assert.match(h.container.innerHTML, /Cần thêm khoảng 2 lượt/);
+  await h.ctrl.act('scanRun');
+  assert.equal(statuses(h)[8], 'link_unknown');
+  assert.match(h.container.innerHTML, /Chưa kiểm \(có link\)/);
+});
+
+test('v3: S1 link on URL message #41 loads on second URL page and dedupes by documentId', async () => {
+  const h = harness({
+    ...group,
+    telegram_videos: ({ urlCursor, skipVideos }) => {
+      if (!urlCursor) {
+        return {
+          videos: [video(100, { documentId: '9007199254740993', sourceChatId: -1001, sourceType: 'direct' })],
+          nextOffset: null,
+          urlNextOffset: { offsetId: 41, linkIndex: 0 },
+          total: 1,
+          hasUnresolvedLinks: false,
+          linkError: null,
+        };
+      }
+      assert.equal(skipVideos, true);
+      assert.deepEqual(urlCursor, { offsetId: 41, linkIndex: 0 });
+      return {
+        videos: [
+          video(100, { documentId: '9007199254740993', sourceChatId: -1009, sourceType: 'linked', linkCaption: 'S1' }),
+          video(791, { documentId: '9007199254740999', sourceChatId: -1009, sourceType: 'linked', linkCaption: 'S1 https://t.me/c/4307086989/1/791' }),
+        ],
+        nextOffset: null,
+        urlNextOffset: null,
+        total: 1,
+        hasUnresolvedLinks: false,
+        linkError: null,
+      };
+    },
+  });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '8' });
+  assert.equal(h.ctrl.state().videos.length, 1);
+  assert.match(h.container.innerHTML, /data-act="more"/);
+  await h.ctrl.act('more');
+  assert.equal(h.ctrl.state().videos.length, 2, 'dedupes same documentId across direct & linked, appends #791');
+  assert.match(h.container.innerHTML, /Mùa 1/);
+});
+
+test('v3: chat merges linked album videos and openLink highlights exact target video', async () => {
+  const albumVid = video(791, { documentId: '111', sourceChatId: -1009, sourceType: 'linked', groupedId: '55', linkCaption: 'S1' });
+  const h = harness({
+    ...group,
+    telegram_videos: { videos: [], nextOffset: null, urlNextOffset: null, total: 0, hasUnresolvedLinks: true, linkError: 'telegram_network' },
+    telegram_messages: {
+      messages: [{
+        messageId: 20, sender: 'Bot', text: 'S1 https://t.me/c/4307086989/1/791', date: 1700000100, service: false, video: null,
+        links: [{ url: 't.me/c/4307086989/1/791', status: 'ok', detail: null, videos: [albumVid] }],
+      }],
+      nextOffset: null,
+      total: 1,
+    },
+  });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '8' });
+  assert.doesNotMatch(h.container.innerHTML, /Chủ đề này không có video/, 'transient linkError never claims empty');
+  await h.ctrl.act('tab', { id: 'messages' });
+  assert.equal(h.ctrl.state().videos.length, 1, 'chat merges resolved linked video into st.videos');
+  await h.ctrl.act('openLink', { target: '-1009-791' });
+  assert.equal(h.ctrl.state().tab, 'videos');
+  assert.match(h.container.innerHTML, /tg-vid is-target/);
+});
+
+test('v3: JS thumbCache bounds entries/bytes and reset clears it', () => {
+  const c = TelegramView.createThumbCache(2, 10);
+  c.set('a', '1234');
+  c.set('b', '5678');
+  assert.equal(c.get('a'), '1234');
+  c.set('c', '9012');
+  assert.equal(c.has('b'), false, 'evicts LRU b');
+  assert.equal(c.size, 2);
+  c.clear();
+  assert.equal(c.size, 0);
+  assert.equal(c.bytes, 0);
+});
+
+test('v3: loadVideos preserves unresolved state across pages and allows manual retry on linkError without auto-loop', async () => {
+  let page = 0;
+  const h = harness({
+    ...group,
+    telegram_videos: () => {
+      page += 1;
+      if (page === 1) {
+        return {
+          videos: [],
+          nextOffset: null,
+          urlNextOffset: { offsetId: 50, linkIndex: 15 },
+          total: 0,
+          hasUnresolvedLinks: true,
+          linkError: 'telegram_network',
+        };
+      }
+      return {
+        videos: [],
+        nextOffset: null,
+        urlNextOffset: null,
+        total: 0,
+        hasUnresolvedLinks: false,
+        linkError: null,
+      };
+    },
+  });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '8' });
+  assert.equal(page, 1, 'never auto-loops on linkError');
+  assert.match(h.container.innerHTML, /data-act="retryLinks"/);
+  await h.ctrl.act('retryLinks');
+  assert.equal(page, 2);
+  assert.equal(h.ctrl.state().hasUnresolvedLinks, true, 'page 2 success does not erase page 1 unresolved state');
+  assert.notEqual(h.ctrl.state().status[8], 'none', 'does not mark topic empty when earlier page had unresolved links');
+  assert.doesNotMatch(h.container.innerHTML, /Chủ đề này không có video/);
+});

@@ -12,6 +12,7 @@ mod rclone_stream;
 mod secrets;
 mod server;
 mod subtitle_backup;
+mod telegram;
 mod temp_sweep;
 mod tools;
 mod translate;
@@ -180,6 +181,8 @@ pub struct AppState {
     pub rclone_serve: Arc<RcloneServeManager>,
     pub library_meta: Arc<LibraryMetaManager>,
     pub server_port: Arc<AtomicU16>,
+    pub telegram: Arc<telegram::StreamRegistry>,
+    pub telegram_live: Arc<telegram::live::Live>,
 }
 
 #[derive(Serialize)]
@@ -915,7 +918,7 @@ async fn open_chrome_extensions() -> Result<(), String> {
 
 #[tauri::command]
 async fn save_app_config(state: State<'_, AppState>, patch: ConfigPatch) -> Result<AppConfig, String> {
-    save_config(&state.data_dir, patch)
+    apply_app_config(&state.data_dir, patch, &state.telegram, &state.telegram_live).await
 }
 
 #[tauri::command]
@@ -1552,6 +1555,7 @@ pub fn run() {
                 });
             }
 
+            let telegram: Arc<telegram::StreamRegistry> = Arc::default();
             let server_state = ServerState {
                 data_dir: data_dir.clone(),
                 bin_dir: bin_dir.clone(),
@@ -1560,6 +1564,7 @@ pub fn run() {
                 library_meta: Arc::clone(&library_meta),
                 server_port: Arc::clone(&server_port),
                 app_handle: app.handle().clone(),
+                telegram: Arc::clone(&telegram),
             };
             if !qa_isolated() {
                 tauri::async_runtime::spawn(async move {
@@ -1574,6 +1579,8 @@ pub fn run() {
                 rclone_serve,
                 library_meta,
                 server_port,
+                telegram,
+                telegram_live: Arc::default(),
             });
 
             let show_i = MenuItem::with_id(app, "show", "Open YT Cloud Saver", true, None::<&str>)?;
@@ -1631,6 +1638,21 @@ pub fn run() {
             }
             let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
             get_dashboard_state,
+            telegram_status,
+            telegram_wait,
+            telegram_close,
+            telegram_connect,
+            telegram_request_code,
+            telegram_submit_code,
+            telegram_submit_password,
+            telegram_chats,
+            telegram_topics,
+            telegram_videos,
+            telegram_messages,
+            telegram_thumb,
+            telegram_scan,
+            telegram_open,
+            telegram_logout,
             get_translation_job_detail,
             get_library_meta,
             save_playback_progress,
@@ -1742,4 +1764,374 @@ pub fn run() {
                 show_main_window(app);
             }
         });
+}
+
+// --- Telegram trial ---------------------------------------------------------
+//
+// Every command below refuses while the feature is off, so a switched-off app
+// reads no keychain item and opens no connection. QA isolated mode blocks them
+// all already, since they are not in `qa_command_allowed`.
+
+use telegram::live::{APP_KEYS_ID, SESSION_ID};
+use telegram::TgError;
+
+fn telegram_on(data_dir: &std::path::Path) -> Result<(), String> {
+    if config::load_config(data_dir).telegram_enabled {
+        Ok(())
+    } else {
+        Err("telegram_disabled".into())
+    }
+}
+
+/// Voids the stream token, closes the connection and forgets a half-done login.
+async fn telegram_shutdown(registry: &telegram::StreamRegistry, live: &telegram::live::Live) {
+    registry.clear().await;
+    live.disconnect().await;
+}
+
+async fn apply_app_config(
+    data_dir: &std::path::Path,
+    patch: ConfigPatch,
+    registry: &telegram::StreamRegistry,
+    live: &telegram::live::Live,
+) -> Result<AppConfig, String> {
+    let switching_off = patch.telegram_enabled == Some(false);
+    let saved = save_config(data_dir, patch)?;
+    if switching_off {
+        telegram_shutdown(registry, live).await;
+    }
+    Ok(saved)
+}
+
+/// The code the UI gets. A dead session is confirmed with Telegram before
+/// anything is deleted.
+async fn telegram_fail(state: &AppState, e: TgError) -> String {
+    if e != TgError::Session {
+        return e.code().to_string();
+    }
+    let answer = state.telegram_live.is_authorized().await;
+    let mut delete_failed = None;
+    let confirmed = telegram::confirm_revoked(answer, || {
+        delete_failed = secrets::keychain_only::delete(SESSION_ID).err();
+    });
+    if confirmed == TgError::Session {
+        telegram_shutdown(&state.telegram, &state.telegram_live).await;
+    }
+    delete_failed.unwrap_or_else(|| confirmed.code()).to_string()
+}
+
+/// App keys and session from the keychain, then a connection.
+async fn telegram_connect_stored(live: &telegram::live::Live) -> Result<(bool, bool), Result<TgError, String>> {
+    let stored = secrets::keychain_only::get(APP_KEYS_ID)
+        .map_err(|e| Err(e.to_string()))?
+        .ok_or_else(|| Err("telegram_no_keys".to_string()))?;
+    let (id, hash) = stored.split_once(':').ok_or_else(|| Err("telegram_no_keys".to_string()))?;
+    let id: i32 = id.parse().map_err(|_| Err("telegram_no_keys".to_string()))?;
+    let session = secrets::keychain_only::get(SESSION_ID).map_err(|e| Err(e.to_string()))?;
+    let authorized = live.connect(id, hash, session.as_deref()).await.map_err(Ok)?;
+    Ok((authorized, session.is_some()))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelegramStatus {
+    enabled: bool,
+    /// App keys are in the keychain, so only the phone step is left.
+    has_keys: bool,
+    connected: bool,
+    has_session: bool,
+}
+
+/// A keychain failure is an error, not "no keys": the UI shows its own screen.
+#[tauri::command]
+async fn telegram_status(state: State<'_, AppState>) -> Result<TelegramStatus, String> {
+    if !config::load_config(&state.data_dir).telegram_enabled {
+        return Ok(TelegramStatus { enabled: false, has_keys: false, connected: false, has_session: false });
+    }
+    Ok(TelegramStatus {
+        enabled: true,
+        has_keys: secrets::keychain_only::get(APP_KEYS_ID)?.is_some(),
+        connected: state.telegram_live.is_connected().await,
+        has_session: secrets::keychain_only::get(SESSION_ID)?.is_some(),
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelegramWait {
+    /// Seconds left on a flood wait, 0 when clear.
+    wait_secs: u64,
+    /// Why the current video stopped, if it did.
+    play_error: Option<String>,
+}
+
+/// Polled by the UI, so it must not read the keychain.
+#[tauri::command]
+async fn telegram_wait(state: State<'_, AppState>) -> Result<TelegramWait, String> {
+    let play_error = match state.telegram.current().await.and_then(|f| f.last_error()) {
+        Some(e) => Some(telegram_fail(&state, e).await),
+        None => None,
+    };
+    Ok(TelegramWait { wait_secs: state.telegram_live.flood.remaining_secs().await, play_error })
+}
+
+/// Stores the app keys, then connects. `api_id`/`api_hash` are `None` when the
+/// keys are already in the keychain from an earlier run.
+#[tauri::command]
+async fn telegram_connect(
+    state: State<'_, AppState>,
+    api_id: Option<String>,
+    api_hash: Option<String>,
+) -> Result<bool, String> {
+    telegram_on(&state.data_dir)?;
+    if let (Some(id), Some(hash)) = (api_id.as_deref(), api_hash.as_deref()) {
+        let id: i32 = id.trim().parse().map_err(|_| "telegram_bad_api_id".to_string())?;
+        secrets::keychain_only::set(APP_KEYS_ID, &format!("{id}:{}", hash.trim()))?;
+    }
+    let (authorized, had_session) = match telegram_connect_stored(&state.telegram_live).await {
+        Ok(found) => found,
+        Err(Ok(e)) => return Err(telegram_fail(&state, e).await),
+        Err(Err(code)) => return Err(code),
+    };
+    // Telegram itself just said the stored session is no good.
+    if had_session && !authorized {
+        secrets::keychain_only::delete(SESSION_ID)?;
+    }
+    // Switched off while we were connecting.
+    if let Err(off) = telegram_on(&state.data_dir) {
+        telegram_shutdown(&state.telegram, &state.telegram_live).await;
+        return Err(off);
+    }
+    Ok(authorized)
+}
+
+#[tauri::command]
+async fn telegram_request_code(state: State<'_, AppState>, phone: String) -> Result<(), String> {
+    telegram_on(&state.data_dir)?;
+    match state.telegram_live.request_code(phone.trim()).await {
+        Ok(()) => Ok(()),
+        Err(e) => Err(telegram_fail(&state, e).await),
+    }
+}
+
+/// Saves the session as soon as there is one, so a restart does not log in
+/// again. If it cannot be stored, the login is undone.
+async fn telegram_finish_login(state: &AppState, step: telegram::LoginStep) -> Result<String, String> {
+    if step == telegram::LoginStep::NeedPassword {
+        return Ok("password".to_string());
+    }
+    let saved = match state.telegram_live.session_string().await {
+        Some(session) => secrets::keychain_only::set(SESSION_ID, &session).map_err(str::to_string),
+        None => Err(secrets::keychain_only::WRITE_FAILED.to_string()),
+    };
+    let failed = saved.is_err();
+    let out = telegram::persist_or_revoke(saved, state.telegram_live.sign_out()).await;
+    if failed {
+        state.telegram_live.disconnect().await;
+    }
+    out.map(|()| "done".to_string())
+}
+
+#[tauri::command]
+async fn telegram_submit_code(state: State<'_, AppState>, code: String) -> Result<String, String> {
+    telegram_on(&state.data_dir)?;
+    match state.telegram_live.submit_code(code.trim()).await {
+        Ok(step) => telegram_finish_login(&state, step).await,
+        Err(e) => Err(telegram_fail(&state, e).await),
+    }
+}
+
+#[tauri::command]
+async fn telegram_submit_password(state: State<'_, AppState>, password: String) -> Result<String, String> {
+    telegram_on(&state.data_dir)?;
+    match state.telegram_live.submit_password(&password).await {
+        Ok(step) => telegram_finish_login(&state, step).await,
+        Err(e) => Err(telegram_fail(&state, e).await),
+    }
+}
+
+#[tauri::command]
+async fn telegram_chats(state: State<'_, AppState>, older: Option<bool>) -> Result<telegram::live::ChatPage, String> {
+    telegram_on(&state.data_dir)?;
+    match state.telegram_live.list_chats(older.unwrap_or(false)).await {
+        Ok(chats) => Ok(chats),
+        Err(e) => Err(telegram_fail(&state, e).await),
+    }
+}
+
+#[tauri::command]
+async fn telegram_topics(state: State<'_, AppState>, chat_id: i64) -> Result<Vec<telegram::live::TopicInfo>, String> {
+    telegram_on(&state.data_dir)?;
+    match state.telegram_live.list_topics(chat_id).await {
+        Ok(topics) => Ok(topics),
+        Err(e) => Err(telegram_fail(&state, e).await),
+    }
+}
+
+#[tauri::command]
+async fn telegram_videos(
+    state: State<'_, AppState>,
+    chat_id: i64,
+    top_msg_id: Option<i32>,
+    offset_id: Option<i32>,
+    url_cursor: Option<telegram::UrlCursor>,
+    skip_videos: Option<bool>,
+    skip_urls: Option<bool>,
+) -> Result<telegram::live::VideoListPage, String> {
+    telegram_on(&state.data_dir)?;
+    match state
+        .telegram_live
+        .list_videos(
+            chat_id,
+            top_msg_id,
+            offset_id.unwrap_or(0),
+            url_cursor,
+            skip_videos.unwrap_or(false),
+            skip_urls.unwrap_or(false),
+        )
+        .await
+    {
+        Ok(page) => Ok(page),
+        Err(e) => Err(telegram_fail(&state, e).await),
+    }
+}
+
+#[tauri::command]
+async fn telegram_messages(
+    state: State<'_, AppState>,
+    chat_id: i64,
+    top_msg_id: Option<i32>,
+    offset_id: Option<i32>,
+) -> Result<telegram::live::MessageBatch, String> {
+    telegram_on(&state.data_dir)?;
+    match state.telegram_live.list_messages(chat_id, top_msg_id, offset_id.unwrap_or(0)).await {
+        Ok(batch) => Ok(batch),
+        Err(e) => Err(telegram_fail(&state, e).await),
+    }
+}
+
+#[tauri::command]
+async fn telegram_thumb(
+    state: State<'_, AppState>,
+    chat_id: i64,
+    message_id: i32,
+) -> Result<Option<String>, String> {
+    telegram_on(&state.data_dir)?;
+    match state.telegram_live.fetch_thumb(chat_id, message_id).await {
+        Ok(thumb) => Ok(thumb),
+        Err(e) => Err(telegram_fail(&state, e).await),
+    }
+}
+
+/// One step of "which topics have video". The UI paces and stops the loop.
+#[tauri::command]
+async fn telegram_scan(
+    state: State<'_, AppState>,
+    chat_id: i64,
+    filter: usize,
+    offset_id: i32,
+) -> Result<telegram::live::ScanPage, String> {
+    telegram_on(&state.data_dir)?;
+    match state.telegram_live.scan_topics(chat_id, filter, offset_id).await {
+        Ok(page) => Ok(page),
+        Err(e) => Err(telegram_fail(&state, e).await),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelegramStream {
+    stream_url: String,
+    size: i64,
+    duration: Option<i64>,
+    date: i64,
+    kind: &'static str,
+}
+
+/// Makes one video playable and hands back its URL. The chat id and message id
+/// stay inside the app: only the random token travels over HTTP.
+#[tauri::command]
+async fn telegram_open(state: State<'_, AppState>, chat_id: i64, message_id: i32) -> Result<TelegramStream, String> {
+    telegram_on(&state.data_dir)?;
+    let (file, info) = match state.telegram_live.open(chat_id, message_id).await {
+        Ok(found) => found,
+        Err(e) => return Err(telegram_fail(&state, e).await),
+    };
+    let mime = telegram::mime_for_name(&format!("x.{}", info.kind.to_ascii_lowercase()));
+    let token = state.telegram.publish(file, mime).await;
+    let port = state.server_port.load(Ordering::Relaxed);
+    Ok(TelegramStream {
+        stream_url: format!("http://127.0.0.1:{port}/telegram/stream/{token}"),
+        size: info.size,
+        duration: info.duration,
+        date: info.date,
+        kind: info.kind,
+    })
+}
+
+/// Stops the playing video (leaving the player).
+#[tauri::command]
+async fn telegram_close(state: State<'_, AppState>) -> Result<(), String> {
+    state.telegram.clear().await;
+    Ok(())
+}
+
+/// Revokes the session on Telegram and clears this machine either way. `false`
+/// means the Owner should also revoke it in Telegram > Devices.
+#[tauri::command]
+async fn telegram_logout(state: State<'_, AppState>, forget_keys: bool) -> Result<bool, String> {
+    telegram_on(&state.data_dir)?;
+    let live = &state.telegram_live;
+    let revoked = telegram::revoke_session(
+        live.is_connected().await,
+        secrets::keychain_only::get(SESSION_ID).map(|s| s.is_some()).map_err(|_| ()),
+        async { telegram_connect_stored(live).await.map(|f| f.0).map_err(|e| e.unwrap_or(TgError::Internal)) },
+        live.sign_out(),
+    )
+    .await;
+    telegram_shutdown(&state.telegram, live).await;
+    secrets::keychain_only::delete(SESSION_ID)?;
+    if forget_keys {
+        secrets::keychain_only::delete(APP_KEYS_ID)?;
+    }
+    Ok(revoked)
+}
+
+#[cfg(test)]
+mod telegram_config_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn switching_off_voids_the_stream_and_the_connection() {
+        let _keychain = secrets::test_support::install_fake_backend(Arc::new(
+            secrets::test_support::FakeKeyring::new(),
+        ));
+        let dir = std::env::temp_dir().join(format!("ytcs-tg-off-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct One;
+        impl telegram::ChunkSource for One {
+            fn total_len(&self) -> u64 {
+                1
+            }
+            fn fetch_chunk(
+                &self,
+                _: u64,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, TgError>> + Send + '_>> {
+                Box::pin(async { Ok(vec![0]) })
+            }
+        }
+        let registry = telegram::StreamRegistry::default();
+        let live = telegram::live::Live::default();
+        let file = Arc::new(telegram::ChunkedFile::new(Arc::new(One), Arc::clone(&live.flood)));
+        let token = registry.publish(file, "video/mp4").await;
+        let patch = |v: bool| serde_json::from_value::<ConfigPatch>(serde_json::json!({"telegramEnabled": v})).unwrap();
+
+        assert!(apply_app_config(&dir, patch(true), &registry, &live).await.unwrap().telegram_enabled);
+        assert!(registry.take_if(&token).await.is_some());
+        assert!(!apply_app_config(&dir, patch(false), &registry, &live).await.unwrap().telegram_enabled);
+        assert!(registry.take_if(&token).await.is_none());
+        assert!(!live.is_connected().await);
+        assert_eq!(telegram_on(&dir), Err("telegram_disabled".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

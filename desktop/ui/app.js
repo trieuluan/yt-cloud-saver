@@ -762,10 +762,17 @@ const aiModelLists = { gemini: [], openai: [], ollama: [] };
 function switchTab(tab) {
   const prevTab = currentMainTab;
   currentMainTab = tab;
+  // Leaving the player ends a Telegram video, so Theater never inherits it.
+  const onTelegramVideo = typeof theaterCtrl !== 'undefined' && Boolean(theaterCtrl?.getCurrentItem()?.streamUrl);
+  if (onTelegramVideo && tab !== 'player') {
+    theaterCtrl.closeExternal();
+    invoke('telegram_close').catch(() => {});
+  }
   const dockPlayer = prevTab === 'player' && tab !== 'player' && typeof theaterCtrl !== 'undefined' && theaterCtrl && theaterCtrl.getCurrentItem() && !viewPlayer.querySelector('#tpVideo')?.paused;
   if (tab === 'player') viewPlayer?.classList.remove('tp-mini');
   else if (dockPlayer) viewPlayer.classList.add('tp-mini');
   const viewMap = {
+    telegram: document.getElementById('viewTelegram'),
     gallery: viewGallery,
     series: viewSeries,
     player: viewPlayer,
@@ -796,6 +803,7 @@ function switchTab(tab) {
     theaterCtrl.ensureDefaultVideo(getMergedGalleryItems(), findSeriesForVideo);
   }
   if (tab === 'import' && localImportCtrl) localImportCtrl.render();
+  if (tab === 'telegram') telegramCtrl?.open();
   if (typeof document !== 'undefined' && document.body) {
     document.body.classList.toggle(
       'tp-cinema-active',
@@ -2728,6 +2736,7 @@ async function loadState() {
       syncBackupLimitSegment(latestMaxSubtitleBackups);
       defaultSubtitleMode = data.config.subtitleMode === 'always' ? 'always' : 'skip';
       if (data.config.playerPrefs) latestPlayerPrefs = data.config.playerPrefs;
+      applyTelegramEnabled(Boolean(data.config.telegramEnabled));
       if (quickSubtitleModeSelect && !quickSubOverridden && document.activeElement !== quickSubtitleModeSelect) {
         quickSubtitleModeSelect.value = defaultSubtitleMode;
       }
@@ -4164,6 +4173,14 @@ const theaterCtrl = viewPlayer && typeof TheaterPlayer !== 'undefined'
         }
       },
       onBackToGallery: () => switchTab('gallery'),
+      onExternalBack: () => switchTab('telegram'),
+      onExternalMounted: (root, source) => TelegramView.attachPlayer({
+        root,
+        source,
+        invoke,
+        onBack: () => switchTab('telegram'),
+        onRelogin: () => { telegramCtrl?.reset(); switchTab('telegram'); },
+      }),
       onExpandMini: () => switchTab('player'),
       onPlayLibraryItem: (videoId, currentSer, opts = {}) => {
         const item = getMergedGalleryItems().find((i) => i.videoId === videoId);
@@ -4187,6 +4204,59 @@ const theaterCtrl = viewPlayer && typeof TheaterPlayer !== 'undefined'
       escapeHtml,
     })
   : null;
+
+function openTelegramPlayer(source) {
+  if (!theaterCtrl) return;
+  switchTab('player');
+  setActiveNav('telegram');
+  theaterCtrl.openVideo({
+    ...source,
+    videoId: `telegram-${source.messageId}`,
+    channelFolder: source.chatName,
+    durationSec: source.duration || 0,
+  }, null, { autoPlay: true });
+}
+
+const telegramCtrl = typeof TelegramView !== 'undefined' && document.getElementById('viewTelegram')
+  ? TelegramView.createController({
+      container: document.getElementById('viewTelegram'),
+      invoke: (cmd, args) => invoke(cmd, args),
+      openPlayer: openTelegramPlayer,
+    })
+  : null;
+
+function setActiveNav(tab) {
+  document.querySelectorAll('.sidebar .nav-btn[data-nav-tab]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-nav-tab') === tab);
+  });
+}
+
+/** Off means no menu item and nothing kept on screen. */
+function applyTelegramEnabled(enabled) {
+  document.getElementById('navTelegram')?.classList.toggle('hidden', !enabled);
+  const toggle = document.getElementById('telegramToggle');
+  if (toggle) toggle.checked = enabled;
+  const state = document.getElementById('telegramToggleState');
+  if (state) state.textContent = enabled ? 'Đang bật' : 'Đang tắt';
+  const hint = document.getElementById('telegramToggleHint');
+  if (hint) {
+    hint.textContent = enabled
+      ? 'Mục Telegram đã hiện ở thanh bên. App chỉ kết nối khi bạn mở mục đó.'
+      : 'Khi tắt, app không đọc keychain, không kết nối Telegram và ẩn mục Telegram ở thanh bên.';
+  }
+  if (!enabled) telegramCtrl?.reset();
+}
+
+document.getElementById('telegramToggle')?.addEventListener('change', async (event) => {
+  const enabled = event.target.checked;
+  try {
+    await invoke('save_app_config', { patch: { telegramEnabled: enabled } });
+    applyTelegramEnabled(enabled);
+  } catch (error) {
+    applyTelegramEnabled(!enabled);
+    showToast(`Không lưu được cài đặt Telegram: ${error}`);
+  }
+});
 
 const galleryCtrl = viewGallery && typeof GalleryView !== 'undefined'
   ? GalleryView.createController({

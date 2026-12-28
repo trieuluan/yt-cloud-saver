@@ -253,6 +253,9 @@ pub struct AppConfig {
     pub ocr_scene_text: bool,
     #[serde(default = "default_true")]
     pub ocr_filter_decorative_signs: bool,
+    /// Telegram trial. Off means: no keychain read, no connection, no menu item.
+    #[serde(default)]
+    pub telegram_enabled: bool,
     #[serde(default = "default_true")]
     pub prefer_ocr_over_auto_cc: bool,
     #[serde(default = "default_true")]
@@ -396,6 +399,7 @@ impl Default for AppConfig {
             ocr_translate_signs: true,
             ocr_scene_text: true,
             ocr_filter_decorative_signs: true,
+            telegram_enabled: false,
             prefer_ocr_over_auto_cc: true,
             ocr_gap_fill_whisper: true,
             skip_music_whisper: true,
@@ -448,6 +452,7 @@ pub struct ConfigPatch {
     pub ocr_suggestions: Option<bool>,
     pub ocr_translate_signs: Option<bool>,
     pub ocr_scene_text: Option<bool>,
+    pub telegram_enabled: Option<bool>,
     pub ocr_filter_decorative_signs: Option<bool>,
     pub prefer_ocr_over_auto_cc: Option<bool>,
     pub ocr_gap_fill_whisper: Option<bool>,
@@ -797,6 +802,9 @@ pub fn save_config(data_dir: &Path, patch: ConfigPatch) -> Result<AppConfig, Str
     }
     if let Some(ts) = patch.ocr_translate_signs {
         cfg.ocr_translate_signs = ts;
+    }
+    if let Some(te) = patch.telegram_enabled {
+        cfg.telegram_enabled = te;
     }
     if let Some(st) = patch.ocr_scene_text {
         cfg.ocr_scene_text = st;

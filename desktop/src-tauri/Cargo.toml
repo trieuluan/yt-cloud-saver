@@ -39,3 +39,8 @@ ort = "2.0.0-rc.15"
 hound = "3.5"
 rustfft = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+grammers-client = { version = "=0.12.0", default-features = false }
+
+[dev-dependencies]
+# Tokio fake clock, so flood-wait tests do not really sleep. Feature only, no new package.
+tokio = { version = "1", features = ["full", "test-util"] }
