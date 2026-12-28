@@ -475,6 +475,68 @@ function expandChromaticMask(mask, clean, width, height, data, bgR, bgG, bgB, fg
     } catch { return Promise.resolve(null); }
   }
 
+  function estimateLocalBgAndMask(data, rw, rh, cue) {
+    const nPix = rw * rh;
+    const fg = hexToRgb(cue.fgHex), bg = hexToRgb(cue.bgHex);
+    const fgLum = rgbLuma(fg.r, fg.g, fg.b), bgLum = rgbLuma(bg.r, bg.g, bg.b);
+    const fgIsDarker = fgLum < bgLum;
+    const fgDr = fg.r - fgLum, fgDg = fg.g - fgLum, fgDb = fg.b - fgLum;
+    const fgChroma = Math.hypot(fgDr, fgDg, fgDb);
+    const chromaSeparation = Math.hypot(fgDr - (bg.r - bgLum), fgDg - (bg.g - bgLum), fgDb - (bg.b - bgLum));
+    const isChromaticInk = fgChroma > ALGO_PARAMS.chromaThreshold && chromaSeparation >= 12;
+
+    const cell = ALGO_PARAMS.bgPatchRadius;
+    const gw = Math.max(2, Math.ceil(rw / cell)), gh = Math.max(2, Math.ceil(rh / cell));
+    const gridR = new Float32Array(gw * gh), gridG = new Float32Array(gw * gh), gridB = new Float32Array(gw * gh);
+    const tmpLum = new Float32Array(cell * cell * 4), tmpIdx = new Int32Array(cell * cell * 4);
+    for (let gy = 0; gy < gh; gy++) {
+      for (let gx = 0; gx < gw; gx++) {
+        const x0 = clamp(gx * cell - Math.floor(cell / 2), 0, rw - 1);
+        const y0 = clamp(gy * cell - Math.floor(cell / 2), 0, rh - 1);
+        const x1 = clamp(x0 + cell * 2, 1, rw), y1 = clamp(y0 + cell * 2, 1, rh);
+        let cnt = 0;
+        for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+          const p = (y * rw + x) * 4;
+          tmpLum[cnt] = rgbLuma(data[p], data[p + 1], data[p + 2]);
+          tmpIdx[cnt] = p;
+          cnt++;
+        }
+        const order = Array.from({ length: cnt }, (_, k) => k).sort((a, b) => tmpLum[a] - tmpLum[b]);
+        const pickIdx = tmpIdx[order[clamp(Math.floor(cnt * (fgIsDarker ? 0.78 : 0.22)), 0, cnt - 1)]];
+        const gi = gy * gw + gx;
+        gridR[gi] = data[pickIdx]; gridG[gi] = data[pickIdx + 1]; gridB[gi] = data[pickIdx + 2];
+      }
+    }
+
+    const localBgR = new Float32Array(nPix), localBgG = new Float32Array(nPix), localBgB = new Float32Array(nPix);
+    const rawMask = new Uint8Array(nPix), contrastMask = new Uint8Array(nPix);
+    for (let y = 0; y < rh; y++) {
+      const fy = (y / rh) * (gh - 1), y0 = Math.floor(fy), y1 = Math.min(gh - 1, y0 + 1), ty = fy - y0;
+      for (let x = 0; x < rw; x++) {
+        const fx = (x / rw) * (gw - 1), x0 = Math.floor(fx), x1 = Math.min(gw - 1, x0 + 1), tx = fx - x0;
+        const i00 = y0 * gw + x0, i10 = y0 * gw + x1, i01 = y1 * gw + x0, i11 = y1 * gw + x1;
+        const i = y * rw + x, p = i * 4;
+        const br = (gridR[i00] * (1 - tx) + gridR[i10] * tx) * (1 - ty) + (gridR[i01] * (1 - tx) + gridR[i11] * tx) * ty;
+        const bgc = (gridG[i00] * (1 - tx) + gridG[i10] * tx) * (1 - ty) + (gridG[i01] * (1 - tx) + gridG[i11] * tx) * ty;
+        const bb = (gridB[i00] * (1 - tx) + gridB[i10] * tx) * (1 - ty) + (gridB[i01] * (1 - tx) + gridB[i11] * tx) * ty;
+        localBgR[i] = br; localBgG[i] = bgc; localBgB[i] = bb;
+        const r = data[p], g = data[p + 1], b = data[p + 2];
+        const lum = rgbLuma(r, g, b), bLum = rgbLuma(br, bgc, bb);
+        const signedContrast = fgIsDarker ? (bLum - lum) : (lum - bLum);
+        const colorDist = Math.hypot(r - br, g - bgc, b - bb);
+        if (colorDist >= ALGO_PARAMS.colorDistMin || Math.abs(lum - bLum) >= ALGO_PARAMS.lumContrastMin) contrastMask[i] = 1;
+        if (signedContrast < ALGO_PARAMS.lumContrastMin && colorDist < ALGO_PARAMS.colorDistMin) continue;
+        const dr = r - lum, dg = g - lum, db = b - lum, chroma = Math.hypot(dr, dg, db);
+        if (isChromaticInk) {
+          if (chroma >= 14 && (dr * fgDr + dg * fgDg + db * fgDb) / (chroma * fgChroma) >= ALGO_PARAMS.hueCosMin && colorDist >= ALGO_PARAMS.colorDistMin * 0.8) rawMask[i] = 1;
+        } else if (signedContrast >= ALGO_PARAMS.lumContrastMin && chroma < 55) {
+          rawMask[i] = 1;
+        }
+      }
+    }
+    return { fg, bg, fgLum, bgLum, fgIsDarker, fgDr, fgDg, fgDb, fgChroma, isChromaticInk, localBgR, localBgG, localBgB, rawMask, contrastMask };
+  }
+
   function runNewAlgorithm(sourceCanvas, cue, classifyCanvas = null) {
     const t0 = performance.now();
     const W = sourceCanvas.width;
@@ -1916,19 +1978,201 @@ const SignBlend = (() => {
       layer.appendChild(plate);
     }
   }
-  function compareFrames(first, second, meanLimit, changedLimit) {
-    if (!first || !second || first.length !== 48 * 27 * 4 || second.length !== first.length) return false;
+  function frameDiff(first, second) {
+    if (!first || !second || first.length !== 48 * 27 * 4 || second.length !== first.length) return { mean: 255, changed: 1 };
     let total = 0, changed = 0;
     for (let index = 0; index < first.length; index += 4) {
       const difference = (Math.abs(first[index] - second[index]) + Math.abs(first[index + 1] - second[index + 1]) + Math.abs(first[index + 2] - second[index + 2])) / 3;
       total += difference;
       if (difference > 24) changed++;
     }
-    return total / (48 * 27) <= meanLimit && changed / (48 * 27) <= changedLimit;
+    return { mean: total / (48 * 27), changed: changed / (48 * 27) };
+  }
+  function compareFrames(first, second, meanLimit, changedLimit) {
+    const d = frameDiff(first, second);
+    return d.mean <= meanLimit && d.changed <= changedLimit;
   }
   const framesMatch = (first, second) => compareFrames(first, second, 7, 0.08);
   const framesStill = (first, second) => compareFrames(first, second, 3, 0.03);
   const framesDrift = (first, second) => compareFrames(first, second, 16, 0.18);
+  const isSceneCut = (first, second) => !compareFrames(first, second, 12, 0.15);
+  const isAbruptCut = (first, second) => {
+    const d = frameDiff(first, second);
+    return d.mean > 18 && d.changed > 0.25;
+  };
+
+  function findCueSceneStart(samples) {
+    if (!Array.isArray(samples) || samples.length < 2) return 0;
+    if (isSceneCut(samples[0].sample, samples[1].sample)) {
+      if (samples.length === 2 || !isSceneCut(samples[1].sample, samples[2].sample)) return 1;
+      if (samples.length >= 4 && !isSceneCut(samples[2].sample, samples[3].sample)) return 2;
+      return 1;
+    }
+    return 0;
+  }
+
+
+  function measureTightSignBox(sourceCanvas, cue) {
+    if (!sourceCanvas || !cue || cue.solidPlate) return null;
+    const W = sourceCanvas.width, H = sourceCanvas.height;
+    if (W < 16 || H < 16) return null;
+    const rx = clamp(Math.round((Number(cue.xPct) / 100) * W), 0, W - 2);
+    const ry = clamp(Math.round((Number(cue.yPct) / 100) * H), 0, H - 2);
+    const rw = clamp(Math.round((Number(cue.wPct) / 100) * W), 2, W - rx);
+    const rh = clamp(Math.round((Number(cue.hPct) / 100) * H), 2, H - ry);
+    if (rw < 8 || rh < 8) return null;
+    const data = sourceCanvas.getContext('2d', { willReadFrequently: true }).getImageData(rx, ry, rw, rh).data;
+    const nPix = rw * rh;
+    const { rawMask } = estimateLocalBgAndMask(data, rw, rh, cue);
+
+    const visited = new Uint8Array(nPix), queue = new Int32Array(nPix);
+    let minX = rw, minY = rh, maxX = -1, maxY = -1, strokeCount = 0;
+    const strokePts = [];
+    const comps = [];
+    for (let i = 0; i < nPix; i++) {
+      if (!rawMask[i] || visited[i]) continue;
+      let head = 0, tail = 0, area = 0, cx0 = rw, cy0 = rh, cx1 = -1, cy1 = -1, sumCx = 0, sumCy = 0;
+      const compPts = [];
+      visited[i] = 1; queue[tail++] = i;
+      while (head < tail) {
+        const cur = queue[head++], cx = cur % rw, cy = Math.floor(cur / rw);
+        area++;
+        sumCx += cx; sumCy += cy;
+        compPts.push(cx, cy);
+        if (cx < cx0) cx0 = cx; if (cx > cx1) cx1 = cx;
+        if (cy < cy0) cy0 = cy; if (cy > cy1) cy1 = cy;
+        for (const nb of [cur - 1, cur + 1, cur - rw, cur + rw]) {
+          if (nb < 0 || nb >= nPix || visited[nb] || !rawMask[nb]) continue;
+          if (Math.abs((nb % rw) - cx) > 1) continue;
+          visited[nb] = 1; queue[tail++] = nb;
+        }
+      }
+      if (area < 3) continue;
+      if (cx1 - cx0 + 1 > rw * 0.85 && cy1 - cy0 + 1 > rh * 0.85 && area > nPix * 0.45) continue;
+      strokeCount += area;
+      comps.push({ area, cx: sumCx / area, cy: sumCy / area, w: cx1 - cx0 + 1, h: cy1 - cy0 + 1, pts: compPts });
+      for (let k = 0; k < compPts.length; k += 2) strokePts.push(compPts[k], compPts[k + 1]);
+      if (cx0 < minX) minX = cx0; if (cx1 > maxX) maxX = cx1;
+      if (cy0 < minY) minY = cy0; if (cy1 > maxY) maxY = cy1;
+    }
+    if (strokeCount < 12 || strokeCount / nPix < 0.004 || maxX < minX || maxY < minY) return null;
+
+    const trLen = String(cue.translated || '').trim().length;
+    const minW = Math.min(rw, Math.max(36, Math.round(trLen * 4.5)));
+    const minH = Math.min(rh, 20);
+
+    // Exclude oversized illustration blobs when multiple smaller text components exist
+    let textComps = comps;
+    if (comps.length >= 4) {
+      const small = comps.filter((c) => !(c.w > rw * 0.45 && c.h > rh * 0.45));
+      if (small.length >= 3 && small.reduce((s, c) => s + c.area, 0) >= strokeCount * 0.3) {
+        textComps = small;
+      }
+    }
+    const textPts = [];
+    for (const c of textComps) for (let k = 0; k < c.pts.length; k += 2) textPts.push(c.pts[k], c.pts[k + 1]);
+    const pca = (pts) => {
+      const n = pts.length / 2;
+      let sx = 0, sy = 0;
+      for (let k = 0; k < pts.length; k += 2) { sx += pts[k]; sy += pts[k + 1]; }
+      const mx = sx / n, my = sy / n;
+      let cxx = 0, cyy = 0, cxy = 0;
+      for (let k = 0; k < pts.length; k += 2) {
+        const dx = pts[k] - mx, dy = pts[k + 1] - my;
+        cxx += dx * dx; cyy += dy * dy; cxy += dx * dy;
+      }
+      const t = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+      return { mx, my, theta: t, angleDeg: (t * 180) / Math.PI };
+    };
+    let { mx: muX, my: muY, theta, angleDeg } = pca(textPts);
+    if (Math.abs(angleDeg) >= 10 && Math.abs(angleDeg) <= 65) {
+      let cosT = Math.cos(theta), sinT = Math.sin(theta);
+      const projV = (x, y) => -(x - muX) * sinT + (y - muY) * cosT;
+      let activePts = textPts;
+      const measureRotated = (pts) => {
+        let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+        for (let k = 0; k < pts.length; k += 2) {
+          const dx = pts[k] - muX, dy = pts[k + 1] - muY;
+          const u = dx * cosT + dy * sinT;
+          const v = -dx * sinT + dy * cosT;
+          if (u < minU) minU = u; if (u > maxU) maxU = u;
+          if (v < minV) minV = v; if (v > maxV) maxV = v;
+        }
+        return { minU, maxU, minV, maxV };
+      };
+      let rot = measureRotated(activePts);
+      // If off-axis non-text strokes (e.g. adjacent illustration) inflate spanV or skew PCA, find densest text line across candidate angles
+      if ((rot.maxU - rot.minU) * (rot.maxV - rot.minV) >= nPix * 0.65 && textComps.length >= 3) {
+        const band = Math.min(20, Math.max(12, Math.round(rh * 0.14)));
+        let bestKept = null, bestObj = -1, bestTheta = theta;
+        for (const deg of [-45, -35, -25, -15, 0, 15, 25, 35, 45]) {
+          const t = (deg * Math.PI) / 180;
+          const ct = Math.cos(t), st = Math.sin(t);
+          const vs = textComps.map((c) => -(c.cx - muX) * st + (c.cy - muY) * ct);
+          for (const v0 of vs) {
+            let area = 0, cnt = 0;
+            const cand = [];
+            for (let j = 0; j < textComps.length; j++) {
+              if (Math.abs(vs[j] - v0) <= band) { area += textComps[j].area; cnt++; cand.push(textComps[j]); }
+            }
+            if (cnt < 2 || area < strokeCount * 0.3) continue;
+            const obj = area * (1 + Math.min(cnt, 6) * 0.15);
+            if (obj > bestObj) { bestObj = obj; bestKept = cand; bestTheta = t; }
+          }
+        }
+        if (bestKept) {
+          activePts = [];
+          for (const c of bestKept) for (let k = 0; k < c.pts.length; k += 2) activePts.push(c.pts[k], c.pts[k + 1]);
+          ({ mx: muX, my: muY, theta, angleDeg } = pca(activePts));
+          if (Math.abs(angleDeg) < 10 || Math.abs(angleDeg) > 65) { theta = bestTheta; angleDeg = (theta * 180) / Math.PI; }
+          cosT = Math.cos(theta); sinT = Math.sin(theta);
+          rot = measureRotated(activePts);
+        }
+      }
+      const padU = Math.max(4, Math.round((rot.maxU - rot.minU) * 0.06));
+      const padV = Math.max(3, Math.round((rot.maxV - rot.minV) * 0.12));
+      const spanU = Math.max(minW, (rot.maxU - rot.minU) + 2 * padU);
+      const spanV = Math.max(minH, (rot.maxV - rot.minV) + 2 * padV);
+      if (spanU * spanV < nPix * 0.85 && spanV >= 10) {
+        const cu = (rot.minU + rot.maxU) / 2, cv = (rot.minV + rot.maxV) / 2;
+        const cx = rx + muX + cu * cosT - cv * sinT;
+        const cy = ry + muY + cu * sinT + cv * cosT;
+        return {
+          xPct: clamp(((cx - spanU / 2) / W) * 100, 0, 100),
+          yPct: clamp(((cy - spanV / 2) / H) * 100, 0, 100),
+          wPct: (spanU / W) * 100,
+          hPct: (spanV / H) * 100,
+          angleDeg: +angleDeg.toFixed(1),
+        };
+      }
+    }
+
+    const padX = Math.max(3, Math.round(rw * 0.04)), padY = Math.max(3, Math.round(rh * 0.05));
+    let tx0 = Math.max(0, minX - padX), tx1 = Math.min(rw, maxX + 1 + padX);
+    let ty0 = Math.max(0, minY - padY), ty1 = Math.min(rh, maxY + 1 + padY);
+    let tw = tx1 - tx0, th = ty1 - ty0;
+    if (tw < rw * 0.35 || th < rh * 0.25) return null;
+
+    if (tw < minW) {
+      const cx = (tx0 + tx1) / 2;
+      tx0 = clamp(Math.round(cx - minW / 2), 0, rw - minW);
+      tx1 = tx0 + minW;
+      tw = minW;
+    }
+    if (th < minH) {
+      const cy = (ty0 + ty1) / 2;
+      ty0 = clamp(Math.round(cy - minH / 2), 0, rh - minH);
+      ty1 = ty0 + minH;
+      th = minH;
+    }
+    if (tw * th >= nPix * 0.9) return null;
+    return {
+      xPct: ((rx + tx0) / W) * 100,
+      yPct: ((ry + ty0) / H) * 100,
+      wPct: (tw / W) * 100,
+      hPct: (th / H) * 100,
+    };
+  }
 
   function inkCount(sample, cue, reference = sample) {
     const fg = hexToRgb(cue.fgHex), bg = hexToRgb(cue.bgHex);
@@ -2014,7 +2258,7 @@ const SignBlend = (() => {
     }
     destroy() { this.stopWorker(); for (const key of this.cache.keys()) this.evict(key); }
   }
-  return { framesMatch, framesStill, framesDrift, inkCount, Client, detectRules, runNewAlgorithm, validCurve, expandChromaticMask, pruneFarInk, mergeTailBands, layoutVerticalSigns, appendVerticalSigns, verticalEraseCue, measureErase, eraseAccepts, pickFontFamily, resolveSignWeight, classifyFontStyleFromRgba, cropClassifyBitmap, ensureSignFontsLoaded };
+  return { framesMatch, framesStill, framesDrift, frameDiff, isSceneCut, isAbruptCut, findCueSceneStart, measureTightSignBox, inkCount, Client, detectRules, runNewAlgorithm, validCurve, expandChromaticMask, pruneFarInk, mergeTailBands, layoutVerticalSigns, appendVerticalSigns, verticalEraseCue, measureErase, eraseAccepts, pickFontFamily, resolveSignWeight, classifyFontStyleFromRgba, cropClassifyBitmap, ensureSignFontsLoaded };
 })();
 if (typeof window !== 'undefined') window.SignBlend = SignBlend;
 if (typeof module !== 'undefined') module.exports = SignBlend;

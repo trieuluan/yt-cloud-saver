@@ -411,3 +411,46 @@ test('runNewAlgorithm preserves thick stroke vertical gradient and keeps thin so
     globalThis.ImageData = prevImageData;
   }
 });
+
+test('findCueSceneStart skips previous-scene frame', () => {
+  const { findCueSceneStart } = require('./sign-blend.js');
+  const makeSample = (v) => new Uint8ClampedArray(48 * 27 * 4).fill(v);
+  assert.equal(findCueSceneStart([{ sample: makeSample(10) }, { sample: makeSample(200) }, { sample: makeSample(200) }]), 1);
+  assert.equal(findCueSceneStart([{ sample: makeSample(200) }, { sample: makeSample(200) }]), 0);
+});
+test('measureTightSignBox shrinks tilted/padded horizontal box and returns null when uncertain', () => {
+  const { measureTightSignBox } = require('./sign-blend.js');
+  const W = 200, H = 120;
+  const px = new Uint8ClampedArray(W * H * 4);
+  for (let i = 0; i < W * H; i++) { px[i * 4] = 200; px[i * 4 + 1] = 160; px[i * 4 + 2] = 150; px[i * 4 + 3] = 255; }
+  // Draw 4 tilted glyph blocks along a 35-deg diagonal inside a large ROI
+  for (let k = 0; k < 4; k++) {
+    const cx = 30 + k * 22, cy = 32 + k * 15;
+    for (let y = cy - 6; y <= cy + 6; y++) for (let x = cx - 6; x <= cx + 6; x++) {
+      const p = (y * W + x) * 4;
+      px[p] = 150; px[p + 1] = 25; px[p + 2] = 38;
+    }
+  }
+  const canvas = {
+    width: W, height: H,
+    getContext: () => ({
+      getImageData: (sx, sy, sw, sh) => {
+        const data = new Uint8ClampedArray(sw * sh * 4);
+        for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
+          const src = ((sy + y) * W + (sx + x)) * 4, dst = (y * sw + x) * 4;
+          data[dst] = px[src]; data[dst + 1] = px[src + 1]; data[dst + 2] = px[src + 2]; data[dst + 3] = 255;
+        }
+        return { data };
+      },
+    }),
+  };
+  const cue = { xPct: 10, yPct: 15, wPct: 60, hPct: 70, fgHex: '#961926', bgHex: '#c8a096', translated: 'Mèo Trần Mặc' };
+  const tight = measureTightSignBox(canvas, cue);
+  assert.ok(tight);
+  assert.ok(tight.wPct * tight.hPct < cue.wPct * cue.hPct * 0.85);
+  assert.ok(Math.abs(tight.angleDeg) >= 20);
+  // Uncertain / solidPlate returns null (keeps old box)
+  assert.equal(measureTightSignBox(canvas, { ...cue, solidPlate: true }), null);
+  assert.equal(measureTightSignBox(canvas, { ...cue, xPct: 0, yPct: 0, wPct: 15, hPct: 15, fgHex: '#111111' }), null);
+});
+

@@ -1371,7 +1371,7 @@ require('node:test')('late sign preview patches are closed and never drawn', asy
   for (const reason of ['typing', 'font', 'item', 'close']) {
     const requests = [];
     const drawn = [];
-    const box = { style: {}, textContent: '' };
+    const box = { style: {}, dataset: {}, textContent: '' };
     const stage = { isConnected: true, querySelector: (selector) => selector === '.sign-overlay-sim' ? box : null, appendChild: (patch) => drawn.push(patch) };
     const image = { naturalWidth: 640, naturalHeight: 360, addEventListener() {} };
     const panel = { querySelector: (selector) => ({ '[data-sign-stage]': stage, '[data-frame-source="sign"]': image, '#sign-edit-vi': { value: 'dịch' }, '#sign-edit-font': { value: 'auto' } })[selector] };
@@ -1516,4 +1516,55 @@ require('node:test')('disabling preview rerenders the evidence view', () => {
   const context = { panel: { querySelector: (key) => fields[key] }, button: { hasAttribute: () => true }, render: () => { renders++; }, scheduleSignPreview: () => { schedules++; } };
   vm.createContext(context); vm.runInContext(`let signOverlayPreview = true; globalThis.toggle = () => { ${body} }; globalThis.isOn = () => signOverlayPreview;`, context);
   context.toggle(); assert.equal(context.isOn(), false); assert.equal(renders, 1); assert.equal(schedules, 1);
+});
+
+require('node:test')('scheduleSignPreview skips start-of-cue scene cut, allows gentle drift, and tightens fallback box', async () => {
+  const vm = require('node:vm');
+  const source = require('node:fs').readFileSync(require.resolve('./ocr-review.js'), 'utf8');
+  const body = source.slice(source.indexOf('  const scheduleSignPreview = () => {'), source.indexOf('  const syncSignFrameStages = () => {'));
+  const box = { style: {}, dataset: {}, textContent: '' };
+  const img = { naturalWidth: 1280, naturalHeight: 720, dataset: { signFrameMs: '1000' }, src: 'f0', addEventListener(ev, fn) { if (ev === 'load') fn(); } };
+  const stage = { clientWidth: 640, clientHeight: 360, isConnected: true, querySelector: (s) => s === '.sign-overlay-sim' ? box : null, querySelectorAll: () => [], appendChild() {} };
+  const notice = { textContent: '' };
+  const cue = { startMs: 1000, endMs: 2200, xPct: 18, yPct: 54, wPct: 26, hPct: 37, fgHex: '#971926', bgHex: '#c69a91', translated: 'Mèo Trần Mặc' };
+  const samples = { f0: new Uint8ClampedArray(48 * 27 * 4), f1: new Uint8ClampedArray(48 * 27 * 4).fill(200) };
+  let tightCalled = 0;
+  const context = {
+    OcrReview: require('./ocr-review.js'),
+    panel: { querySelector: (s) => ({ '[data-sign-stage]': stage, '[data-frame-source="sign"]': img, '#sign-edit-vi': { value: 'Mèo Trần Mặc' }, '#sign-edit-font': { value: 'auto' }, '[data-sign-motion-status]': notice })[s] || null },
+    currentKey: require('./ocr-review.js').key({ source: 'sign', index: 0, cue }),
+    allSigns: () => [{ source: 'sign', index: 0, cue }],
+    signStatusOf: () => 'pending',
+    staged: {},
+    signOverlayPreview: true,
+    signPreviewTimer: null,
+    signPreviewVersion: 0,
+    signPreviewClient: null,
+    recoverSignFrame: async (_, __, pos) => pos === 'preview0' ? 'f0' : 'f1',
+    setSignFrameTime: (el, at) => { el.dataset.signFrameMs = String(at); },
+    syncSignFrameStages() {},
+    createImageBitmap: async () => ({ close() {} }),
+    Image: class { set src(v) { this._src = v; this.naturalWidth = 1280; this.naturalHeight = 720; queueMicrotask(() => this.onload?.()); } get src() { return this._src; } },
+    document: { createElement: () => ({ width: 0, height: 0, getContext: () => ({ drawImage() {}, getImageData: () => ({ data: samples[img.src] || samples.f1 }) }) }) },
+    window: {
+      SignBlend: {
+        ensureSignFontsLoaded: async () => {},
+        pickFontFamily: () => 'sans-serif',
+        findCueSceneStart: () => 1,
+        isSceneCut: () => false,
+        framesStill: () => false,
+        trackSampleShift: () => ({ ok: false }),
+        measureTightSignBox: () => { tightCalled++; return { xPct: 17.4, yPct: 66.8, wPct: 28.6, hPct: 14.2, angleDeg: 35.7 }; },
+        Client: class { request() { return Promise.resolve(null); } stopWorker() {} },
+      },
+    },
+    clearTimeout, setTimeout: (fn) => (fn(), 1),
+  };
+  vm.createContext(context);
+  vm.runInContext(`${body}\nglobalThis.schedule = scheduleSignPreview;`, context);
+  context.schedule();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(tightCalled, 1);
+  assert.equal(img.dataset.signFrameMs, '1300');
+  assert.equal(box.style.transform, 'rotate(35.7deg)');
 });

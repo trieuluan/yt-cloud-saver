@@ -1862,3 +1862,491 @@ test('openVideo instantiates SignBlend.Client and calls preloadFonts when video 
     env.cleanup();
   }
 });
+
+test('YTCL-210 L6: scene cut at cue start with Worker null and ink0 != 0 hides prev scene and shows tight box immediately on right scene', async () => {
+  const env = createMockDomEnv({
+    subResponse: {
+      videoId: 'v-l6-cut',
+      cues: [],
+      signs: [{ startMs: 1000, endMs: 2200, xPct: 20, yPct: 40, wPct: 24, hPct: 14, translated: 'Mèo Trần Mặc', fgHex: '#ffffff', bgHex: '#c8a898' }],
+    },
+  });
+  let mainKind = 'prev';
+  const origSignBlend = global.window.SignBlend;
+  const origCreate = global.document.createElement;
+  const origBitmap = global.createImageBitmap;
+  global.createImageBitmap = async () => ({ close() {} });
+  global.document.createElement = (tag) => {
+    const el = origCreate(tag);
+    if (tag === 'canvas') {
+      let srcKind = 'prev';
+      el.getContext = () => ({
+        drawImage(v) { srcKind = v?.dataset?.pv ? ((v._ct || 0) < 1.15 ? 'prev' : 'sign') : mainKind; },
+        getImageData: () => ({ data: new Uint8ClampedArray(48 * 27 * 4).fill(srcKind === 'prev' ? 30 : 180) }),
+      });
+    } else if (tag === 'video') {
+      const listeners = {};
+      el.dataset = { pv: '1' };
+      el.videoWidth = 1280; el.videoHeight = 720; el.readyState = 4;
+      el.addEventListener = (ev, fn) => { (listeners[ev] ||= []).push(fn); };
+      el.removeEventListener = (ev, fn) => { listeners[ev] = (listeners[ev] || []).filter((f) => f !== fn); };
+      el.pause = () => { el.paused = true; };
+      el.removeAttribute = (name) => { if (name === 'src') el.src = ''; };
+      el.load = () => {};
+      el.remove = () => {};
+      Object.defineProperty(el, 'currentTime', {
+        get() { return this._ct || 0; },
+        set(val) {
+          this._ct = val;
+          queueMicrotask(() => { for (const fn of (listeners.seeked || []).splice(0)) fn(); });
+        },
+      });
+    }
+    return el;
+  };
+  global.window.SignBlend = {
+    framesStill: (a, b) => a[0] === b[0],
+    framesMatch: (a, b) => a[0] === b[0],
+    framesDrift: () => false,
+    isSceneCut: (a, b) => a[0] !== b[0],
+    frameDiff: (a, b) => ({ mean: Math.abs(a[0] - b[0]), changed: a[0] !== b[0] ? 1 : 0 }),
+    isAbruptCut: (a, b) => Math.abs(a[0] - b[0]) > 18,
+    inkCount: () => 15,
+    trackSampleShift: () => ({ ok: false }),
+    measureTightSignBox: () => (mainKind === 'sign' ? { xPct: 22, yPct: 43, wPct: 16, hPct: 6, angleDeg: -26 } : { xPct: 22, yPct: 43, wPct: 16, hPct: 6, angleDeg: -26 }),
+    ensureSignFontsLoaded: () => Promise.resolve(),
+    pickFontFamily: () => 'sans-serif',
+    Client: class {
+      constructor() { this.cache = new Map(); }
+      preloadFonts() {}
+      request() { return Promise.resolve(null); }
+      put() { return false; }
+      get() { return null; }
+      stopWorker() {}
+      destroy() {}
+    },
+  };
+  try {
+    let frameCallback = null;
+    env.video.requestVideoFrameCallback = (cb) => { frameCallback = cb; return 1; };
+    env.video.cancelVideoFrameCallback = () => {};
+    const controller = TheaterPlayer.createController({ container: env.container, getServerBase: () => 'http://127.0.0.1:1', invokeCmd: async () => ({}), getPlayerPrefs: () => ({ theaterMode: true, subMode: 'translated', muted: true }) });
+    await controller.openVideo({ videoId: 'v-l6-cut', title: 'Cut', duration: 10, localPath: '/tmp/v.mp4' }, null, { autoPlay: false });
+    const v = env.container.querySelector('#tpVideo');
+    const overlay = env.container.querySelector('#tpSignOverlay');
+    v.src = 'http://127.0.0.1/stream/cut';
+    v.videoWidth = 1280; v.videoHeight = 720; v.readyState = 4;
+    v.paused = false;
+
+    const step = async (sec) => {
+      v.currentTime = sec;
+      frameCallback?.();
+      await new Promise(setImmediate);
+      env.tick();
+    };
+
+    await new Promise((r) => setTimeout(r, 110));
+    await step(0.5);
+    await new Promise((r) => setTimeout(r, 10));
+    env.tick();
+    await new Promise((r) => setTimeout(r, 20));
+
+    mainKind = 'prev';
+    await step(1.0);
+    assert.equal(overlay.children.length, 0);
+    await step(1.12);
+    assert.equal(overlay.children.length, 0);
+
+    mainKind = 'sign';
+    await step(1.16);
+    assert.equal(overlay.children.length, 1);
+    const box = overlay.children[0];
+    assert.ok(box.style.transform.includes('-26deg'), `expected tight rotated box immediately, got ${box.style.transform}`);
+    const stageW = env.container.querySelector('#tpStage').clientWidth || 880;
+    assert.ok(parseFloat(box.style.width) < stageW * 0.2 || parseFloat(box.style.width) < 160, `expected tight width (~140.8px < 20% of 880), got ${box.style.width} (stageW=${stageW})`);
+  } finally {
+    global.document.createElement = origCreate;
+    global.createImageBitmap = origBitmap;
+    global.window.SignBlend = origSignBlend;
+    env.cleanup();
+  }
+});
+
+test('YTCL-210 L6: cue without scene cut shows immediately and paused on prev scene hides once preloaded', async () => {
+  const env = createMockDomEnv({
+    subResponse: {
+      videoId: 'v-l6-nocut',
+      cues: [],
+      signs: [{ startMs: 1000, endMs: 2200, xPct: 20, yPct: 40, wPct: 24, hPct: 14, translated: 'Dữ lắm', fgHex: '#ffffff', bgHex: '#111111' }],
+    },
+  });
+  let mainKind = 'sign';
+  const origSignBlend = global.window.SignBlend;
+  const origCreate = global.document.createElement;
+  const origBitmap = global.createImageBitmap;
+  global.createImageBitmap = async () => ({ close() {} });
+  global.document.createElement = (tag) => {
+    const el = origCreate(tag);
+    if (tag === 'canvas') {
+      let srcKind = 'sign';
+      el.getContext = () => ({
+        drawImage(v) { srcKind = v?.dataset?.pv ? (v.src?.includes('paused') && (v._ct || 0) < 1.15 ? 'prev' : 'sign') : mainKind; },
+        getImageData: () => ({ data: new Uint8ClampedArray(48 * 27 * 4).fill(srcKind === 'prev' ? 30 : 180) }),
+      });
+    } else if (tag === 'video') {
+      const listeners = {};
+      el.dataset = { pv: '1' };
+      el.videoWidth = 1280; el.videoHeight = 720; el.readyState = 4;
+      el.addEventListener = (ev, fn) => { (listeners[ev] ||= []).push(fn); };
+      el.removeEventListener = (ev, fn) => { listeners[ev] = (listeners[ev] || []).filter((f) => f !== fn); };
+      el.pause = () => { el.paused = true; };
+      el.removeAttribute = (name) => { if (name === 'src') el.src = ''; };
+      el.load = () => {};
+      el.remove = () => {};
+      Object.defineProperty(el, 'currentTime', {
+        get() { return this._ct || 0; },
+        set(val) {
+          this._ct = val;
+          queueMicrotask(() => { for (const fn of (listeners.seeked || []).splice(0)) fn(); });
+        },
+      });
+    }
+    return el;
+  };
+  global.window.SignBlend = {
+    framesStill: (a, b) => a[0] === b[0],
+    framesMatch: (a, b) => a[0] === b[0],
+    framesDrift: () => false,
+    isSceneCut: (a, b) => a[0] !== b[0],
+    frameDiff: (a, b) => ({ mean: Math.abs(a[0] - b[0]), changed: a[0] !== b[0] ? 1 : 0 }),
+    isAbruptCut: (a, b) => Math.abs(a[0] - b[0]) > 18,
+    inkCount: () => 20,
+    trackSampleShift: () => ({ ok: false }),
+    measureTightSignBox: () => ({ xPct: 22, yPct: 43, wPct: 16, hPct: 6, angleDeg: 0 }),
+    ensureSignFontsLoaded: () => Promise.resolve(),
+    pickFontFamily: () => 'sans-serif',
+    Client: class {
+      constructor() { this.cache = new Map(); }
+      preloadFonts() {}
+      request() { return Promise.resolve(null); }
+      put() { return false; }
+      get() { return null; }
+      stopWorker() {}
+      destroy() {}
+    },
+  };
+  try {
+    const controller = TheaterPlayer.createController({ container: env.container, getServerBase: () => 'http://127.0.0.1:1', invokeCmd: async () => ({}), getPlayerPrefs: () => ({ theaterMode: true, subMode: 'translated', muted: true }) });
+    await controller.openVideo({ videoId: 'v-l6-nocut', title: 'NoCut', duration: 10, localPath: '/tmp/v.mp4' }, null, { autoPlay: false });
+    const v = env.container.querySelector('#tpVideo');
+    const overlay = env.container.querySelector('#tpSignOverlay');
+    v.src = 'http://127.0.0.1/stream/nocut';
+    v.videoWidth = 1280; v.videoHeight = 720; v.readyState = 4;
+    v.paused = false;
+    v.currentTime = 1.0;
+    env.tick();
+    assert.equal(overlay.children.length, 1);
+
+    let frameCallback2 = null;
+    env.video.requestVideoFrameCallback = (cb) => { frameCallback2 = cb; return 1; };
+    await controller.openVideo({ videoId: 'v-l6-nocut', title: 'PausedCut', duration: 10, localPath: '/tmp/v.mp4' }, null, { autoPlay: false });
+    const v2 = env.container.querySelector('#tpVideo');
+    const overlay2 = env.container.querySelector('#tpSignOverlay');
+    v2.src = 'http://127.0.0.1/stream/paused';
+    v2.videoWidth = 1280; v2.videoHeight = 720; v2.readyState = 4;
+    v2.paused = true;
+    mainKind = 'prev';
+    v2.currentTime = 1.0;
+    env.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    env.tick();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(overlay2.children.length, 0);
+
+    // Resume playback past cut point -> box must reappear immediately
+    v2.paused = false;
+    mainKind = 'sign';
+    v2.currentTime = 1.2;
+    frameCallback2?.();
+    await new Promise(setImmediate);
+    env.tick();
+    assert.equal(overlay2.children.length, 1);
+  } finally {
+    global.document.createElement = origCreate;
+    global.createImageBitmap = origBitmap;
+    global.window.SignBlend = origSignBlend;
+    env.cleanup();
+  }
+});
+
+test('YTCL-210 L7: gradual fade-in and camera pan are NOT hidden; abrupt cut followed by moving new scene shows immediately after cut', async () => {
+  const env = createMockDomEnv({
+    subResponse: {
+      videoId: 'v-l7',
+      cues: [],
+      signs: [{ startMs: 1000, endMs: 2500, xPct: 20, yPct: 40, wPct: 24, hPct: 14, translated: 'Nhà ăn tầng 3', fgHex: '#ffffff', bgHex: '#111111' }],
+    },
+  });
+  let mode = 'fade'; // 'fade' | 'pan' | 'cut-move'
+  let mainTime = 0.5;
+  const origSignBlend = global.window.SignBlend;
+  const origCreate = global.document.createElement;
+  const origBitmap = global.createImageBitmap;
+  const shadeAt = (t) => {
+    if (mode === 'fade') return Math.min(255, Math.max(0, Math.round((t - 1.0) * 160))); // +6.4 per 40ms, +56 over 350ms
+    if (mode === 'pan') return Math.min(255, Math.max(0, Math.round((t - 1.0) * 200)));  // +8 per 40ms, +70 over 350ms
+    return t < 1.08 ? 20 : 140 + Math.round((t - 1.08) * 150); // abrupt +120 jump at 1.08s, then keeps moving (+6/40ms)
+  };
+  global.createImageBitmap = async () => ({ close() {} });
+  global.document.createElement = (tag) => {
+    const el = origCreate(tag);
+    if (tag === 'canvas') {
+      let val = 0;
+      el.getContext = () => ({
+        drawImage(v) { val = shadeAt(v?.dataset?.pv ? (v._ct || 0) : mainTime); },
+        getImageData: () => ({ data: new Uint8ClampedArray(48 * 27 * 4).fill(val) }),
+      });
+    } else if (tag === 'video') {
+      const listeners = {};
+      el.dataset = { pv: '1' };
+      el.videoWidth = 1280; el.videoHeight = 720; el.readyState = 4;
+      el.addEventListener = (ev, fn) => { (listeners[ev] ||= []).push(fn); };
+      el.removeEventListener = (ev, fn) => { listeners[ev] = (listeners[ev] || []).filter((f) => f !== fn); };
+      el.pause = () => { el.paused = true; };
+      el.removeAttribute = (name) => { if (name === 'src') el.src = ''; };
+      el.load = () => {};
+      el.remove = () => {};
+      Object.defineProperty(el, 'currentTime', {
+        get() { return this._ct || 0; },
+        set(v) { this._ct = v; queueMicrotask(() => { for (const fn of (listeners.seeked || []).splice(0)) fn(); }); },
+      });
+    }
+    return el;
+  };
+  global.window.SignBlend = {
+    framesStill: (a, b) => Math.abs(a[0] - b[0]) <= 3,
+    framesMatch: (a, b) => Math.abs(a[0] - b[0]) <= 7,
+    framesDrift: () => false,
+    isSceneCut: (a, b) => Math.abs(a[0] - b[0]) > 12,
+    frameDiff: (a, b) => ({ mean: Math.abs(a[0] - b[0]), changed: Math.abs(a[0] - b[0]) > 24 ? 1 : 0 }),
+    isAbruptCut: (a, b) => Math.abs(a[0] - b[0]) > 18,
+    inkCount: () => 20,
+    trackSampleShift: () => ({ ok: false }),
+    measureTightSignBox: () => null,
+    ensureSignFontsLoaded: () => Promise.resolve(),
+    pickFontFamily: () => 'sans-serif',
+    Client: class {
+      constructor() { this.cache = new Map(); }
+      preloadFonts() {}
+      request() { return Promise.resolve(null); }
+      put() { return false; }
+      get() { return null; }
+      stopWorker() {}
+      destroy() {}
+    },
+  };
+  try {
+    const runScenario = async (scenario) => {
+      mode = scenario;
+      let frameCallback = null;
+      env.video.requestVideoFrameCallback = (cb) => { frameCallback = cb; return 1; };
+      env.video.cancelVideoFrameCallback = () => {};
+      const controller = TheaterPlayer.createController({ container: env.container, getServerBase: () => 'http://127.0.0.1:1', invokeCmd: async () => ({}), getPlayerPrefs: () => ({ theaterMode: true, subMode: 'translated', muted: true }) });
+      await controller.openVideo({ videoId: `v-l7-${scenario}`, title: scenario, duration: 10, localPath: '/tmp/v.mp4' }, null, { autoPlay: false });
+      const v = env.container.querySelector('#tpVideo');
+      const overlay = env.container.querySelector('#tpSignOverlay');
+      v.src = `http://127.0.0.1/stream/${scenario}`;
+      v.videoWidth = 1280; v.videoHeight = 720; v.readyState = 4; v.paused = false;
+      const step = async (sec) => { mainTime = sec; v.currentTime = sec; frameCallback?.(); await new Promise(setImmediate); env.tick(); };
+      await new Promise((r) => setTimeout(r, 110));
+      await step(0.5);
+      await new Promise((r) => setTimeout(r, 20));
+      env.tick();
+      await new Promise((r) => setTimeout(r, 20));
+      await step(1.0);
+      return { overlay, step, at100: overlay.children.length };
+    };
+
+    // 1. Fade-in must NOT be hidden at startMs
+    const fadeRes = await runScenario('fade');
+    assert.equal(fadeRes.at100, 1);
+
+    // 2. Camera pan must NOT be hidden at startMs
+    const panRes = await runScenario('pan');
+    assert.equal(panRes.at100, 1);
+
+    // 3. Abrupt cut at 1.08s followed by moving new scene: hidden at 1.00..1.04, shown immediately at 1.08+
+    const cutRes = await runScenario('cut-move');
+    assert.equal(cutRes.at100, 0);
+    await cutRes.step(1.04);
+    assert.equal(cutRes.overlay.children.length, 0);
+    await cutRes.step(1.12);
+    assert.equal(cutRes.overlay.children.length, 1);
+  } finally {
+    global.document.createElement = origCreate;
+    global.createImageBitmap = origBitmap;
+    global.window.SignBlend = origSignBlend;
+    env.cleanup();
+  }
+});
+
+test('YTCL-210 L8: blended horizontal sign uses framesMatch (not framesStill) and ink0 === 0 without scene cut does NOT hide', async () => {
+  const env = createMockDomEnv({
+    subResponse: {
+      videoId: 'v-l8-rules',
+      cues: [],
+      signs: [{ startMs: 1000, endMs: 3000, xPct: 20, yPct: 40, wPct: 24, hPct: 14, translated: 'Nhà ăn', fgHex: '#ffffff', bgHex: '#111111' }],
+    },
+  });
+  let shade = 100;
+  const origSignBlend = global.window.SignBlend;
+  const origCreate = global.document.createElement;
+  const origBitmap = global.createImageBitmap;
+  global.createImageBitmap = async () => ({ close() {} });
+  global.document.createElement = (tag) => {
+    const el = origCreate(tag);
+    if (tag === 'canvas') {
+      el.getContext = () => ({
+        drawImage() {},
+        getImageData: () => ({ data: new Uint8ClampedArray(48 * 27 * 4).fill(shade) }),
+      });
+    }
+    return el;
+  };
+  global.window.SignBlend = {
+    framesStill: (a, b) => Math.abs(a[0] - b[0]) <= 3,
+    framesMatch: (a, b) => Math.abs(a[0] - b[0]) <= 7,
+    framesDrift: () => false,
+    isSceneCut: () => false,
+    isAbruptCut: () => false,
+    frameDiff: () => ({ mean: 0, changed: 0 }),
+    inkCount: () => 0, // ink0 === 0 at startMs, no scene cut!
+    ensureSignFontsLoaded: () => Promise.resolve(),
+    pickFontFamily: () => 'sans-serif',
+    Client: class {
+      constructor() { this.cache = new Map(); }
+      preloadFonts() {}
+      request() { return Promise.resolve({ useNew: true, patch: { width: 40, height: 20, close() {} }, patchRect: { x: 0.2, y: 0.4, width: 0.24, height: 0.14 } }); }
+      put(k, s, r) { this.cache.set(k, { sample: s, result: r }); return true; }
+      get(k, s) { const v = this.cache.get(k); return v && Math.abs(v.sample[0] - s[0]) <= 7 ? v.result : null; }
+      stopWorker() {}
+      destroy() {}
+    },
+  };
+  try {
+    const controller = TheaterPlayer.createController({ container: env.container, getServerBase: () => 'http://127.0.0.1:1', invokeCmd: async () => ({}), getPlayerPrefs: () => ({ theaterMode: true, subMode: 'translated', muted: true }) });
+    await controller.openVideo({ videoId: 'v-l8-rules', title: 'L8', duration: 10 }, null, { autoPlay: false });
+    const v = env.container.querySelector('#tpVideo');
+    const overlay = env.container.querySelector('#tpSignOverlay');
+    v.videoWidth = 1280; v.videoHeight = 720; v.readyState = 4; v.paused = false;
+
+    // 1. ink0 === 0 without signSceneCutAt must still show fallback box immediately at startMs
+    v.currentTime = 1.05;
+    env.tick();
+    assert.equal(overlay.children.length, 1);
+    assert.equal(overlay.children[0].className, 'tp-sign');
+
+    // 2. Settle >= 300ms -> blend
+    await new Promise((r) => setTimeout(r, 110));
+    v.currentTime = 1.2; env.tick();
+    await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 110));
+    v.currentTime = 1.55; env.tick();
+    assert.equal(overlay.children.length, 1);
+    assert.equal(overlay.children[0].width, 40);
+
+    // 3. Diff = 5 (fails framesStill <= 3, passes framesMatch <= 7): must STAY blended!
+    shade = 105;
+    await new Promise((r) => setTimeout(r, 110));
+    v.currentTime = 1.7; env.tick();
+    assert.equal(overlay.children.length, 1);
+    assert.equal(overlay.children[0].width, 40);
+  } finally {
+    global.document.createElement = origCreate;
+    global.createImageBitmap = origBitmap;
+    global.window.SignBlend = origSignBlend;
+    env.cleanup();
+  }
+});
+
+test('YTCL-210 L9: tightBox stays stable across gentle motion and only re-measures on real scene cut', async () => {
+  const env = createMockDomEnv({
+    subResponse: {
+      videoId: 'v-l9-stable-tight',
+      cues: [],
+      signs: [{ startMs: 1000, endMs: 4000, xPct: 20, yPct: 40, wPct: 24, hPct: 14, translated: 'Mèo Trần Mặc', fgHex: '#ffffff', bgHex: '#111111' }],
+    },
+  });
+  let shade = 100;
+  let measureCalls = 0;
+  const origSignBlend = global.window.SignBlend;
+  const origCreate = global.document.createElement;
+  const origBitmap = global.createImageBitmap;
+  global.createImageBitmap = async () => ({ close() {} });
+  global.document.createElement = (tag) => {
+    const el = origCreate(tag);
+    if (tag === 'canvas') {
+      el.getContext = () => ({
+        drawImage() {},
+        getImageData: () => ({ data: new Uint8ClampedArray(48 * 27 * 4).fill(shade) }),
+      });
+    }
+    return el;
+  };
+  global.window.SignBlend = {
+    framesStill: (a, b) => Math.abs(a[0] - b[0]) <= 3,
+    framesMatch: (a, b) => Math.abs(a[0] - b[0]) <= 7,
+    framesDrift: () => false,
+    isSceneCut: (a, b) => Math.abs(a[0] - b[0]) > 15,
+    isAbruptCut: () => false,
+    frameDiff: () => ({ mean: 0, changed: 0 }),
+    measureTightSignBox: () => {
+      measureCalls += 1;
+      return { xPct: 22, yPct: 42, wPct: 12 + measureCalls, hPct: 8, angleDeg: 35.5 };
+    },
+    ensureSignFontsLoaded: () => Promise.resolve(),
+    pickFontFamily: () => 'sans-serif',
+    Client: class {
+      constructor() { this.cache = new Map(); }
+      preloadFonts() {}
+      request() { return Promise.resolve(null); }
+      put() { return true; }
+      get() { return null; }
+      stopWorker() {}
+      destroy() {}
+    },
+  };
+  try {
+    const controller = TheaterPlayer.createController({ container: env.container, getServerBase: () => 'http://127.0.0.1:1', invokeCmd: async () => ({}), getPlayerPrefs: () => ({ theaterMode: true, subMode: 'translated', muted: true }) });
+    await controller.openVideo({ videoId: 'v-l9-stable-tight', title: 'L9', duration: 10 }, null, { autoPlay: false });
+    const v = env.container.querySelector('#tpVideo');
+    const overlay = env.container.querySelector('#tpSignOverlay');
+    v.videoWidth = 1280; v.videoHeight = 720; v.readyState = 4; v.paused = false;
+
+    v.currentTime = 1.05;
+    env.tick();
+    assert.equal(measureCalls, 1);
+    const firstWidth = overlay.children[0].style.width;
+
+    // Gentle motion (diff = 6: fails framesStill <= 3, NOT isSceneCut > 15): must NOT re-measure
+    shade = 106;
+    await new Promise((r) => setTimeout(r, 110));
+    v.currentTime = 1.2; env.tick();
+    shade = 112;
+    await new Promise((r) => setTimeout(r, 110));
+    v.currentTime = 1.35; env.tick();
+    assert.equal(measureCalls, 1);
+    assert.equal(overlay.children[0].style.width, firstWidth);
+
+    // Real scene cut (diff = 30 > 15): MUST re-measure
+    shade = 142;
+    await new Promise((r) => setTimeout(r, 110));
+    v.currentTime = 1.5; env.tick();
+    assert.equal(measureCalls, 2);
+  } finally {
+    global.document.createElement = origCreate;
+    global.createImageBitmap = origBitmap;
+    global.window.SignBlend = origSignBlend;
+    env.cleanup();
+  }
+});

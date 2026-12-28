@@ -269,6 +269,8 @@ const TheaterPlayer = (() => {
     let signPreloadLastNow = 0;
     const signPreloadDone = new Set();
     const signSettledKeys = new Set();
+    const signSceneCutAt = new Map();
+    const signTightBoxCache = new Map();
     const SIGN_PRELOAD_GRACE_MS = 80;
     const signStates = new Map();
     let signFontsNotified = false;
@@ -1273,12 +1275,21 @@ const TheaterPlayer = (() => {
       context.drawImage(video, left * video.videoWidth, top * video.videoHeight, (right - left) * video.videoWidth, (bottom - top) * video.videoHeight, 0, 0, 48, 27);
       return context.getImageData(0, 0, 48, 27).data;
     };
+    const sampleFullFrame = (video) => {
+      const canvas = signSampleCanvas ||= document.createElement('canvas');
+      canvas.width = 48; canvas.height = 27;
+      const context = canvas.getContext('2d', { willReadFrequently: true });
+      context.drawImage(video, 0, 0, 48, 27);
+      return context.getImageData(0, 0, 48, 27).data;
+    };
     const teardownSignPreload = () => {
       signPreloadSeq += 1;
       clearTimeout(signPreloadTimer);
       signPreloadTimer = null;
       signPreloadBusy = false;
       signPreloadDone.clear();
+      signSceneCutAt.clear();
+      signTightBoxCache.clear();
       signPreloadLastNow = 0;
       if (signPreloadVideo) {
         try { signPreloadVideo.pause?.(); } catch {}
@@ -1290,15 +1301,17 @@ const TheaterPlayer = (() => {
     const preloadUpcomingSigns = (video) => {
       const blend = typeof window !== 'undefined' ? window.SignBlend : null;
       if (!blend || !currentItem?.localPath || signPixelDisabled || signStyle !== 'blend' || container.classList.contains('tp-mini')) return;
-      if (video.paused || video.ended || video.readyState < 3 || !video.videoWidth || !video.videoHeight) return;
+      if (video.ended || video.readyState < 3 || !video.videoWidth || !video.videoHeight) return;
+      const now = video.currentTime * 1000;
+      const pausedNearStart = video.paused && (subBundle?.signs || []).some((s) => s.reviewStatus !== 'pending' && s.reviewStatus !== 'rejected' && s.translated && now >= s.startMs && now < s.startMs + 250 && !signPreloadDone.has(signKey(s)));
+      if (video.paused && !pausedNearStart) return;
       const src = video.currentSrc || video.src;
       if (!src || signPreloadBusy) return;
-      const now = video.currentTime * 1000;
       if (now + 500 < signPreloadLastNow) signPreloadDone.clear();
       signPreloadLastNow = now;
       const windowEnd = now + 10000;
       const upcoming = (subBundle?.signs || [])
-        .filter((s) => s.reviewStatus !== 'pending' && s.reviewStatus !== 'rejected' && s.translated && s.startMs >= now && s.startMs <= windowEnd)
+        .filter((s) => s.reviewStatus !== 'pending' && s.reviewStatus !== 'rejected' && s.translated && (pausedNearStart ? (now >= s.startMs && now < s.startMs + 250) : (s.startMs >= now && s.startMs <= windowEnd)))
         .filter((s) => {
           const k = signKey(s);
           return !signPreloadDone.has(k) && !signClient?.cache?.has?.(k);
@@ -1351,6 +1364,9 @@ const TheaterPlayer = (() => {
               frame.width = 640; frame.height = Math.max(1, Math.round(640 * pv.videoHeight / pv.videoWidth));
               frame.getContext('2d').drawImage(pv, 0, 0, frame.width, frame.height);
               const sources = (subBundle?.signs || []).filter((entry) => probeMs >= entry.startMs && probeMs <= entry.endMs);
+              const fullProbe = sampleFullFrame(pv);
+              const fullValid = fullProbe.some((v) => v > 0);
+              const prepared = [];
               for (const sign of group) {
                 if (!stillValid()) break;
                 const key = signKey(sign);
@@ -1363,10 +1379,47 @@ const TheaterPlayer = (() => {
                   blend.cropClassifyBitmap?.(pv, sign) ?? Promise.resolve(null),
                 ]);
                 if (!stillValid()) { image.close?.(); classifyImage?.close?.(); break; }
+                prepared.push({ sign, key, sample, vertical, image, classifyImage });
+              }
+              if (anchor.endMs - anchor.startMs >= 300 && fullValid && blend.isSceneCut && blend.isAbruptCut && blend.frameDiff && stillValid()) {
+                const seekPv = (ms) => new Promise((resolveSeek) => {
+                  const doneSeek = () => { clearTimeout(tId); resolveSeek(true); };
+                  const tId = setTimeout(() => { pv.removeEventListener?.('seeked', doneSeek); resolveSeek(false); }, 300);
+                  pv.addEventListener?.('seeked', doneSeek, { once: true });
+                  pv.currentTime = ms / 1000;
+                });
+                if (await seekPv(anchor.startMs) && stillValid()) {
+                  let lo = anchor.startMs, hi = probeMs;
+                  let fullLo = sampleFullFrame(pv), fullHi = fullProbe;
+                  if (blend.isSceneCut(fullLo, fullHi)) {
+                    while (hi - lo > 45 && stillValid()) {
+                      const mid = Math.round((lo + hi) / 2);
+                      if (!(await seekPv(mid)) || !stillValid()) break;
+                      const fullMid = sampleFullFrame(pv);
+                      if (blend.frameDiff(fullLo, fullMid).mean >= blend.frameDiff(fullMid, fullHi).mean) { hi = mid; fullHi = fullMid; }
+                      else { lo = mid; fullLo = fullMid; }
+                    }
+                    if (blend.isAbruptCut(fullLo, fullHi) && stillValid()) {
+                      const cutAtMs = Math.round((lo + hi) / 2);
+                      for (const sign of group) signSceneCutAt.set(signKey(sign), cutAtMs);
+                    }
+                  }
+                }
+              }
+              if (video.paused && stillValid()) {
+                updateSignFrames(video);
+                renderSigns(activeSceneSigns(video), video);
+              }
+              for (const item of prepared) {
+                if (!stillValid()) { item.image.close?.(); item.classifyImage?.close?.(); continue; }
+                const { sign, key, sample, vertical, image, classifyImage } = item;
                 const result = await signClient.request(image, vertical ? blend.verticalEraseCue(sign, sources) : sign, classifyImage);
                 if (!stillValid()) { result?.patch?.close?.(); break; }
                 if (result && signClient.put(key, sample, result)) {
                   signSettledKeys.add(key);
+                } else if (!result && !vertical && !sign.solidPlate && blend.measureTightSignBox) {
+                  const tight = blend.measureTightSignBox(frame, sign);
+                  if (tight) signTightBoxCache.set(key, tight);
                 }
               }
             } catch {
@@ -1427,6 +1480,9 @@ const TheaterPlayer = (() => {
         try {
           const sample = sampleSign(video, sign);
           const cached = signClient?.cache.get(key);
+          const cutAtMs = signSceneCutAt.get(key);
+          const maxHideMs = Math.min(600, Math.max(250, (sign.endMs - sign.startMs) * 0.45));
+          const inCutWindow = cutAtMs != null && now < Math.min(cutAtMs, sign.startMs + maxHideMs);
           const matchFn = vertical ? blend.framesMatch : (blend.framesStill || blend.framesMatch);
           const hasPreload = Boolean(cached?.sample && signSettledKeys.has(key));
           if ((!state || state.status === 'waiting') && hasPreload && matchFn(cached.sample, sample)) {
@@ -1455,7 +1511,9 @@ const TheaterPlayer = (() => {
               sample,
               started: now,
               firstSeen: now,
-              graceUntil: hasPreload ? performance.now() + SIGN_PRELOAD_GRACE_MS : 0,
+              lastNow: now,
+              inPrevScene: inCutWindow,
+              graceUntil: (hasPreload || inCutWindow) ? performance.now() + SIGN_PRELOAD_GRACE_MS : 0,
               result: null,
               epoch: 0,
               attempts: 0,
@@ -1464,10 +1522,23 @@ const TheaterPlayer = (() => {
             };
             signStates.set(key, state);
           } else if (hasPreload && state.status === 'waiting' && performance.now() < state.graceUntil) {
+            state.lastNow = now;
             continue;
+          } else if (state.status === 'waiting' && !state.inPrevScene && inCutWindow) {
+            state.inPrevScene = true;
+            state.graceUntil = performance.now() + SIGN_PRELOAD_GRACE_MS;
+            state.lastNow = now;
+          } else if (state.status === 'waiting' && state.inPrevScene && ((cutAtMs != null && !inCutWindow) || now - sign.startMs >= maxHideMs)) {
+            state.inPrevScene = false;
+            state.graceUntil = 0;
+            state.sample = sample;
+            state.started = now;
+            state.lastNow = now;
+            state.tightBoxChecked = false;
+            state.tightBox = null;
           } else if (now < state.started) {
             if (state.status === 'blend') { state.status = 'box'; state.result = null; }
-            else { state.sample = sample; state.started = now; state.epoch++; state.attempts = 0; state.retryAt = 0; state.pending = false; state.result = null; }
+            else { state.sample = sample; state.started = now; state.lastNow = now; state.tightBoxChecked = false; state.tightBox = null; state.epoch++; state.attempts = 0; state.retryAt = 0; state.pending = false; state.result = null; }
           } else if (state.status === 'blend') {
             const ink = blend.inkCount && sign.fgHex && sign.bgHex ? blend.inkCount(sample, sign, state.sample) : state.ink;
             const match = vertical
@@ -1478,9 +1549,12 @@ const TheaterPlayer = (() => {
             } else if (vertical) {
               state.prevSample = sample;
             }
-          } else if (!(vertical ? blend.framesMatch : (blend.framesStill || blend.framesMatch))(state.sample, sample)) {
+          } else if (!matchFn(state.sample, sample)) {
             if (active.length === 1 && signClient?.pending?.size) signClient.stopWorker();
-            state.sample = sample; state.started = now; state.epoch++; state.attempts = 0; state.retryAt = 0; state.pending = false; state.result = null;
+            const sceneChanged = !blend.isSceneCut || blend.isSceneCut(state.sample, sample);
+            state.sample = sample; state.started = now; state.lastNow = now; state.inPrevScene = false; state.graceUntil = 0;
+            if (sceneChanged) { state.tightBoxChecked = false; state.tightBox = null; }
+            state.epoch++; state.attempts = 0; state.retryAt = 0; state.pending = false; state.result = null;
           } else if (state.result && now - state.started >= 300) {
             state.sample = state.readySample;
             state.prevSample = state.readySample;
@@ -1488,10 +1562,12 @@ const TheaterPlayer = (() => {
             state.status = 'blend';
             signSettledKeys.add(key);
           } else if (now - state.started >= 90 && !state.pending && state.attempts < 3 && now >= state.retryAt) {
+            state.lastNow = now;
+            if (state.inPrevScene) continue;
             state.pending = true;
             signClient ||= new blend.Client();
             const cached = signClient.cache.get(key);
-            if (cached?.sample && (vertical ? blend.framesMatch : (blend.framesStill || blend.framesMatch))(cached.sample, sample)) {
+            if (cached?.sample && matchFn(cached.sample, sample)) {
               state.result = signClient.get(key, sample);
               state.readySample = sample;
               state.pending = false;
@@ -1534,7 +1610,10 @@ const TheaterPlayer = (() => {
 
     const isPreloadGrace = (sign) => {
       const state = signStates.get(signKey(sign));
-      return signStyle === 'blend' && !signPixelDisabled && state?.status === 'waiting' && state.graceUntil > performance.now();
+      if (signStyle !== 'blend' || signPixelDisabled || state?.status !== 'waiting') return false;
+      if (state.graceUntil > performance.now()) return true;
+      const maxHideMs = Math.min(600, Math.max(250, (sign.endMs - sign.startMs) * 0.45));
+      return Boolean(state.inPrevScene && (state.lastNow ?? sign.startMs) - sign.startMs < maxHideMs);
     };
 
     const renderSigns = (signs, video) => {
@@ -1550,7 +1629,10 @@ const TheaterPlayer = (() => {
       const subtitles = container.querySelector('#tpSubOverlay');
       const subBox = subtitles && !subtitles.classList.contains('hidden') ? subtitles.getBoundingClientRect() : null;
       const subtitleRect = subBox ? { left: subBox.left, top: subBox.top, width: subBox.width, height: subBox.height } : null;
-      const key = JSON.stringify([rect, visible, activeSources, subtitleRect, signStyle, signPixelDisabled, visible.map((sign) => signStates.get(signKey(sign))?.status)]);
+      const key = JSON.stringify([rect, visible, activeSources, subtitleRect, signStyle, signPixelDisabled, visible.map((sign) => {
+        const st = signStates.get(signKey(sign));
+        return [st?.status, Boolean(st?.inPrevScene), Boolean(st?.tightBox), !st?.tightBoxChecked];
+      })]);
       if (layer.dataset.renderKey === key) return;
       layer.dataset.renderKey = key;
       layer.replaceChildren();
@@ -1596,6 +1678,7 @@ const TheaterPlayer = (() => {
           },
           rect.width, rect.height);
       }
+      let tightCanvas = null;
       visible.forEach((sign) => {
         if (blend?.layoutVerticalSigns && vertical.includes(sign)) return;
         const state = signStates.get(signKey(sign));
@@ -1611,7 +1694,36 @@ const TheaterPlayer = (() => {
             return;
           } catch { state.status = 'box'; }
         }
-        const bounds = computeSignRect(rect, sign);
+        if (state && !state.tightBoxChecked && !state.inPrevScene && !sign.solidPlate && blend?.measureTightSignBox) {
+          const preloadedTight = signTightBoxCache.get(signKey(sign));
+          if (preloadedTight) {
+            state.tightBoxChecked = true;
+            state.tightBox = preloadedTight;
+          } else if (video.readyState >= 2 && video.videoWidth) {
+            state.tightBoxChecked = true;
+            try {
+              if (!tightCanvas) {
+                tightCanvas = document.createElement('canvas');
+                tightCanvas.width = 640; tightCanvas.height = Math.max(1, Math.round(640 * video.videoHeight / video.videoWidth));
+                tightCanvas.getContext('2d').drawImage(video, 0, 0, tightCanvas.width, tightCanvas.height);
+              }
+              state.tightBox = blend.measureTightSignBox(tightCanvas, sign);
+            } catch {}
+          }
+        }
+        let activeTight = state?.tightBox || signTightBoxCache.get(signKey(sign)) || null;
+        const origBounds = computeSignRect(rect, sign);
+        let bounds = activeTight ? computeSignRect(rect, { ...sign, ...activeTight }) : origBounds;
+        if (activeTight && visible.some((other) => {
+          if (other === sign) return false;
+          const ob = computeSignRect(rect, other);
+          const ix = Math.max(0, Math.min(bounds.left + bounds.width, ob.left + ob.width) - Math.max(bounds.left, ob.left));
+          const iy = Math.max(0, Math.min(bounds.top + bounds.height, ob.top + ob.height) - Math.max(bounds.top, ob.top));
+          return ix * iy > 0;
+        })) {
+          activeTight = null;
+          bounds = origBounds;
+        }
         if (!bounds.width || !bounds.height) return;
         const el = document.createElement('div');
         el.className = sign.solidPlate ? 'tp-sign has-solid-plate' : 'tp-sign';
@@ -1625,15 +1737,24 @@ const TheaterPlayer = (() => {
         Object.assign(el.style, {
           left: `${bounds.left}px`, top: `${bounds.top}px`, width: `${bounds.width}px`, height: `${bounds.height}px`,
           color: /^#[\da-f]{3}([\da-f]{3})?$/i.test(sign.fgHex || '') ? sign.fgHex : '#ffffff',
-          backgroundColor: sign.solidPlate ? bg : `${fullBg}e6`,
+          backgroundColor: sign.solidPlate ? bg : (activeTight ? `${fullBg}f7` : `${fullBg}e6`),
           fontFamily: blend?.pickFontFamily ? blend.pickFontFamily(horizStyle) : (horizStyle === 'serif' ? 'serif' : 'sans-serif'),
+          transform: activeTight?.angleDeg ? `rotate(${activeTight.angleDeg}deg)` : '',
+          transformOrigin: 'center center',
         });
         layer.appendChild(el);
-        let size = Math.max(8, Math.min(48, bounds.height * 0.65, rect.width / 35));
-        el.style.fontSize = `${size}px`;
-        while (size > 8 && (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth)) {
-          size = Math.max(8, size - 1);
+        const fitEl = (b) => {
+          let size = Math.max(8, Math.min(48, b.height * 0.65, rect.width / 35));
           el.style.fontSize = `${size}px`;
+          while (size > 8 && (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth)) {
+            size = Math.max(8, size - 1);
+            el.style.fontSize = `${size}px`;
+          }
+        };
+        fitEl(bounds);
+        if (activeTight && (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth)) {
+          Object.assign(el.style, { left: `${origBounds.left}px`, top: `${origBounds.top}px`, width: `${origBounds.width}px`, height: `${origBounds.height}px`, transform: '' });
+          fitEl(origBounds);
         }
       });
     };
@@ -1752,7 +1873,7 @@ const TheaterPlayer = (() => {
       if (container.classList.contains('tp-mini') && (signPreloadVideo || signPreloadBusy)) teardownSignPreload();
       const hasSignToCheck = signStyle === 'blend' && !signPixelDisabled && !container.classList.contains('tp-mini') && activeSigns.some((s) => {
         const state = signStates.get(signKey(s));
-        return !state || (state.graceUntil > 0 && performance.now() < state.graceUntil);
+        return !state || state.inPrevScene || (state.graceUntil > 0 && performance.now() < state.graceUntil);
       });
       if (hasSignToCheck || ((!v.requestVideoFrameCallback || v.paused) && performance.now() - signLastSample >= 100)) {
         signLastSample = performance.now();

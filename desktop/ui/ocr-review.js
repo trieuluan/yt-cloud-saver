@@ -650,11 +650,16 @@ if (typeof document !== 'undefined') {
             return ctx.getImageData(0, 0, 48, 27).data;
         };
         const available = frames.map((entry, index) => entry.status === 'fulfilled' ? { image: entry.value, index, at: OcrReview.signPreviewTime(cue, index), sample: sample(entry.value) } : null).filter(Boolean);
+        const startIdx = window.SignBlend.findCueSceneStart?.(available) ?? 0;
         let selected = null, result = null, still = false;
         const pairs = [];
-        for (let index = 1; index < available.length; index++) {
-          const previous = available[index - 1], next = available[index];
-          if (next.index !== previous.index + 1 || next.at - previous.at < 300) continue;
+        for (let i = startIdx; i < available.length - 1; i++) {
+          const previous = available[i];
+          let next = available[i + 1];
+          if (next.at - previous.at < 300 && i + 2 < available.length && available[i + 2].at - previous.at >= 300 && !window.SignBlend.isSceneCut?.(previous.sample, next.sample)) {
+            next = available[i + 2];
+          }
+          if (next.at - previous.at < 300) continue;
           if (window.SignBlend.framesStill(previous.sample, next.sample)) pairs.unshift(next);
           else if (vertical && window.SignBlend.framesMatch?.(previous.sample, next.sample)) pairs.push(next);
         }
@@ -674,6 +679,23 @@ if (typeof document !== 'undefined') {
           if (result) { selected = next; break; }
         }
         if (!selected) {
+          const fallbackFrame = available[startIdx] || available[0];
+          if (!vertical && fallbackFrame?.image && window.SignBlend.measureTightSignBox) {
+            const c = document.createElement('canvas'); c.width = 640; c.height = Math.max(1, Math.round(640 * fallbackFrame.image.naturalHeight / fallbackFrame.image.naturalWidth));
+            c.getContext('2d').drawImage(fallbackFrame.image, 0, 0, c.width, c.height);
+            const tight = window.SignBlend.measureTightSignBox(c, cue);
+            if (tight) {
+              if (!box.dataset.origLeft) {
+                box.dataset.origLeft = box.style.left; box.dataset.origTop = box.style.top;
+                box.dataset.origWidth = box.style.width; box.dataset.origHeight = box.style.height;
+              }
+              Object.assign(box.style, { left: `${tight.xPct.toFixed(1)}%`, top: `${tight.yPct.toFixed(1)}%`, width: `${tight.wPct.toFixed(1)}%`, height: `${tight.hPct.toFixed(1)}%`, transform: tight.angleDeg ? `rotate(${tight.angleDeg}deg)` : '', transformOrigin: 'center center' });
+            }
+          }
+          if (startIdx > 0 && available[startIdx] && !(Number(img.dataset.signFrameMs) >= available[startIdx].at)) {
+            img.addEventListener('load', () => { if (current()) { setSignFrameTime(img, available[startIdx].at); syncSignFrameStages(); } }, { once: true });
+            img.src = available[startIdx].image.src;
+          }
           if (notice) notice.textContent = available.length < 2 ? 'Chưa kiểm được chuyển động; Theater có thể dùng hộp.' : still ? 'Không tìm thấy đủ nét chữ; dùng hộp che.' : 'Cảnh chuyển động; dùng hộp che.';
           syncSignFrameStages();
           return;
@@ -758,13 +780,20 @@ if (typeof document !== 'undefined') {
 
       const simBox = stage.querySelector('.sign-overlay-sim');
       if (simBox) {
-        const hPct = parseFloat(simBox.style.height) || parseFloat(simBox.style.minHeight) || 8;
-        const boxH = (rect.height * hPct) / 100;
-        let size = Math.max(8, Math.min(24, Math.round(boxH * 0.62), Math.round(rect.width / 28)));
-        simBox.style.fontSize = `${size}px`;
-        while (size > 8 && (simBox.scrollHeight > simBox.clientHeight || simBox.scrollWidth > simBox.clientWidth)) {
-          size = Math.max(8, size - 1);
+        const fitSimBox = () => {
+          const hPct = parseFloat(simBox.style.height) || parseFloat(simBox.style.minHeight) || 8;
+          const boxH = (rect.height * hPct) / 100;
+          let size = Math.max(8, Math.min(24, Math.round(boxH * 0.62), Math.round(rect.width / 28)));
           simBox.style.fontSize = `${size}px`;
+          while (size > 8 && (simBox.scrollHeight > simBox.clientHeight || simBox.scrollWidth > simBox.clientWidth)) {
+            size = Math.max(8, size - 1);
+            simBox.style.fontSize = `${size}px`;
+          }
+        };
+        fitSimBox();
+        if (simBox.dataset?.origLeft && (simBox.scrollHeight > simBox.clientHeight || simBox.scrollWidth > simBox.clientWidth)) {
+          Object.assign(simBox.style, { left: simBox.dataset.origLeft, top: simBox.dataset.origTop, width: simBox.dataset.origWidth, height: simBox.dataset.origHeight, transform: '' });
+          fitSimBox();
         }
       }
     }
