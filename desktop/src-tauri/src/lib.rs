@@ -37,7 +37,7 @@ use tauri::{Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_updater::UpdaterExt;
 use tools::{
     check_tools, check_whisper_status, connect_google_drive, create_remote_dir,
-    download_whisper_model, ensure_rclone_config, install_missing_tools, install_whisper_cli,
+    download_whisper_model, ensure_rclone_config, install_missing_tools, install_whisper_cli, update_tools, ToolUpdate,
     list_remote_dirs, list_remotes, remove_whisper_cli, remove_whisper_model, ToolsStatus,
     WhisperStatus,
 };
@@ -681,6 +681,11 @@ async fn delete_local_file(path: String) -> Result<(), String> {
 #[tauri::command]
 async fn download_missing_tools(state: State<'_, AppState>) -> Result<ToolsStatus, String> {
     install_missing_tools(&state.bin_dir).await
+}
+
+#[tauri::command]
+async fn update_tools_cmd(state: State<'_, AppState>) -> Result<Vec<ToolUpdate>, String> {
+    update_tools(&state.bin_dir).await
 }
 
 #[tauri::command]
@@ -1719,6 +1724,7 @@ pub fn run() {
             download_cloud_video,
             cancel_cloud_download,
             download_missing_tools,
+            update_tools_cmd,
             test_ai_connection,
             test_whisper_cloud,
             list_ai_models_cmd,

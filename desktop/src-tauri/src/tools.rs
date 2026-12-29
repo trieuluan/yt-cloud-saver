@@ -511,7 +511,18 @@ fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
 async fn extract_binary_from_zip(zip_path: &Path, binary_name: &str, bin_dir: &Path) -> Result<(), String> {
     let extract_dir = bin_dir.join(format!("_extract_{binary_name}"));
     let _ = std::fs::remove_dir_all(&extract_dir);
-    std::fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
+    let found = unzip_binary(zip_path, binary_name, &extract_dir).await?;
+    let dest = bin_dir.join(found.file_name().ok_or("Invalid archive entry")?);
+    std::fs::copy(&found, &dest).map_err(|e| e.to_string())?;
+    make_executable(&dest);
+
+    let _ = std::fs::remove_dir_all(&extract_dir);
+    let _ = std::fs::remove_file(zip_path);
+    Ok(())
+}
+
+async fn unzip_binary(zip_path: &Path, binary_name: &str, extract_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(extract_dir).map_err(|e| e.to_string())?;
 
     let status = if cfg!(windows) {
         Command::new("powershell")
@@ -535,7 +546,7 @@ async fn extract_binary_from_zip(zip_path: &Path, binary_name: &str, bin_dir: &P
     .map_err(|e| format!("Failed to extract archive: {e}"))?;
 
     if !status.success() {
-        let _ = std::fs::remove_dir_all(&extract_dir);
+        let _ = std::fs::remove_dir_all(extract_dir);
         return Err(format!("Archive extraction exited with {status}"));
     }
 
@@ -544,15 +555,8 @@ async fn extract_binary_from_zip(zip_path: &Path, binary_name: &str, bin_dir: &P
     } else {
         binary_name.to_string()
     };
-    let found = find_file_recursive(&extract_dir, &exe_name)
-        .ok_or_else(|| format!("{exe_name} not found inside downloaded archive"))?;
-    let dest = bin_dir.join(&exe_name);
-    std::fs::copy(&found, &dest).map_err(|e| e.to_string())?;
-    make_executable(&dest);
-
-    let _ = std::fs::remove_dir_all(&extract_dir);
-    let _ = std::fs::remove_file(zip_path);
-    Ok(())
+    find_file_recursive(extract_dir, &exe_name)
+        .ok_or_else(|| format!("{exe_name} not found inside downloaded archive"))
 }
 
 fn deno_url(os: &str, arch: &str) -> Option<String> {
@@ -602,7 +606,7 @@ fn explain_ytdlp(stderr: &str, has_deno: bool) -> String {
                 && ["challenge solving failed", "javascript runtime", "only images are available"].iter().any(|s| lower.contains(s)))
         {
             if has_deno {
-                "Không giải được mã video YouTube. Cập nhật yt-dlp lên bản mới nhất rồi thử lại.".to_string()
+                "Không giải được mã video YouTube. Bấm \"Cập nhật công cụ\" trong mục Công cụ rồi thử lại.".to_string()
             } else {
                 "Thiếu Deno để giải mã video YouTube. Bấm \"Tải công cụ còn thiếu\" rồi thử lại.".to_string()
             }
@@ -621,34 +625,18 @@ pub async fn install_missing_tools(bin_dir: &Path) -> Result<ToolsStatus, String
     }
     std::fs::create_dir_all(bin_dir).map_err(|e| e.to_string())?;
 
+    let url = |name| tool_url(name, std::env::consts::OS, std::env::consts::ARCH);
+
     if find_binary("yt-dlp", bin_dir).is_none() {
-        let url = if cfg!(target_os = "macos") {
-            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
-        } else if cfg!(target_os = "windows") {
-            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-        } else {
-            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
-        };
         let exe_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
         let dest = bin_dir.join(exe_name);
-        download_to_file(url, &dest).await?;
+        download_to_file(&url("yt-dlp").ok_or("yt-dlp is not available for this platform")?, &dest).await?;
         make_executable(&dest);
     }
 
     if find_binary("rclone", bin_dir).is_none() {
-        let url = if cfg!(target_os = "macos") {
-            if cfg!(target_arch = "aarch64") {
-                "https://downloads.rclone.org/rclone-current-osx-arm64.zip"
-            } else {
-                "https://downloads.rclone.org/rclone-current-osx-amd64.zip"
-            }
-        } else if cfg!(target_os = "windows") {
-            "https://downloads.rclone.org/rclone-current-windows-amd64.zip"
-        } else {
-            "https://downloads.rclone.org/rclone-current-linux-amd64.zip"
-        };
         let zip_path = bin_dir.join("rclone.zip");
-        download_to_file(url, &zip_path).await?;
+        download_to_file(&url("rclone").ok_or("rclone is not available for this platform")?, &zip_path).await?;
         extract_binary_from_zip(&zip_path, "rclone", bin_dir).await?;
     }
 
@@ -656,25 +644,135 @@ pub async fn install_missing_tools(bin_dir: &Path) -> Result<ToolsStatus, String
     let deno = install_deno(bin_dir).await;
 
     if find_binary("ffmpeg", bin_dir).is_none() {
-        if cfg!(target_os = "macos") {
-            let zip_path = bin_dir.join("ffmpeg.zip");
-            download_to_file("https://evermeet.cx/ffmpeg/getrelease/zip", &zip_path).await?;
-            extract_binary_from_zip(&zip_path, "ffmpeg", bin_dir).await?;
-        } else if cfg!(target_os = "windows") {
-            let zip_path = bin_dir.join("ffmpeg.zip");
-            download_to_file(
-                "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
-                &zip_path,
-            )
-            .await?;
-            extract_binary_from_zip(&zip_path, "ffmpeg", bin_dir).await?;
-        } else {
-            return Err("On Linux, please install ffmpeg via your package manager (e.g. sudo apt install ffmpeg).".to_string());
-        }
+        let url = url("ffmpeg").ok_or("On Linux, please install ffmpeg via your package manager (e.g. sudo apt install ffmpeg).")?;
+        let zip_path = bin_dir.join("ffmpeg.zip");
+        download_to_file(&url, &zip_path).await?;
+        extract_binary_from_zip(&zip_path, "ffmpeg", bin_dir).await?;
     }
 
     deno?;
     Ok(check_tools(bin_dir).await)
+}
+
+/// Official "latest" download for each managed tool; `None` when there is none.
+fn tool_url(name: &str, os: &str, arch: &str) -> Option<String> {
+    let url = match (name, os) {
+        ("deno", _) => return deno_url(os, arch),
+        ("yt-dlp", "macos") => "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos",
+        ("yt-dlp", "windows") => "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+        ("yt-dlp", _) => "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp",
+        ("rclone", "macos") if arch == "aarch64" => "https://downloads.rclone.org/rclone-current-osx-arm64.zip",
+        ("rclone", "macos") => "https://downloads.rclone.org/rclone-current-osx-amd64.zip",
+        ("rclone", "windows") => "https://downloads.rclone.org/rclone-current-windows-amd64.zip",
+        ("rclone", _) => "https://downloads.rclone.org/rclone-current-linux-amd64.zip",
+        ("ffmpeg", "macos") => "https://evermeet.cx/ffmpeg/getrelease/zip",
+        ("ffmpeg", "windows") => "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
+        _ => return None,
+    };
+    Some(url.to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolUpdate {
+    pub name: &'static str,
+    /// "updated" | "skipped" | "failed"
+    pub state: &'static str,
+    /// Version when updated, otherwise the reason.
+    pub detail: String,
+}
+
+pub async fn update_tools(bin_dir: &Path) -> Result<Vec<ToolUpdate>, String> {
+    if crate::qa_isolated() {
+        return Err("Tool installation is disabled in QA isolated mode".to_string());
+    }
+    std::fs::create_dir_all(bin_dir).map_err(|e| e.to_string())?;
+    Ok(update_tools_with(bin_dir, |url, dest| async move { download_to_file(&url, &dest).await }).await)
+}
+
+async fn update_tools_with<F, Fut>(bin_dir: &Path, fetch: F) -> Vec<ToolUpdate>
+where
+    F: Fn(String, PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut results = Vec::new();
+    for (name, version_arg) in [("yt-dlp", "--version"), ("deno", "--version"), ("ffmpeg", "-version"), ("rclone", "version")] {
+        let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+        // yt-dlp and Deno always go to bin_dir; ffmpeg and rclone only if the app already owns them.
+        let owned = matches!(name, "yt-dlp" | "deno") || bin_dir.join(&exe).is_file();
+        let url = tool_url(name, std::env::consts::OS, std::env::consts::ARCH);
+        let (state, detail) = match url {
+            _ if !owned && find_binary(name, bin_dir).is_some() => ("skipped", "do hệ thống quản lý".to_string()),
+            None => ("skipped", "không có nguồn tải cho máy này".to_string()),
+            Some(_) if !owned => ("skipped", "chưa cài".to_string()),
+            Some(url) => {
+                let tmp = bin_dir.join(format!("_update_{}", uuid::Uuid::new_v4()));
+                let result = replace_tool(&tmp, &bin_dir.join(&exe), name, version_arg, fetch(url, tmp.join("download.zip"))).await;
+                let _ = std::fs::remove_dir_all(&tmp);
+                match result {
+                    Ok(version) => ("updated", version),
+                    Err(e) => ("failed", e.chars().take(160).collect()),
+                }
+            }
+        };
+        results.push(ToolUpdate { name, state, detail });
+    }
+    results
+}
+
+/// Downloads into `tmp`, proves the new binary runs, then renames it over `dest`.
+async fn replace_tool(
+    tmp: &Path,
+    dest: &Path,
+    name: &str,
+    version_arg: &str,
+    fetch: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<String, String> {
+    use std::time::Duration;
+    std::fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(600), fetch).await.map_err(|_| "Tải quá 10 phút".to_string())?
+        .map_err(|_| "Không tải được, kiểm tra mạng rồi thử lại".to_string())?;
+
+    let download = tmp.join("download.zip");
+    let exe_name = dest.file_name().and_then(|n| n.to_str()).ok_or("Invalid tool path")?;
+    let mut magic = [0u8; 2];
+    let is_zip = std::fs::File::open(&download)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+        .map_err(|e| format!("File tải về bị hỏng: {e}"))
+        .map(|_| &magic == b"PK")?;
+    let candidate = if is_zip {
+        unzip_binary(&download, name, &tmp.join("unzipped")).await.map_err(|_| "File tải về bị hỏng".to_string())?
+    } else {
+        let candidate = tmp.join(exe_name);
+        std::fs::rename(&download, &candidate).map_err(|e| e.to_string())?;
+        candidate
+    };
+    make_executable(&candidate);
+
+    let mut command = Command::new(&candidate);
+    command.arg(version_arg).kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(60), command.output())
+        .await
+        .map_err(|_| "Bản mới không phản hồi khi chạy thử".to_string())?
+        .map_err(|e| format!("Bản mới không chạy được: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("Bản mới chạy thử thất bại ({})", out.status));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let version = stdout
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().find(|w| w.contains(|c: char| c.is_ascii_digit())))
+        .ok_or("Bản mới không báo phiên bản")?
+        .to_string();
+
+    std::fs::rename(&candidate, dest).map_err(|e| {
+        if cfg!(windows) {
+            "Không thay được file đang chạy. Đợi tải/đồng bộ xong rồi thử lại.".to_string()
+        } else {
+            format!("Không thay được file: {e}")
+        }
+    })?;
+    Ok(version)
 }
 
 pub fn whisper_models_dir(data_dir: &Path) -> PathBuf {
@@ -924,11 +1022,51 @@ mod cloud_scan_tests {
 
         let js = "WARNING: [youtube] x: n challenge solving failed: Some formats may be missing. Ensure you have a supported JavaScript runtime\nWARNING: Only images are available for download\nERROR: [youtube] x: Requested format is not available";
         assert!(explain_ytdlp(js, false).starts_with("Thiếu Deno"));
-        assert!(explain_ytdlp(js, true).starts_with("Không giải được mã video YouTube. Cập nhật yt-dlp"));
+        assert!(explain_ytdlp(js, true).starts_with("Không giải được mã video YouTube. Bấm \"Cập nhật công cụ\""));
+        assert!(explain_ytdlp(js, true).split(" (ERROR").next().unwrap().chars().count() <= 210);
 
         for other in ["ERROR: Requested format is not available", "WARNING: No supported JavaScript runtime\nERROR: Video unavailable", "boom"] {
             assert_eq!(explain_ytdlp(other, false), other);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_swaps_only_working_binaries() {
+        let bin = std::env::temp_dir().join(format!("tool-update-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&bin).unwrap();
+        let read = |n: &str| std::fs::read_to_string(bin.join(n)).unwrap();
+        for name in ["yt-dlp", "deno", "rclone"] {
+            std::fs::write(bin.join(name), "old").unwrap();
+        }
+        // yt-dlp: network error. deno: broken build. rclone: good build.
+        let results = update_tools_with(&bin, |url, dest| async move {
+            if url.contains("yt-dlp/releases") {
+                std::fs::write(&dest, "partial").unwrap();
+                return Err("offline".to_string());
+            }
+            let body = if url.contains("rclone") { "#!/bin/sh\necho rclone v9.9\n" } else { "#!/bin/sh\nexit 1\n" };
+            std::fs::write(&dest, body).map_err(|e| e.to_string())
+        })
+        .await;
+        let got: Vec<_> = results.iter().map(|r| (r.name, r.state)).collect();
+        assert_eq!(got, [("yt-dlp", "failed"), ("deno", "failed"), ("ffmpeg", "skipped"), ("rclone", "updated")]);
+        assert_eq!(results[3].detail, "v9.9");
+        assert_eq!((read("yt-dlp"), read("deno")), ("old".into(), "old".into()));
+        assert!(read("rclone").contains("v9.9"));
+        // No temp files left; ffmpeg outside bin_dir never written.
+        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 3);
+
+        // rclone outside bin_dir is not fetched.
+        std::fs::remove_file(bin.join("rclone")).unwrap();
+        let results = update_tools_with(&bin, |url, _| async move {
+            assert!(!url.contains("rclone") && !url.contains("ffmpeg"));
+            Err("offline".to_string())
+        })
+        .await;
+        assert_eq!(results[3].state, "skipped");
+        assert!(!bin.join("rclone").exists());
+        std::fs::remove_dir_all(bin).unwrap();
     }
 
     #[test]

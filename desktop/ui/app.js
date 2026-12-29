@@ -13,6 +13,7 @@ const sysBtn = document.getElementById('sysBtn');
 const sysDrawer = document.getElementById('sysDrawer');
 const toolsRow = document.getElementById('toolsRow');
 const installToolsBtn = document.getElementById('installToolsBtn');
+const updateToolsBtn = document.getElementById('updateToolsBtn');
 const viewActivity = document.getElementById('viewActivity');
 const viewSettings = document.getElementById('viewSettings');
 const viewAi = document.getElementById('viewAi');
@@ -82,11 +83,13 @@ const toastEl = document.getElementById('toast');
 
 const SAVED_KEY_PLACEHOLDER = '•••• (đã lưu)';
 
-function showToast(msg) {
+let toastTimer;
+function showToast(msg, ms = 4000) {
   if (!toastEl) return;
+  clearTimeout(toastTimer);
   toastEl.textContent = msg;
   toastEl.classList.remove('hidden');
-  setTimeout(() => toastEl.classList.add('hidden'), 4000);
+  toastTimer = setTimeout(() => toastEl.classList.add('hidden'), ms);
 }
 const aiModelInput = document.getElementById('aiModelInput');
 const aiModelSelect = document.getElementById('aiModelSelect');
@@ -3586,7 +3589,7 @@ qualitySelect.addEventListener('change', persistSettings);
 cookiesSelect.addEventListener('change', persistSettings);
 
 installToolsBtn.addEventListener('click', async () => {
-  installToolsBtn.disabled = true;
+  installToolsBtn.disabled = updateToolsBtn.disabled = true;
   installToolsBtn.textContent = 'Downloading...';
   try {
     await invoke('download_missing_tools');
@@ -3595,8 +3598,25 @@ installToolsBtn.addEventListener('click', async () => {
     connectHint.classList.remove('hidden');
     connectHint.textContent = `Tool download failed: ${err}`;
   } finally {
-    installToolsBtn.disabled = false;
+    installToolsBtn.disabled = updateToolsBtn.disabled = false;
     installToolsBtn.textContent = 'Tải công cụ còn thiếu';
+  }
+});
+
+updateToolsBtn.addEventListener('click', async () => {
+  installToolsBtn.disabled = updateToolsBtn.disabled = true;
+  updateToolsBtn.textContent = 'Đang cập nhật…';
+  try {
+    const labels = { updated: '✓ Đã cập nhật', skipped: '– Bỏ qua', failed: '✗ Lỗi' };
+    const results = await invoke('update_tools_cmd');
+    showToast(results.map((r) => `${labels[r.state]} ${r.name}: ${r.detail}`).join('\n'), 15000);
+    await loadState();
+  } catch (err) {
+    showToast(`✗ Không cập nhật được công cụ: ${err}`, 15000);
+  } finally {
+    installToolsBtn.disabled = updateToolsBtn.disabled = false;
+    updateToolsBtn.textContent = 'Cập nhật công cụ';
+    if (document.activeElement === document.body) updateToolsBtn.focus();
   }
 });
 

@@ -996,6 +996,9 @@ select:focus {
   color: #f9fafb;
   font-size: 13px;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  width: max-content;
+  max-width: 80%;
+  white-space: pre-line;
 }
 
 .jobs-list {
