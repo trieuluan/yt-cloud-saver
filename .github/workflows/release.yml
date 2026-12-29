@@ -62,8 +62,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
-            args: ''
+          - platform: macos-26-intel
+            args: '--target aarch64-apple-darwin'
           - platform: windows-latest
             args: ''
           - platform: ubuntu-24.04
@@ -72,6 +72,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-26-intel' && 'aarch64-apple-darwin' || '' }}
       - name: Install Linux dependencies
         if: matrix.platform == 'ubuntu-24.04'
         run: |
@@ -83,6 +85,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         with:
           projectPath: desktop
+          args: ${{ matrix.args }}
           tagName: ${{ github.ref_name }}
           releaseName: 'YT Cloud Saver ${{ github.ref_name }}'
           releaseBody: 'Download the Desktop installer for your OS and yt-cloud-saver-extension.zip.'
