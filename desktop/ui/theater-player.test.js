@@ -697,27 +697,69 @@ test('clampFontSize, renderedVideoRect, and scaledFontSize handle 14-48px and le
   assert.equal(TheaterPlayer.computeScaledFontSize(24, 1920, true), 40);
 });
 
-test('theater mode toggles via shortcut t, collapses rail, and persists prefs', async () => {
+test('T keeps the side panel; Esc peels menu, panel, fullscreen, theater, but never while typing', async () => {
   const env = createMockDomEnv({
     subResponse: { cues: [{ startMs: 0, endMs: 2000, translated: 'Xin chào', original: 'Hello' }] },
     prefs: { theaterMode: false },
   });
   try {
-    assert.equal(TheaterPlayer.shortcutAction('t'), 'theater');
     await env.controller.openVideo({ videoId: 'th1', title: 'Theater Test', durationSec: 100 });
+    const body = { closest: () => null };
+    const key = (k, target = body) => env.handlers.keydown({ target, key: k, preventDefault() {} });
+    const closed = () => env.getNode('.theater-layout').classList.contains('is-rail-collapsed');
+    const click = (selector) => {
+      const target = { closest: (query) => (query === selector ? target : null) };
+      env.handlers.click({ target });
+    };
+
+    key('t');
+    assert.equal(env.controller.isTheaterMode(), true);
+    assert.equal(closed(), false);
+    assert.deepEqual(env.savedPrefs.at(-1), { theaterMode: true, theaterRailCollapsed: false });
+
+    let exited = 0;
+    global.document.fullscreenElement = {};
+    global.document.exitFullscreen = () => { exited++; global.document.fullscreenElement = null; return Promise.resolve(); };
+    click('#tpSettingsBtn');
+    key('Escape');
+    assert.equal(closed(), false);
+    key('Escape', { closest: () => ({}) });
+    assert.equal(closed(), false, 'typing keeps the layers');
+    key('Escape');
+    assert.equal(closed(), true);
+    assert.equal(exited, 0);
+    key('Escape');
+    assert.equal(exited, 1);
+    assert.equal(env.controller.isTheaterMode(), true);
+    key('Escape');
     assert.equal(env.controller.isTheaterMode(), false);
 
-    env.handlers.keydown({ target: { closest: () => null }, key: 't', preventDefault() {} });
-    assert.equal(env.controller.isTheaterMode(), true);
-    assert.deepEqual(env.savedPrefs.at(-1), { theaterMode: true, theaterRailCollapsed: true });
-    assert.equal(env.getNode('.tp-rail').classList.contains('is-collapsed'), true);
-
-    const expandBtn = env.getNode('#tpRailExpandBtn');
-    expandBtn.closest = (sel) => (sel === '#tpRailExpandBtn' ? expandBtn : null);
-    env.handlers.click({ target: expandBtn });
-    assert.equal(env.getNode('.tp-rail').classList.contains('is-collapsed'), false);
-    assert.deepEqual(env.savedPrefs.at(-1), { theaterRailCollapsed: false });
+    click('[data-tp-rail-open]');
+    assert.equal(closed(), false);
   } finally { env.cleanup(); }
+});
+
+test('controls auto-hide only while playing with no menu open', async () => {
+  const env = createMockDomEnv({ prefs: { theaterMode: true } });
+  const realSetTimeout = global.setTimeout;
+  const timers = [];
+  try {
+    await env.controller.openVideo({ videoId: 'idle', durationSec: 100 });
+    const stage = env.getNode('#tpStage');
+    const video = env.getNode('#tpVideo');
+    stage.contains = () => false;
+    global.setTimeout = (fn, ms) => { if (ms === 2500) timers.push(fn); return 0; };
+    const press = () => env.handlers.keydown({ key: 'Tab', target: { closest: () => null }, preventDefault() {} });
+    video.paused = true;
+    press();
+    assert.equal(timers.length, 0, 'paused never hides');
+    video.paused = false;
+    press();
+    timers.pop()();
+    assert.equal(stage.classList.contains('tp-idle'), true);
+    press();
+    assert.equal(stage.classList.contains('tp-idle'), false, 'any key wakes');
+  } finally { global.setTimeout = realSetTimeout; env.cleanup(); }
 });
 
 test('rail menus retain scroll, restore playlist and expand a collapsed non-theater rail', async () => {
@@ -729,13 +771,13 @@ test('rail menus retain scroll, restore playlist and expand a collapsed non-thea
       env.handlers.click({ target, stopPropagation() {} });
     };
     click('#tpRailCollapseBtn');
-    assert.equal(env.getNode('.tp-rail').classList.contains('is-collapsed'), true);
+    assert.equal(env.getNode('.theater-layout').classList.contains('is-rail-collapsed'), true);
     click('#tpSettingsBtn');
-    assert.equal(env.getNode('.tp-rail').classList.contains('is-collapsed'), true);
+    assert.equal(env.getNode('.theater-layout').classList.contains('is-rail-collapsed'), true);
     assert.equal(env.getNode('#tpSettingsMenu').parentNode, env.getNode('#tpStage'));
     click('[data-tp-snav]', 'data-tp-snav', 'dubbing');
     const menu = env.getNode('#tpSettingsMenu');
-    assert.equal(env.getNode('.tp-rail').classList.contains('is-collapsed'), false);
+    assert.equal(env.getNode('.theater-layout').classList.contains('is-rail-collapsed'), false);
     assert.equal(menu.parentNode, env.getNode('#tpRailMenu'));
     let body = { scrollTop: 73 };
     env.getNode('#tpSettingsMenu').querySelector = () => body;
@@ -846,7 +888,7 @@ test('fullscreen and theater float settings while PiP keeps them in the rail', a
     env.getNode('#tpSettingsMenu').querySelector = () => body;
     const stage = env.getNode('#tpStage');
     const rail = env.getNode('.tp-rail-open');
-    stage.requestFullscreen = () => { global.document.fullscreenElement = stage; return Promise.resolve(); };
+    env.getNode('.theater-layout').requestFullscreen = () => { global.document.fullscreenElement = stage; return Promise.resolve(); };
     click('#tpFullscreenBtn');
     assert.equal(menu.classList.contains('is-visible'), true);
     env.handlers.fullscreenchange();
@@ -2348,5 +2390,57 @@ test('YTCL-210 L9: tightBox stays stable across gentle motion and only re-measur
     global.createImageBitmap = origBitmap;
     global.window.SignBlend = origSignBlend;
     env.cleanup();
+  }
+});
+
+test('layout motion: rapid switches leave nothing behind; reduced motion and no element.animate switch at once', () => {
+  const saved = { document: global.document, matchMedia: global.matchMedia, getComputedStyle: global.getComputedStyle };
+  const live = new Set();
+  const classes = new Set();
+  let immersive = false;
+  let style = null;
+  const header = {
+    classList: { contains: () => false },
+    getBoundingClientRect: () => (immersive && style === null ? { left: 0, top: 0, width: 0, height: 0 } : { left: 0, top: 0, width: 800, height: 50 }),
+    getAttribute: () => style,
+    setAttribute: (k, v) => { style = v; },
+    removeAttribute: () => { style = null; },
+    style: { setProperty: () => { style = 'ghost'; } },
+  };
+  const animate = () => { const a = { cancel() { live.delete(a); } }; live.add(a); return a; };
+  header.animate = animate;
+  const stage = { animate, getBoundingClientRect: () => (immersive ? { left: 0, top: 0, width: 800, height: 450 } : { left: 100, top: 60, width: 400, height: 225 }) };
+  const container = {
+    style: {},
+    classList: { add: (...n) => n.forEach((x) => classes.add(x)), remove: (...n) => n.forEach((x) => classes.delete(x)), contains: (x) => classes.has(x) },
+    querySelector: (s) => (s === '#tpStage' ? stage : null),
+  };
+  let reduced = false;
+  global.document = { querySelectorAll: () => [header] };
+  global.matchMedia = () => ({ matches: reduced });
+  global.getComputedStyle = () => ({ opacity: '1', display: 'flex' });
+  try {
+    const motion = TheaterPlayer.createLayoutMotion(container);
+    for (let i = 0; i < 5; i++) motion.run(() => { immersive = !immersive; }, 200);
+    assert.equal(immersive, true);
+    assert.equal(live.size, 2, 'only the latest motion is running (stage + leaving header)');
+    assert.equal(style, 'ghost');
+    [...live][0].onfinish();
+    assert.equal(live.size, 0);
+    assert.equal(style, null);
+    assert.equal(classes.size, 0);
+
+    reduced = true;
+    motion.run(() => { immersive = false; }, 200);
+    assert.equal(immersive, false);
+    assert.equal(live.size, 0);
+
+    reduced = false;
+    delete stage.animate;
+    motion.run(() => { immersive = true; }, 200);
+    assert.equal(immersive, true);
+    assert.equal(classes.size, 0);
+  } finally {
+    Object.assign(global, saved);
   }
 });

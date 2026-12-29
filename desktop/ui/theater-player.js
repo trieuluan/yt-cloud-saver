@@ -41,6 +41,109 @@ const TheaterPlayer = (() => {
     try { localStorage.setItem('ytcs_sub_layout_memory', JSON.stringify({ ...readSubLayoutMemory(), [key]: layout })); } catch {}
   };
   const clampFontSize = (px) => Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, Math.round(Number(px) || 22)));
+  // Layout size: unlike getBoundingClientRect it ignores a running motion transform.
+  const layoutBox = (el) => (el?.offsetWidth ? { width: el.offsetWidth, height: el.offsetHeight } : el?.getBoundingClientRect?.());
+
+  // FLIP for layout switches: the final layout applies at once, only transform and opacity move.
+  const createLayoutMotion = (container) => {
+    const CHROME = '.header, .sidebar, .footer, .sys-drawer, .setup-banner';
+    let stopRunning = null;
+    const stop = () => { const s = stopRunning; stopRunning = null; s?.(); };
+    const cancel = () => { stop(); if (container.style) container.style.animation = ''; };
+    // pictureOnly: the frame only changes width (side panel), so the controls stay put and the picture moves alone.
+    const run = (mutate, duration, { pictureOnly = false } = {}) => {
+      const stage = container.querySelector('#tpStage');
+      if (typeof stage?.animate !== 'function' || document.hidden
+        || globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
+        cancel();
+        mutate();
+        return;
+      }
+      const parts = [
+        ...(document.querySelectorAll?.(CHROME) || []),
+        container.querySelector('.tp-mode-strip'),
+        container.querySelector('.tp-rail'),
+      ].filter(Boolean);
+      const snap = (el) => {
+        const rect = el.getBoundingClientRect();
+        if (!rect.width || !rect.height) return null;
+        const style = globalThis.getComputedStyle?.(el);
+        return { rect, opacity: Number(style?.opacity ?? 1), display: style?.display };
+      };
+      // The picture itself, so both ends share one aspect ratio and a uniform scale.
+      const film = () => {
+        const box = stage.getBoundingClientRect();
+        const v = container.querySelector('#tpVideo');
+        const r = !container.classList.contains('tp-mini') && v?.videoWidth
+          ? computeRenderedVideoRect(box, v.videoWidth, v.videoHeight)
+          : { left: 0, top: 0, width: box.width, height: box.height };
+        return { x: box.left + r.left + r.width / 2, y: box.top + r.top + r.height / 2, width: r.width, box };
+      };
+      // Measured before stopping: an interrupted motion carries on from what is on screen.
+      const from = film();
+      const before = parts.map(snap);
+      const wasMini = container.classList.contains('tp-mini');
+      stop();
+      if (container.style) container.style.animation = 'none';
+      mutate();
+      // Overflow can only be opened on an unscrolled page without losing its scroll position.
+      const open = !container.scrollTop;
+      container.classList.add('tp-flip');
+      if (open) container.classList.add('tp-flip-open');
+      if (pictureOnly) container.classList.add('tp-flip-picture');
+      const to = film();
+      const after = parts.map(snap);
+      const anims = [];
+      const ghosts = [];
+      const play = (el, frames) => anims.push(el.animate(frames, { duration, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' }));
+      const layers = ['#tpSubOverlay', '#tpSignOverlay'].map((q) => container.querySelector(q)).filter((el) => el?.animate);
+      if (from.width && to.width) {
+        const x = from.x - to.x;
+        const y = from.y - to.y;
+        const scale = from.width / to.width;
+        // Individual translate/scale compose with a layer's own centering transform.
+        (pictureOnly ? [container.querySelector('#tpVideo'), ...layers] : [stage]).filter((el) => el?.animate).forEach((el) => {
+          const transformOrigin = `${to.x - to.box.left - (el === stage ? 0 : el.offsetLeft)}px ${to.y - to.box.top - (el === stage ? 0 : el.offsetTop)}px`;
+          play(el, [{ transformOrigin, translate: `${x}px ${y}px`, scale: String(scale) }, { transformOrigin, translate: '0px 0px', scale: '1' }]);
+        });
+      }
+      // Docking: the small player's text would fill the whole frame at the start, so fade it in.
+      if (!wasMini && container.classList.contains('tp-mini')) layers.forEach((el) => play(el, [{ opacity: 0 }, { opacity: 0, offset: 0.6 }, { opacity: 1 }]));
+      parts.forEach((el, i) => {
+        const was = before[i];
+        const now = after[i];
+        const rail = el.classList.contains('tp-rail');
+        const away = rail ? { transform: 'translateX(100%)' } : { opacity: 0 };
+        const rest = rail ? { transform: 'none' } : { opacity: 1 };
+        if (was && now) {
+          const x = was.rect.left - now.rect.left;
+          const y = was.rect.top - now.rect.top;
+          if (x || y || was.opacity < 1) play(el, [{ transform: `translate(${x}px, ${y}px)`, opacity: was.opacity }, { transform: 'none', opacity: 1 }]);
+        } else if (now) {
+          play(el, [away, rest]);
+        } else if (was) {
+          // Keep the leaving element on screen, out of flow, so the final layout is already in place.
+          const saved = el.getAttribute('style');
+          const { left, top, width, height } = was.rect;
+          Object.entries({
+            display: was.display || 'block', position: 'fixed', left: `${left}px`, top: `${top}px`, width: `${width}px`,
+            height: `${height}px`, margin: '0', 'box-sizing': 'border-box', 'z-index': '150', 'pointer-events': 'none',
+          }).forEach(([k, val]) => el.style.setProperty(k, val, 'important'));
+          ghosts.push(() => (saved === null ? el.removeAttribute('style') : el.setAttribute('style', saved)));
+          play(el, [rail ? rest : { opacity: was.opacity }, away]);
+        }
+      });
+      stopRunning = () => {
+        anims.forEach((a) => { a.onfinish = null; a.cancel(); });
+        ghosts.forEach((restore) => restore());
+        container.classList.remove('tp-flip', 'tp-flip-open', 'tp-flip-picture', 'view-enter');
+      };
+      anims.forEach((a) => { a.onfinish = stop; });
+      if (!anims.length) stop();
+    };
+    return { run, cancel };
+  };
+
   const computeRenderedVideoRect = (stageRect, videoWidth, videoHeight) => {
     const sw = Math.max(1, Number(stageRect?.width) || 880);
     const sh = Math.max(1, Number(stageRect?.height) || 495);
@@ -71,6 +174,7 @@ const TheaterPlayer = (() => {
 
   const ICONS = {
     play: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M8 5v14l11-7z"/></svg>',
+    replay: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
     pause: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>',
     next: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>',
     volHigh: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>',
@@ -91,8 +195,6 @@ const TheaterPlayer = (() => {
     seekFwd: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z"/></svg>',
     close: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>',
     theater: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="2.5" y="5.5" width="19" height="13" rx="2"/></svg>',
-    collapseRight: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m7 6 6 6-6 6M13 6l6 6-6 6"/></svg>',
-    expandLeft: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m17 6-6 6 6 6M11 6l-6 6 6 6"/></svg>',
     playlist: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
     playSmall: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M8 5v14l11-7z"/></svg>',
     stopSmall: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>',
@@ -288,6 +390,10 @@ const TheaterPlayer = (() => {
     let subPosManual = false;
     let theaterMode = false;
     let theaterRailCollapsed = false;
+    const motion = createLayoutMotion(container);
+    globalThis.window?.addEventListener?.('resize', motion.cancel);
+    let railScrollTop = 0;
+    let pageScrollTop = 0;
     let dubEnabled = false;
     let normalVolume = 0.85;
     let isMuted = false;
@@ -477,18 +583,22 @@ const TheaterPlayer = (() => {
       const railFontBtn = container.querySelector('#tpFontBtn');
       if (railFontBtn) railFontBtn.classList.toggle('is-on', subTuneOpen);
 
-      const layoutEl = container.querySelector('.theater-layout');
-      const railEl = container.querySelector('.tp-rail');
-      const collapsed = theaterRailCollapsed;
-      if (layoutEl) layoutEl.classList.toggle('is-rail-collapsed', collapsed);
-      if (railEl) railEl.classList.toggle('is-collapsed', collapsed);
+      const immersive = theaterMode || isFs;
+      container.classList?.toggle('is-immersive', immersive);
+      const exitLabel = container.querySelector('#tpExitLabel');
+      if (exitLabel) exitLabel.textContent = theaterMode ? 'Thoát rạp' : 'Thoát toàn màn hình';
 
-      const rcAi = container.querySelector('#tpRailCollapsedAi');
-      if (rcAi) rcAi.classList.toggle('is-on', dubEnabled);
-      const rcSubBtn = container.querySelector('[data-tp-rc-tab="cues"]');
-      const rcPlBtn = container.querySelector('[data-tp-rc-tab="playlist"]');
-      if (rcSubBtn) rcSubBtn.classList.toggle('active', activeDrawerTab === 'cues');
-      if (rcPlBtn) rcPlBtn.classList.toggle('active', activeDrawerTab === 'playlist');
+      const layoutEl = container.querySelector('.theater-layout');
+      const cueBody = container.querySelector('#tpDrawerBody');
+      const wasClosed = Boolean(layoutEl?.classList.contains?.('is-rail-collapsed'));
+      // display:none drops the list position, so carry it across close/open.
+      if (theaterRailCollapsed && !wasClosed) railScrollTop = cueBody?.scrollTop || 0;
+      layoutEl?.classList.toggle('is-rail-collapsed', theaterRailCollapsed);
+      if (!theaterRailCollapsed && wasClosed && cueBody) {
+        cueBody.scrollTop = railScrollTop;
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { cueBody.scrollTop = railScrollTop; });
+      }
+      container.querySelectorAll('[data-tp-rail-open]').forEach((b) => b.classList.toggle('hidden', !theaterRailCollapsed));
 
       onTheaterModeChange?.(theaterMode);
     };
@@ -496,7 +606,7 @@ const TheaterPlayer = (() => {
     const getStageVideoRect = () => {
       const stage = container.querySelector('#tpStage');
       const v = container.querySelector('#tpVideo');
-      const rect = stage?.getBoundingClientRect?.();
+      const rect = layoutBox(stage);
       return computeRenderedVideoRect(rect, v?.videoWidth, v?.videoHeight);
     };
 
@@ -547,7 +657,7 @@ const TheaterPlayer = (() => {
     const syncSubOverlayGeometry = () => {
       const box = container.querySelector('#tpSubOverlay');
       const stage = container.querySelector('#tpStage');
-      const stageRect = stage?.getBoundingClientRect?.();
+      const stageRect = layoutBox(stage);
       const vRect = getStageVideoRect();
       const sw = Math.max(1, Number(stageRect?.width) || vRect.width || 880);
       const sh = Math.max(1, Number(stageRect?.height) || vRect.height || 495);
@@ -683,7 +793,7 @@ const TheaterPlayer = (() => {
       const menu = container.querySelector('#tpRailMenu');
       const settings = container.querySelector('#tpSettingsMenu');
       const settingsDestination = railSettings ? menu : stage;
-      const floating = Boolean(stage && (theaterMode || document.fullscreenElement === stage));
+      const floating = Boolean(stage && (theaterMode || document.fullscreenElement));
       const destination = floating ? stage : rail;
       menu?.classList.toggle('is-floating', floating);
       menu?.classList.toggle('is-visible', open);
@@ -1028,6 +1138,7 @@ const TheaterPlayer = (() => {
     };
 
     const teardownMedia = () => {
+      motion.cancel();
       externalCleanup?.();
       externalCleanup = null;
       subtitlePoll?.stop();
@@ -1635,7 +1746,12 @@ const TheaterPlayer = (() => {
       const activeSources = (subBundle?.signs || []).filter((sign) => now >= sign.startMs && now <= sign.endMs);
       const subtitles = container.querySelector('#tpSubOverlay');
       const subBox = subtitles && !subtitles.classList.contains('hidden') ? subtitles.getBoundingClientRect() : null;
-      const subtitleRect = subBox ? { left: subBox.left, top: subBox.top, width: subBox.width, height: subBox.height } : null;
+      const scaled = subBox ? stage.getBoundingClientRect() : null;
+      const unscale = scaled?.width ? (stage.offsetWidth || scaled.width) / scaled.width : 1;
+      const subtitleRect = subBox ? {
+        left: Math.round((subBox.left - scaled.left) * unscale), top: Math.round((subBox.top - scaled.top) * unscale),
+        width: Math.round(subBox.width * unscale), height: Math.round(subBox.height * unscale),
+      } : null;
       const key = JSON.stringify([rect, visible, activeSources, subtitleRect, signStyle, signPixelDisabled, visible.map((sign) => {
         const st = signStates.get(signKey(sign));
         return [st?.status, Boolean(st?.inPrevScene), Boolean(st?.tightBox), !st?.tightBoxChecked];
@@ -1659,8 +1775,7 @@ const TheaterPlayer = (() => {
           blocked.push({ left: Number(h.leftPct ?? 0) * rect.width / 100, top: (100 - Number(h.bottomPct ?? 0) - Number(h.heightPct ?? 0)) * rect.height / 100, width: Number(h.widthPct ?? 100) * rect.width / 100, height: Number(h.heightPct ?? 0) * rect.height / 100 });
         }
         if (subtitleRect) {
-          const subRect = subtitleRect, stageRect = stage.getBoundingClientRect();
-          blocked.push({ left: subRect.left - stageRect.left - rect.left, top: subRect.top - stageRect.top - rect.top, width: subRect.width, height: subRect.height });
+          blocked.push({ left: subtitleRect.left - rect.left, top: subtitleRect.top - rect.top, width: subtitleRect.width, height: subtitleRect.height });
         }
         const context = document.createElement('canvas').getContext('2d');
         const measure = (value, size, font, style) => {
@@ -1835,14 +1950,15 @@ const TheaterPlayer = (() => {
         bufEl.style.width = `${Math.min(100, Math.max(0, (bufEnd / dur) * 100))}%`;
       }
       const state = v.paused ? 'paused' : 'playing';
-      if (playBtn && playBtn.dataset.state !== state) {
-        const label = v.paused ? 'Phát (k)' : 'Tạm dừng (k)';
-        const svg = v.paused ? ICONS.play : ICONS.pause;
+      const deckState = v.ended ? 'ended' : state;
+      if (playBtn && playBtn.dataset.state !== deckState) {
+        const label = v.ended ? 'Phát lại (k)' : v.paused ? 'Phát (k)' : 'Tạm dừng (k)';
+        const svg = v.ended ? ICONS.replay : v.paused ? ICONS.play : ICONS.pause;
         if (playIcon) playIcon.innerHTML = svg;
         else playBtn.innerHTML = svg;
         if (playTip) playTip.textContent = label;
         playBtn.setAttribute('aria-label', label);
-        playBtn.dataset.state = state;
+        playBtn.dataset.state = deckState;
       }
       const miniPlay = container.querySelector('#tpMiniPlay');
       if (miniPlay && miniPlay.dataset.state !== state) {
@@ -2093,15 +2209,11 @@ const TheaterPlayer = (() => {
       }
 
       const resumeMeta = container.querySelector('#tpResumeSubCount');
-      if (resumeMeta) {
+      if (resumeMeta && !currentItem.streamUrl) {
         resumeMeta.textContent = subLoading
           ? 'Đang nạp phụ đề…'
           : (cues.length ? `Song ngữ (${cues.length} câu)` : 'Chưa có phụ đề');
       }
-      const rcCount = container.querySelector('#tpRailCueCount');
-      if (rcCount) rcCount.textContent = String(cues.length);
-      const rcAct = container.querySelector('#tpRailActiveCue');
-      if (rcAct) rcAct.textContent = cues.length ? `#${activeIndex + 1}` : '—';
 
       syncControlBarState();
       renderSettingsMenu();
@@ -2141,6 +2253,14 @@ const TheaterPlayer = (() => {
 
       const miniChannel = currentSeries?.title || currentItem.channelFolder || 'Thư viện Cloud';
 
+      const railLabel = external ? 'Nguồn Telegram' : 'Phụ đề &amp; Playlist';
+      const episodeIndex = currentSeries?.episodes?.findIndex((ep) => ep.videoId === currentItem.videoId) ?? -1;
+      const topSub = external
+        ? [currentItem.chatName, currentItem.topicName].filter(Boolean).join(' · ')
+        : currentSeries
+          ? `${currentSeries.title}${episodeIndex >= 0 ? ` · Tập ${episodeIndex + 1}/${currentSeries.episodes.length}` : ''}`
+          : (customQueueTitle || currentItem.channelFolder || 'Video đơn lẻ');
+
       container.innerHTML = `
         <div class="tp-mini-bar">
           <div class="tp-mini-meta">
@@ -2159,10 +2279,11 @@ const TheaterPlayer = (() => {
         <div class="tp-mode-strip">
           <div class="tp-breadcrumb">
             <button class="btn-ghost btn-xs" type="button" data-tp-back>← ${external ? 'Danh sách Telegram' : 'Thư viện Cloud'}</button>
-            <span id="tpSourcePill" class="tp-source-badge">${sourceText}</span>
+            <span id="tpSourcePill" class="tp-source-badge${external ? ' is-tg' : ''}">${sourceText}</span>
             <span class="tp-crumb-title" title="${escapeHtml(currentItem.title)}">${escapeHtml(currentItem.title)}</span>
           </div>
           <div style="display:flex;align-items:center;gap:7px;">
+            <button class="btn-ghost btn-xs" type="button" data-tp-rail-open>${railLabel}</button>
             ${currentItem.subCache ? `<button class="btn-ghost btn-xs" type="button" data-tp-ocr-review>Duyệt &amp; Sửa OCR</button>` : ''}
             ${currentSeries ? `<button class="btn-ghost btn-xs" type="button" data-tp-series>Mở Playlist (${currentSeries.episodes?.length || 0} video)</button>` : ''}
           </div>
@@ -2184,6 +2305,7 @@ const TheaterPlayer = (() => {
                 <div class="tp-loading-spinner" aria-hidden="true"></div>
                 <span id="tpLoadingText">${loadingLabel}</span>
                 <button id="tpRetry" type="button" class="hidden">↻ Thử tải lại</button>
+                <button type="button" class="tp-error-back" data-tp-back>Quay lại ${external ? 'danh sách Telegram' : 'Thư viện'}</button>
               </div>
               <div class="tp-mini-stage-actions">
                 <button type="button" class="tp-mini-stage-btn" data-tp-mini-expand aria-label="Mở rộng về Theater" title="Mở rộng về Theater">${ICONS.fullscreenEnter}</button>
@@ -2194,8 +2316,15 @@ const TheaterPlayer = (() => {
               </div>
               <div id="tpSeekRipple" class="tp-seek-ripple" aria-live="polite"></div>
               <div class="tp-top-overlay">
-                <span class="tp-stage-series">${currentSeries ? `Playlist: ${escapeHtml(currentSeries.title)}` : escapeHtml(customQueueTitle || currentItem.channelFolder || 'Video đơn lẻ')}</span>
+                <div class="tp-top-left">
+                  <button type="button" class="tp-exit-pill" data-tp-exit-theater>← <span id="tpExitLabel">Thoát rạp</span> <kbd>t</kbd></button>
+                  <span id="tpTopSource" class="tp-source-badge${external ? ' is-tg' : ''}">${external ? 'Telegram' : 'Google Drive'}</span>
+                  <span class="tp-top-title" title="${escapeHtml(currentItem.title)}">${escapeHtml(currentItem.title)}</span>
+                  <span class="tp-top-sub">· ${escapeHtml(topSub)}</span>
+                </div>
+                <button type="button" class="tp-exit-pill" data-tp-rail-open>${railLabel}</button>
               </div>
+              <button id="tpCenterPlay" class="tp-center-play" type="button" aria-label="Phát">${ICONS.play}</button>
 
               <div id="tpResumeOverlay" class="tp-resume-card${isStagedPaused ? '' : ' hidden'}">
                 <div class="tp-resume-eyebrow">
@@ -2206,7 +2335,7 @@ const TheaterPlayer = (() => {
                 <div class="tp-resume-meta">
                   <span>${escapeHtml(currentItem.channelFolder || 'Thư mục gốc')}</span>
                   <span>·</span>
-                  <span id="tpResumeSubCount">Đang nạp phụ đề…</span>
+                  <span id="tpResumeSubCount">${external ? 'Phát trực tiếp từ Telegram' : 'Đang nạp phụ đề…'}</span>
                 </div>
                 ${resumePct > 0 ? `<div class="tp-resume-bar"><div class="tp-resume-fill" style="width:${resumePct}%"></div></div>` : ''}
                 <div class="tp-resume-actions">
@@ -2323,7 +2452,7 @@ const TheaterPlayer = (() => {
                   <div class="tp-rail-title" title="${escapeHtml(currentItem.title)}">${escapeHtml(currentItem.title)}</div>
                   <div class="tp-rail-acts">
                     <button id="tpFontBtn" class="btn-ghost btn-xs" type="button" title="Chỉnh cỡ chữ &amp; đè hardsub">A±</button>
-                    <button id="tpRailCollapseBtn" class="btn-ghost btn-xs tp-rail-sq" type="button" aria-label="Thu gọn thanh phụ đề" title="Thu gọn (t)">${ICONS.collapseRight}</button>
+                    <button id="tpRailCollapseBtn" class="btn-ghost btn-xs" type="button" aria-label="Đóng bảng bên">Đóng ×</button>
                   </div>
                 </div>
                 <div class="tp-drawer-tabs">
@@ -2336,16 +2465,6 @@ const TheaterPlayer = (() => {
                 <button id="tpAutoScrollBtn" class="btn-ghost btn-xs${autoScrollCues ? ' is-on' : ''}" type="button">● Tự cuộn</button>
               </div>
               <div id="tpDrawerBody" class="tp-cue-list"></div>
-            </div>
-            <div class="tp-rail-collapsed">
-              <button id="tpRailExpandBtn" class="tp-rc-btn" type="button" aria-label="Mở Phụ đề &amp; Thoại" title="Mở Phụ đề &amp; Thoại (t)">${ICONS.expandLeft}</button>
-              <div class="tp-rc-sep"></div>
-              <button class="tp-rc-btn${activeDrawerTab === 'cues' ? ' active' : ''}" type="button" data-tp-rc-tab="cues" aria-label="Mở tab Phụ đề &amp; Thoại" title="Phụ đề &amp; Thoại">${ICONS.cc}</button>
-              <button class="tp-rc-btn${activeDrawerTab === 'playlist' ? ' active' : ''}" type="button" data-tp-rc-tab="playlist" aria-label="Mở tab Danh sách phát" title="Danh sách phát">${ICONS.playlist}</button>
-              <div class="tp-rc-sep"></div>
-              <div class="tp-rc-stat"><strong id="tpRailCueCount">0</strong><span>câu</span></div>
-              <div class="tp-rc-stat"><strong id="tpRailActiveCue">—</strong><span>đọc</span></div>
-              <div id="tpRailCollapsedAi" class="tp-rc-ai${dubEnabled ? ' is-on' : ''}" title="Trạng thái Thuyết minh AI"><span class="tp-eq"><i></i><i></i><i></i></span></div>
             </div>
           </aside>
         </div>
@@ -2392,6 +2511,7 @@ const TheaterPlayer = (() => {
         const setLoading = (visible) => {
           loading.classList.toggle('hidden', !visible);
           container.querySelector('#tpStage').classList.toggle('tp-buffering', visible);
+          container.querySelector('#tpStage').classList.toggle('tp-initial', visible && !(v.readyState >= 2)); // no frame yet
           if (visible) showControls();
         };
         const startLoading = () => {
@@ -2467,6 +2587,7 @@ const TheaterPlayer = (() => {
           if (pipTrack) pipTrack.mode = 'disabled';
         };
         v.onplay = () => {
+          container.querySelector('#tpStage')?.classList.remove('is-paused');
           setStagedPaused(false);
           showControls();
           syncTransportUi(v);
@@ -2474,6 +2595,7 @@ const TheaterPlayer = (() => {
         v.onpause = () => {
           if (v.error && !corsFallbackTried) return;
           finishLoading();
+          container.querySelector('#tpStage')?.classList.add('is-paused');
           setStagedPaused(true);
           showControls();
           stopDub(false);
@@ -2546,7 +2668,7 @@ const TheaterPlayer = (() => {
       clearTimeout(controlsTimer);
       if (!video.paused && !isStagedPaused && !isAnyOverlayOpen() && !isScrubbing && !isVolDragging && !isSubDragging) {
         controlsTimer = setTimeout(() => {
-          if (!video.paused && !isStagedPaused && !isAnyOverlayOpen() && !isScrubbing && !isVolDragging && !isSubDragging && !stage.contains(document.activeElement)) {
+          if (!video.paused && !isStagedPaused && !isAnyOverlayOpen() && !isScrubbing && !isVolDragging && !isSubDragging && !(stage.contains(document.activeElement) && document.activeElement?.matches?.(':focus-visible') !== false)) {
             stage.classList.add('tp-idle');
           }
         }, 2500);
@@ -2601,12 +2723,31 @@ const TheaterPlayer = (() => {
     };
 
     const toggleTheaterMode = (force = null) => {
-      theaterMode = force === null ? !theaterMode : Boolean(force);
-      theaterRailCollapsed = theaterMode;
-      syncControlBarState();
-      syncRailMenu();
-      syncSubOverlayGeometry();
+      const next = force === null ? !theaterMode : Boolean(force);
+      const apply = () => {
+        if (next && !theaterMode) pageScrollTop = container.scrollTop || 0;
+        theaterMode = next;
+        syncControlBarState();
+        syncRailMenu();
+        syncSubOverlayGeometry();
+        if (!theaterMode) container.scrollTop = pageScrollTop;
+      };
+      // Fullscreen has the system's own motion.
+      if (document.fullscreenElement) apply();
+      else motion.run(apply, 280);
       if (onSavePrefs) onSavePrefs({ theaterMode, theaterRailCollapsed });
+      showControls();
+    };
+
+    const setRailClosed = (closed) => {
+      const apply = () => {
+        theaterRailCollapsed = closed;
+        syncControlBarState();
+        syncSubOverlayGeometry();
+      };
+      if (document.fullscreenElement) apply();
+      else motion.run(apply, 210, { pictureOnly: true });
+      if (onSavePrefs) onSavePrefs({ theaterRailCollapsed });
       showControls();
     };
 
@@ -2710,6 +2851,12 @@ const TheaterPlayer = (() => {
         return;
       }
       if (!currentItem || container.classList?.contains('tp-mini') || !container.isConnected || !container.getClientRects().length || (event.key !== 'Escape' && event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key === 'Escape') {
+        const dialog = document.querySelectorAll?.('.modal:not(.hidden), [aria-modal="true"]:not(.hidden)');
+        // The command palette keeps aria-modal while hidden by its parent: only count rendered dialogs.
+        if (event.defaultPrevented || event.isComposing || Array.from(dialog || []).some((node) => node.getClientRects?.().length !== 0)) return;
+      }
+      showControls();
       if (event.key === 'Escape' && isAnyOverlayOpen()) {
         event.preventDefault();
         settingsView = null;
@@ -2719,6 +2866,16 @@ const TheaterPlayer = (() => {
         syncControlBarState();
         container.querySelector('#tpSettingsBtn')?.focus?.();
         showControls();
+        return;
+      }
+      if (event.key === 'Escape') {
+        // One layer per press: menu (above), side panel, fullscreen, theater.
+        const fullscreen = document.fullscreenElement;
+        if (!(theaterMode || fullscreen) || event.target.closest('textarea, [contenteditable]:not([contenteditable="false"]), input:not([type="range"]):not([type="checkbox"]):not([type="radio"])')) return;
+        event.preventDefault();
+        if (!theaterRailCollapsed) setRailClosed(true);
+        else if (fullscreen) document.exitFullscreen?.()?.catch?.(() => {});
+        else toggleTheaterMode(false);
         return;
       }
       if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && event.target.closest('#tpStage')) {
@@ -2749,6 +2906,8 @@ const TheaterPlayer = (() => {
       }
     };
     document.addEventListener('keydown', onDocKeydown);
+    container.addEventListener('focusin', () => showControls());
+    container.addEventListener('focusout', () => showControls());
 
     const onFullscreenChange = () => {
       syncRailMenu();
@@ -3005,26 +3164,19 @@ const TheaterPlayer = (() => {
         return;
       }
       if (e.target.closest('#tpRailCollapseBtn')) {
-        theaterRailCollapsed = true;
-        syncControlBarState();
-        if (onSavePrefs) onSavePrefs({ theaterRailCollapsed });
+        setRailClosed(true);
         return;
       }
-      if (e.target.closest('#tpRailExpandBtn')) {
-        theaterRailCollapsed = false;
-        syncControlBarState();
-        if (onSavePrefs) onSavePrefs({ theaterRailCollapsed });
+      if (e.target.closest('[data-tp-rail-open]')) {
+        setRailClosed(false);
         return;
       }
-      const rcTab = e.target.closest('[data-tp-rc-tab]');
-      if (rcTab) {
-        activeDrawerTab = rcTab.getAttribute('data-tp-rc-tab') || 'cues';
-        theaterRailCollapsed = false;
-        container.querySelectorAll('[data-tp-dtab]').forEach((b) => b.classList.toggle('active', b.getAttribute('data-tp-dtab') === activeDrawerTab));
-        updateDynamicPanels();
-        if (onSavePrefs) onSavePrefs({ theaterRailCollapsed });
+      if (e.target.closest('[data-tp-exit-theater]')) {
+        if (document.fullscreenElement) document.exitFullscreen?.()?.catch?.(() => {});
+        if (theaterMode) toggleTheaterMode(false);
         return;
       }
+      if (e.target.closest('#tpCenterPlay')) { togglePlayback(container.querySelector('#tpVideo')); return; }
       if (e.target.closest('#tpDubBtn')) {
         if (subLoading) return;
         if (!hasSubCues()) {
@@ -3216,7 +3368,7 @@ const TheaterPlayer = (() => {
         const stage = container.querySelector('#tpStage');
         if (!stage) return;
         if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
-        else stage.requestFullscreen?.().catch(() => {});
+        else (container.querySelector('.theater-layout') || stage).requestFullscreen?.().catch(() => {});
         return;
       }
       const dtab = e.target.closest('[data-tp-dtab]');
@@ -3413,6 +3565,8 @@ const TheaterPlayer = (() => {
           pill.textContent = infoRes.source === 'local'
             ? '✓ Đã lưu về máy · Phát offline'
             : '☁ Phát trực tiếp từ Google Drive';
+          const topSource = container.querySelector('#tpTopSource');
+          if (topSource && infoRes.source === 'local') topSource.textContent = 'Đã lưu về máy';
         }
         // Update panels and control bar in-place without recreating <video id="tpVideo">.
         updateDynamicPanels();
@@ -3489,6 +3643,8 @@ const TheaterPlayer = (() => {
       syncLibraryContext,
       pausePlayback,
       closeExternal,
+      animateLayout: motion.run,
+      cancelMotion: motion.cancel,
       render: mountPlayerShell,
       destroy,
       getCurrentItem: () => currentItem,
@@ -3516,6 +3672,7 @@ const TheaterPlayer = (() => {
     rememberedSpeed,
     clampFontSize,
     computeRenderedVideoRect,
+    createLayoutMotion,
     computeSignRect,
     computeScaledFontSize,
   };

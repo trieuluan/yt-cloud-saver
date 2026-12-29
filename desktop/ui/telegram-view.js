@@ -715,6 +715,8 @@ const TelegramView = (() => {
           const row = describe(st.videos, st.next == null).find((r) => r.video.messageId === video.messageId && (r.video.sourceChatId ?? st.chatId) === openChatId);
           openPlayer({
             ...stream,
+            chatId: openChatId,
+            playback: watched.get(watchedKey({ chatId: openChatId, messageId: video.messageId })) || null,
             title: (row?.title || video.caption || video.fileName || `Video ${video.messageId}`).split('\n')[0],
             caption: row?.caption ?? video.caption ?? '',
             fileName: video.fileName || '',
@@ -732,6 +734,7 @@ const TelegramView = (() => {
       cancelLogout: () => { st.logout = false; render(); },
       logout: ({ forgetKeys }) => busy(async () => {
         stopScan();
+        watched.clear();
         const [ok, revoked, code] = await call('telegram_logout', { forgetKeys: Boolean(forgetKeys) });
         st.logout = false;
         if (!ok) return fail(code);
@@ -1263,6 +1266,15 @@ const TelegramView = (() => {
     return 'retry';
   }
 
+  // Where each video was left, for this app run only; never written to disk.
+  const watched = new Map();
+  const watchedKey = (source) => `${source.chatId}:${source.messageId}`;
+  function remember(source, position, duration) {
+    if (!(duration > 0) || !(position > 3)) return;
+    if (position >= duration * 0.95) watched.delete(watchedKey(source));
+    else watched.set(watchedKey(source), { positionSec: position, durationSec: duration });
+  }
+
   function attachPlayer({ root, source, invoke, onBack, onRelogin, timers = globalThis }) {
     const video = root.querySelector('#tpVideo');
     const stage = root.querySelector('#tpStage');
@@ -1285,14 +1297,19 @@ const TelegramView = (() => {
       const kv = (k, v, cls = '') => `<div class="tg-kv"><span>${k}</span><b${cls}>${v}</b></div>`;
       const srcRow = source.sourceType === 'linked' ? kv('Nguồn', 'Qua link trong chủ đề') : '';
       const urlRow = source.sourceUrl ? kv('Link gốc', esc(source.sourceUrl)) : '';
-      rail.innerHTML = `<div class="tp-rail-head"><div class="tp-rail-title">Nguồn Telegram</div></div>
+      const open = rail.querySelector?.('details')?.open ? ' open' : '';
+      const scroll = rail.querySelector?.('.tg-rail-body')?.scrollTop || 0;
+      rail.innerHTML = `<div class="tp-rail-head"><div class="tp-rail-title-row"><div class="tp-rail-title">Nguồn Telegram</div><button id="tpRailCollapseBtn" class="btn-ghost btn-xs" type="button" aria-label="Đóng bảng bên">Đóng ×</button></div></div>
         <div class="tg-rail-body">
-          <div class="tg-side-note">${kv('Nhóm', esc(source.chatName))}${kv('Chủ đề', esc(source.topicName))}${srcRow}${urlRow}${source.season ? kv('Mùa', Number(source.season)) : ''}${source.fileName ? kv('Tên tệp', esc(source.fileName)) : ''}${kv('Dung lượng', size(source.size))}${kv('Đăng ngày', dayTime(source.date))}${kv('Loại file', esc(source.kind) + (mayNotPlay(source.kind) ? ' · có thể không phát được' : ''))}</div>
-          ${source.caption ? `<div class="tg-caption">${esc(source.caption)}</div>` : ''}
-          <div class="tg-note">Phát trực tiếp, không lưu phim xuống máy.</div>
-          <div class="tg-side-note">${kv('Bắt đầu phát', secsText(m.startMs))}${kv('Tua gần nhất', secsText(m.seekMs))}${kv('Số lần dừng để tải', m.startMs == null ? '—' : m.stalls)}</div>
-          <button class="btn-ghost btn-xs tg-start" type="button" data-tg-copy>Chép số đo</button>
+          <div class="tg-side-note tg-card">${kv('Nhóm', esc(source.chatName))}${kv('Chủ đề', esc(source.topicName))}${srcRow}${urlRow}${source.season ? kv('Mùa', Number(source.season)) : ''}${source.fileName ? kv('Tên tệp', esc(source.fileName)) : ''}${kv('Dung lượng', size(source.size))}${kv('Đăng ngày', dayTime(source.date))}${kv('Loại file', esc(source.kind) + (mayNotPlay(source.kind) ? ' · có thể không phát được' : ''))}</div>
+          ${source.caption ? `<div class="tg-caption tg-card">${esc(source.caption)}</div>` : ''}
+          <div class="tg-note tg-card">Phát trực tiếp, không lưu phim xuống máy. Rời trang phát sẽ dừng phát.</div>
+          <details class="tg-card"${open}><summary>Thông số phát</summary><div class="tg-side-note">${kv('Bắt đầu phát', secsText(m.startMs))}${kv('Tua gần nhất', secsText(m.seekMs))}${kv('Số lần dừng để tải', m.startMs == null ? '—' : m.stalls)}
+          <button class="btn-ghost btn-xs tg-start" type="button" data-tg-copy>Chép số đo</button></div></details>
+          <button class="btn-ghost btn-xs" type="button" data-tp-back>← Quay lại danh sách Telegram</button>
         </div>`;
+      const body = rail.querySelector?.('.tg-rail-body');
+      if (body) body.scrollTop = scroll;
       rail.querySelector('[data-tg-copy]')?.addEventListener('click', () => {
         timers.navigator.clipboard?.writeText(`${source.fileName || source.title}\nBắt đầu phát: ${secsText(m.startMs)}\nTua gần nhất: ${secsText(m.seekMs)}\nSố lần dừng để tải: ${m.stalls}`);
       });
@@ -1308,7 +1325,7 @@ const TelegramView = (() => {
     };
     const show = (title, desc, actions = '') => {
       overlay.className = 'tg-stage-overlay';
-      overlay.innerHTML = `<div class="tg-ov-title">${title}</div><div class="tg-ov-desc">${desc}</div><div class="tg-ov-actions">${actions}</div>`;
+      overlay.innerHTML = `<div class="tg-ov-card"><div class="tg-ov-title">${title}</div><div class="tg-ov-desc">${desc}</div><div class="tg-ov-actions">${actions}</div></div>`;
     };
 
     const resume = () => {
@@ -1322,11 +1339,12 @@ const TelegramView = (() => {
     const showWaiting = (secs, broken) => {
       show(`Telegram yêu cầu chờ <span class="tg-countdown" data-countdown>${clock(secs)}</span>`,
         `App tạm dừng và giữ vị trí đang xem (${clock(position)}).`,
-        broken ? '<button class="btn-secondary btn-xs" type="button" data-tg-act="resume" disabled>Phát tiếp</button>' : '');
+        broken ? '<button class="btn-primary btn-xs" type="button" data-tg-act="resume" disabled>Phát tiếp</button><button class="btn-secondary btn-xs" type="button" data-tg-act="back">Quay lại danh sách</button>' : '');
     };
 
     const onError = async () => {
       position = video.currentTime || position;
+      video.pause?.(); // the deck must not show "playing" under an error card
       const code = video.error?.code;
       const wait = await invoke('telegram_wait').catch(() => ({ waitSecs: 0, playError: 'telegram_network' }));
       if (dead) return;
@@ -1347,7 +1365,7 @@ const TelegramView = (() => {
           }
         }, 1000);
       } else if (what === 'expired') {
-        show('Phiên đăng nhập không còn hiệu lực', 'App đã xóa phiên khỏi keychain. Đăng nhập lại để xem tiếp.', '<button class="btn-primary btn-xs" type="button" data-tg-act="relogin">Đăng nhập lại</button>');
+        show('Phiên đăng nhập không còn hiệu lực', 'App đã xóa phiên khỏi keychain. Đăng nhập lại để xem tiếp.', '<button class="btn-primary btn-xs" type="button" data-tg-act="relogin">Đăng nhập lại</button>' + back);
       } else if (what === 'gone') {
         show('Video không còn trong nhóm', 'Tin đã bị xóa hoặc bạn không còn quyền xem.', back);
       } else if (what === 'unsupported') {
@@ -1379,6 +1397,7 @@ const TelegramView = (() => {
       waiting: () => { meter.waiting(); paintRail(); watchStall(); },
       canplay: hide,
       error: onError,
+      timeupdate: () => remember(source, video.currentTime, video.duration),
     };
     Object.entries(listeners).forEach(([k, fn]) => video.addEventListener(k, fn));
     overlay.addEventListener('click', (e) => {

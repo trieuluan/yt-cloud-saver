@@ -772,32 +772,45 @@ function switchTab(tab) {
     invoke('telegram_close').catch(() => {});
   }
   const dockPlayer = prevTab === 'player' && tab !== 'player' && typeof theaterCtrl !== 'undefined' && theaterCtrl && theaterCtrl.getCurrentItem() && !viewPlayer.querySelector('#tpVideo')?.paused;
-  if (tab === 'player') viewPlayer?.classList.remove('tp-mini');
-  else if (dockPlayer) viewPlayer.classList.add('tp-mini');
-  const viewMap = {
-    telegram: document.getElementById('viewTelegram'),
-    gallery: viewGallery,
-    series: viewSeries,
-    player: viewPlayer,
-    import: viewImport,
-    activity: viewActivity,
-    settings: viewSettings,
-    ai: viewAi,
-  };
-  Object.entries(viewMap).forEach(([k, el]) => {
-    if (!el) return;
-    const isTarget = k === tab;
-    el.classList.toggle('hidden', !isTarget && !(k === 'player' && el.classList.contains('tp-mini')));
-    if (isTarget) {
-      el.classList.remove('view-enter');
-      void el.offsetWidth;
-      el.classList.add('view-enter');
-    }
-  });
+  const expanding = tab === 'player' && Boolean(viewPlayer?.classList.contains('tp-mini'));
+  const ctrl = typeof theaterCtrl !== 'undefined' ? theaterCtrl : null;
+  const apply = () => {
+    if (tab === 'player') viewPlayer?.classList.remove('tp-mini');
+    else if (dockPlayer) viewPlayer.classList.add('tp-mini');
+    const viewMap = {
+      telegram: document.getElementById('viewTelegram'),
+      gallery: viewGallery,
+      series: viewSeries,
+      player: viewPlayer,
+      import: viewImport,
+      activity: viewActivity,
+      settings: viewSettings,
+      ai: viewAi,
+    };
+    Object.entries(viewMap).forEach(([k, el]) => {
+      if (!el) return;
+      const isTarget = k === tab;
+      el.classList.toggle('hidden', !isTarget && !(k === 'player' && el.classList.contains('tp-mini')));
+      if (isTarget) {
+        el.classList.remove('view-enter');
+        void el.offsetWidth;
+        el.classList.add('view-enter');
+      }
+    });
 
-  document.querySelectorAll('.sidebar .nav-btn[data-nav-tab]').forEach((btn) => {
-    btn.classList.toggle('active', btn.getAttribute('data-nav-tab') === tab);
-  });
+    document.querySelectorAll('.sidebar .nav-btn[data-nav-tab]').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-nav-tab') === tab);
+    });
+  };
+  if ((dockPlayer || expanding) && ctrl?.animateLayout) {
+    ctrl.animateLayout(() => {
+      apply();
+      document.body.classList.toggle('tp-cinema-active', tab === 'player' && Boolean(ctrl.isTheaterMode?.()));
+    }, 260);
+  } else {
+    ctrl?.cancelMotion?.();
+    apply();
+  }
 
   if (tab === 'settings') refreshBackupStats();
   if (tab === 'gallery' && typeof renderMediaWorkspaces === 'function') renderMediaWorkspaces();
@@ -4235,7 +4248,7 @@ function openTelegramPlayer(source) {
     videoId: `telegram-${source.messageId}`,
     channelFolder: source.chatName,
     durationSec: source.duration || 0,
-  }, null, { autoPlay: true });
+  }, null, { autoPlay: !source.playback }); // a remembered position asks first
 }
 
 const telegramCtrl = typeof TelegramView !== 'undefined' && document.getElementById('viewTelegram')

@@ -628,3 +628,41 @@ test('v3: loadVideos preserves unresolved state across pages and allows manual r
   assert.notEqual(h.ctrl.state().status[8], 'none', 'does not mark topic empty when earlier page had unresolved links');
   assert.doesNotMatch(h.container.innerHTML, /Chủ đề này không có video/);
 });
+
+test('a Telegram video is offered from where it was left, only that video, until logout', async () => {
+  const h = harness({
+    ...listing,
+    telegram_videos: { videos: [video(9), video(10)], nextOffset: null, total: 2 },
+    telegram_open: { streamUrl: 'http://127.0.0.1:1/telegram/stream/t', kind: 'MP4' },
+    telegram_logout: false,
+  });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '5' });
+  await h.ctrl.act('play', { id: '9' });
+  const listeners = {};
+  const node = () => ({ className: '', classList: { add() {}, remove() {} }, setAttribute() {}, addEventListener() {}, appendChild() {}, remove() {} });
+  const el = { currentTime: 610, duration: 2712, addEventListener: (k, fn) => { listeners[k] = fn; }, removeEventListener() {} };
+  const close = TelegramView.attachPlayer({
+    root: { querySelector: (q) => (q === '#tpVideo' ? el : q === '#tpStage' ? node() : null) },
+    source: h.played[0], invoke: async () => ({}), timers: { document: { createElement: node }, performance: { now: () => 0 } },
+  });
+  listeners.timeupdate();
+  el.currentTime = 0; // teardown reloads the element
+  listeners.timeupdate();
+  close();
+  await h.ctrl.act('play', { id: '10' });
+  assert.equal(h.played.at(-1).playback, null);
+  await h.ctrl.act('play', { id: '9' });
+  assert.deepEqual(h.played.at(-1).playback, { positionSec: 610, durationSec: 2712 });
+  await h.ctrl.act('logout', { forgetKeys: false });
+  await h.ctrl.open();
+  await h.ctrl.act('topic', { id: '5' });
+  await h.ctrl.act('play', { id: '9' });
+  assert.equal(h.played.at(-1).playback, null);
+});
+
+test('the side panel has no narrow strip left and carries its own close button', () => {
+  const read = (f) => fs.readFileSync(`${__dirname}/${f}`, 'utf8');
+  assert.doesNotMatch(read('styles.css') + read('theater-player.js'), /56px 1fr|minmax\(0, 1fr\) 56px|tp-rail-collapsed|tp-rc-/);
+  assert.match(read('telegram-view.js'), /id="tpRailCollapseBtn"/);
+});
