@@ -4802,6 +4802,8 @@ body {
 
 .cloud-meta-err {
   color: #fca5a5;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .cloud-meta-warn {

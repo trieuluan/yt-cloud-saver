@@ -107,7 +107,7 @@ pub(crate) async fn resolve_media(
         Ok(output.to_path_buf())
     } else {
         let _ = std::fs::remove_file(output);
-        Err(format!("yt-dlp media download failed: {}", String::from_utf8_lossy(&result.stderr)))
+        Err(format!("yt-dlp media download failed: {}", crate::tools::explain_ytdlp_error(&String::from_utf8_lossy(&result.stderr), bin_dir)))
     }
 }
 

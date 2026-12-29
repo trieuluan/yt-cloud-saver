@@ -913,6 +913,7 @@ if [ -f "$(dirname "$0")/fail" ]; then exit 1; fi
         assert!(manager.download_video(&fixture(), &work, "safari").await.is_err());
         assert!(!work.join(".ytdlp-tmp").exists());
         fs::write(manager.bin_dir.join("produce-output"), "").unwrap();
+        assert!(!manager.bin_dir.join("deno").exists());
         let result = manager.download_video(&fixture(), &work, "safari").await.unwrap();
         assert_eq!(result, work.join("result.mkv"));
         assert!(!work.join(".ytdlp-tmp").exists());
@@ -5472,7 +5473,7 @@ impl JobManager {
             return Err(if err.is_empty() {
                 format!("yt-dlp exited with status {}", out.status)
             } else {
-                err
+                crate::tools::explain_ytdlp_error(&err, &self.bin_dir)
             });
         }
 

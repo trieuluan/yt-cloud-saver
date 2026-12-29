@@ -8,6 +8,7 @@ pub struct ToolsStatus {
     pub yt_dlp: bool,
     pub ffmpeg: bool,
     pub rclone: bool,
+    pub deno: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -279,6 +280,7 @@ pub async fn check_tools(bin_dir: &Path) -> ToolsStatus {
         yt_dlp: find_binary("yt-dlp", bin_dir).is_some(),
         ffmpeg: find_binary("ffmpeg", bin_dir).is_some(),
         rclone: find_binary("rclone", bin_dir).is_some(),
+        deno: find_binary("deno", bin_dir).is_some(),
     }
 }
 
@@ -553,6 +555,66 @@ async fn extract_binary_from_zip(zip_path: &Path, binary_name: &str, bin_dir: &P
     Ok(())
 }
 
+fn deno_url(os: &str, arch: &str) -> Option<String> {
+    let target = match (os, arch) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("windows", _) => "x86_64-pc-windows-msvc",
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        _ => return None,
+    };
+    Some(format!("https://github.com/denoland/deno/releases/latest/download/deno-{target}.zip"))
+}
+
+async fn install_deno(bin_dir: &Path) -> Result<(), String> {
+    if find_binary("deno", bin_dir).is_some() {
+        return Ok(());
+    }
+    let url = deno_url(std::env::consts::OS, std::env::consts::ARCH).ok_or("Deno is not available for this platform")?;
+    let zip_path = bin_dir.join("deno.zip");
+    download_to_file(&url, &zip_path).await?;
+    extract_binary_from_zip(&zip_path, "deno", bin_dir).await
+}
+
+/// Turns known yt-dlp YouTube failures into a Vietnamese fix; anything else passes through.
+pub fn explain_ytdlp_error(stderr: &str, bin_dir: &Path) -> String {
+    explain_ytdlp(stderr, find_binary("deno", bin_dir).is_some())
+}
+
+fn explain_ytdlp(stderr: &str, has_deno: bool) -> String {
+    let lower = stderr.to_lowercase();
+    // Only `ERROR` lines pick the hint; warnings merely qualify "format not available".
+    for line in stderr.lines().map(str::trim).filter(|l| l.starts_with("ERROR")) {
+        let error = line.to_lowercase();
+        let hint = if error.contains("sign in to confirm") {
+            "YouTube đòi đăng nhập/xác minh. Đăng nhập YouTube trên trình duyệt, chọn trình duyệt đó ở mục \"Cookies trình duyệt\", tắt VPN nếu có rồi thử lại.".to_string()
+        } else if error.contains("cookies database") || error.contains("cookie database") || (error.contains("cookies") && error.contains("not permitted")) {
+            let mac = if cfg!(target_os = "macos") {
+                " Nếu bị chặn: System Settings > Privacy & Security > Full Disk Access, bật cho app (đây là quyền rộng)."
+            } else {
+                ""
+            };
+            format!("Không đọc được cookies: trình duyệt có thể chưa có dữ liệu trên máy này, hoặc hệ điều hành chặn.{mac}")
+        } else if error.contains("challenge solving failed")
+            || error.contains("javascript runtime")
+            || (error.contains("requested format is not available")
+                && ["challenge solving failed", "javascript runtime", "only images are available"].iter().any(|s| lower.contains(s)))
+        {
+            if has_deno {
+                "Không giải được mã video YouTube. Cập nhật yt-dlp lên bản mới nhất rồi thử lại.".to_string()
+            } else {
+                "Thiếu Deno để giải mã video YouTube. Bấm \"Tải công cụ còn thiếu\" rồi thử lại.".to_string()
+            }
+        } else {
+            continue;
+        };
+        // One line: track errors keep only the first line.
+        return format!("{hint} ({line})");
+    }
+    stderr.to_string()
+}
+
 pub async fn install_missing_tools(bin_dir: &Path) -> Result<ToolsStatus, String> {
     if crate::qa_isolated() {
         return Err("Tool installation is disabled in QA isolated mode".to_string());
@@ -590,6 +652,9 @@ pub async fn install_missing_tools(bin_dir: &Path) -> Result<ToolsStatus, String
         extract_binary_from_zip(&zip_path, "rclone", bin_dir).await?;
     }
 
+    // Reported after ffmpeg so neither install can block the other.
+    let deno = install_deno(bin_dir).await;
+
     if find_binary("ffmpeg", bin_dir).is_none() {
         if cfg!(target_os = "macos") {
             let zip_path = bin_dir.join("ffmpeg.zip");
@@ -608,6 +673,7 @@ pub async fn install_missing_tools(bin_dir: &Path) -> Result<ToolsStatus, String
         }
     }
 
+    deno?;
     Ok(check_tools(bin_dir).await)
 }
 
@@ -841,6 +907,41 @@ mod cloud_scan_tests {
         assert!(output.status.success());
         assert_eq!(std::path::Path::new(std::str::from_utf8(&output.stdout).unwrap()), link);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explains_real_ytdlp_errors() {
+        let bot = "WARNING: [youtube] No supported JavaScript runtime could be found. Only deno is enabled by default\nERROR: [youtube] 3MWR5ezdpdw: Sign in to confirm you’re not a bot. Use --cookies-from-browser";
+        let out = explain_ytdlp(bot, false);
+        assert!(out.starts_with("YouTube đòi đăng nhập") && out.contains("ERROR: [youtube] 3MWR5ezdpdw") && !out.contains('\n'));
+
+        let cookies = "ERROR: could not find chrome cookies database in \"/Users/SPT/Library/Application Support/Google/Chrome\"";
+        let out = explain_ytdlp(cookies, true);
+        assert!(out.starts_with("Không đọc được cookies") && out.ends_with(&format!("({cookies})")));
+        assert_eq!(out.contains("Full Disk Access"), cfg!(target_os = "macos"));
+        // Track errors are capped at 240 chars, including media_source's prefix: the hint must fit.
+        assert!(out.split(" (ERROR").next().unwrap().chars().count() <= 210);
+
+        let js = "WARNING: [youtube] x: n challenge solving failed: Some formats may be missing. Ensure you have a supported JavaScript runtime\nWARNING: Only images are available for download\nERROR: [youtube] x: Requested format is not available";
+        assert!(explain_ytdlp(js, false).starts_with("Thiếu Deno"));
+        assert!(explain_ytdlp(js, true).starts_with("Không giải được mã video YouTube. Cập nhật yt-dlp"));
+
+        for other in ["ERROR: Requested format is not available", "WARNING: No supported JavaScript runtime\nERROR: Video unavailable", "boom"] {
+            assert_eq!(explain_ytdlp(other, false), other);
+        }
+    }
+
+    #[test]
+    fn deno_url_matches_platform() {
+        for (os, arch, target) in [
+            ("macos", "aarch64", "aarch64-apple-darwin"),
+            ("macos", "x86_64", "x86_64-apple-darwin"),
+            ("windows", "x86_64", "x86_64-pc-windows-msvc"),
+            ("linux", "x86_64", "x86_64-unknown-linux-gnu"),
+            ("linux", "aarch64", "aarch64-unknown-linux-gnu"),
+        ] {
+            assert_eq!(deno_url(os, arch).unwrap(), format!("https://github.com/denoland/deno/releases/latest/download/deno-{target}.zip"));
+        }
     }
 
     #[test]

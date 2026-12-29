@@ -1030,6 +1030,7 @@ function renderTools(tools = {}) {
     ['yt-dlp', tools.ytDlp],
     ['ffmpeg', tools.ffmpeg],
     ['rclone', tools.rclone],
+    ['Deno', tools.deno],
   ];
   const missingCount = items.filter(([, ok]) => !ok).length;
   const allOk = missingCount === 0;
@@ -3595,7 +3596,7 @@ installToolsBtn.addEventListener('click', async () => {
     connectHint.textContent = `Tool download failed: ${err}`;
   } finally {
     installToolsBtn.disabled = false;
-    installToolsBtn.textContent = 'Download Missing Tools';
+    installToolsBtn.textContent = 'Tải công cụ còn thiếu';
   }
 });
 
