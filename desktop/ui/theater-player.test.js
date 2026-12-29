@@ -2444,3 +2444,38 @@ test('layout motion: rapid switches leave nothing behind; reduced motion and no 
     Object.assign(global, saved);
   }
 });
+
+test('side panel motion: controls follow the frame edge, seek track scales, nested runs do not restart', () => {
+  const saved = { document: global.document, matchMedia: global.matchMedia, getComputedStyle: global.getComputedStyle };
+  let open = true;
+  const played = new Map();
+  const el = (name, rect) => ({
+    classList: { contains: () => false },
+    getBoundingClientRect: rect,
+    animate(frames) { played.set(name, [...(played.get(name) || []), frames]); return { cancel() {} }; },
+  });
+  const width = () => (open ? 660 : 1000);
+  const video = Object.assign(el('video'), { videoWidth: 1000, videoHeight: 500, offsetLeft: 0, offsetTop: 0, offsetWidth: 660, offsetHeight: 500, style: {} });
+  const nodes = {
+    '#tpVideo': video,
+    '#tpStage': el('stage', () => ({ left: 0, top: 0, width: width(), height: 500 })),
+    '.tp-ctrl-right': el('right', () => ({ left: width() - 200, top: 450, width: 200, height: 40 })),
+    '.tp-timeline-rail': el('track', () => ({ width: width() - 20 })),
+  };
+  const container = { style: {}, classList: { add() {}, remove() {}, contains: () => false }, querySelector: (q) => nodes[q] || null };
+  global.document = { querySelectorAll: () => [] };
+  global.matchMedia = () => ({ matches: false });
+  global.getComputedStyle = () => ({ opacity: '1', display: 'flex' });
+  try {
+    const motion = TheaterPlayer.createLayoutMotion(container);
+    motion.run(() => motion.run(() => { open = false; }, 210, { pictureOnly: true }), 210, { pictureOnly: true });
+    assert.equal(played.get('right').length, 1);
+    assert.equal(played.get('right')[0][0].transform, 'translate(-340px, 0px)');
+    assert.equal(played.get('track')[0][0].scale, `${640 / 980} 1`);
+    assert.equal(video.style.clipPath, 'inset(85px 0px)');
+    motion.cancel();
+    assert.equal(video.style.clipPath, '');
+  } finally {
+    Object.assign(global, saved);
+  }
+});

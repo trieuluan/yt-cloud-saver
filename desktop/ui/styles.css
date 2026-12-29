@@ -12319,6 +12319,9 @@ details.tg-card .tg-side-note { margin-top: 8px; }
 .tp-flip-picture #tpStage { z-index: auto; overflow: visible !important; }
 #viewPlayer.tp-flip-open, #viewPlayer.tp-flip-open :is(.theater-layout, .theater-main),
 body:has(#viewPlayer.tp-flip-open) :is(.workspace-body, .main-col) { overflow: visible !important; }
+/* Side panel opening: the bar shades are already narrow, so extend them (340px = panel width) under the incoming panel. */
+.tp-flip-picture .tp-rail { position: relative; z-index: 20; }
+.tp-flip-picture .theater-layout:not(.is-rail-collapsed) :is(.tp-deck, .tp-top-overlay)::after { content: ''; position: absolute; top: 0; bottom: 0; left: 100%; z-index: -1; width: 340px; background: inherit; pointer-events: none; }
 
 /* Small parts fade in and out; engines without allow-discrete switch at once. */
 @media (prefers-reduced-motion: no-preference) {

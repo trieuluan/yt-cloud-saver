@@ -48,22 +48,30 @@ const TheaterPlayer = (() => {
   const createLayoutMotion = (container) => {
     const CHROME = '.header, .sidebar, .footer, .sys-drawer, .setup-banner';
     let stopRunning = null;
+    let mutating = false;
     const stop = () => { const s = stopRunning; stopRunning = null; s?.(); };
     const cancel = () => { stop(); if (container.style) container.style.animation = ''; };
-    // pictureOnly: the frame only changes width (side panel), so the controls stay put and the picture moves alone.
+    // pictureOnly: the frame only changes width (side panel), so the picture moves alone and the controls slide with its edges.
     const run = (mutate, duration, { pictureOnly = false } = {}) => {
+      // A layout change made by another one belongs to the motion already being measured.
+      if (mutating) return mutate();
+      const apply = () => { mutating = true; try { mutate(); } finally { mutating = false; } };
       const stage = container.querySelector('#tpStage');
       if (typeof stage?.animate !== 'function' || document.hidden
         || globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
         cancel();
-        mutate();
+        apply();
         return;
       }
       const parts = [
         ...(document.querySelectorAll?.(CHROME) || []),
         container.querySelector('.tp-mode-strip'),
         container.querySelector('.tp-rail'),
+        ...(pictureOnly ? ['.tp-ctrl-left', '.tp-ctrl-right'].map((q) => container.querySelector(q)) : []),
       ].filter(Boolean);
+      // ponytail: the whole seek track stretches, knob included (only shown on hover); counter-scale it if that shows.
+      const track = pictureOnly ? container.querySelector('.tp-timeline-rail') : null;
+      const trackWidth = () => track?.getBoundingClientRect().width;
       const snap = (el) => {
         const rect = el.getBoundingClientRect();
         if (!rect.width || !rect.height) return null;
@@ -82,10 +90,11 @@ const TheaterPlayer = (() => {
       // Measured before stopping: an interrupted motion carries on from what is on screen.
       const from = film();
       const before = parts.map(snap);
+      const trackFrom = trackWidth();
       const wasMini = container.classList.contains('tp-mini');
       stop();
       if (container.style) container.style.animation = 'none';
-      mutate();
+      apply();
       // Overflow can only be opened on an unscrolled page without losing its scroll position.
       const open = !container.scrollTop;
       container.classList.add('tp-flip');
@@ -96,7 +105,16 @@ const TheaterPlayer = (() => {
       const anims = [];
       const ghosts = [];
       const play = (el, frames) => anims.push(el.animate(frames, { duration, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' }));
+      const trackTo = trackWidth();
+      if (trackFrom && trackTo && trackFrom !== trackTo) play(track, [{ transformOrigin: '0 50%', scale: `${trackFrom / trackTo} 1` }, { transformOrigin: '0 50%', scale: '1 1' }]);
       const layers = ['#tpSubOverlay', '#tpSignOverlay'].map((q) => container.querySelector(q)).filter((el) => el?.animate);
+      // Cut the element's letterbox away so only the picture travels, never black bars over the page.
+      const video = pictureOnly ? container.querySelector('#tpVideo') : null;
+      if (video?.videoWidth && video.style) {
+        const r = computeRenderedVideoRect({ width: video.offsetWidth, height: video.offsetHeight }, video.videoWidth, video.videoHeight);
+        video.style.clipPath = `inset(${r.top}px ${r.left}px)`;
+        ghosts.push(() => { video.style.clipPath = ''; });
+      }
       if (from.width && to.width) {
         const x = from.x - to.x;
         const y = from.y - to.y;
@@ -799,9 +817,7 @@ const TheaterPlayer = (() => {
       menu?.classList.toggle('is-visible', open);
       rail?.classList.toggle('has-menu', open && !floating);
       if (open && !floating && theaterRailCollapsed) {
-        theaterRailCollapsed = false;
-        syncControlBarState();
-        onSavePrefs?.({ theaterRailCollapsed });
+        setRailClosed(false);
       }
       if (menu && destination && menu.parentNode !== destination) {
         const body = container.querySelector(settingsView ? '#tpSettingsMenu' : '#tpSubPop')?.querySelector('.pop-body');
@@ -2745,8 +2761,7 @@ const TheaterPlayer = (() => {
         syncControlBarState();
         syncSubOverlayGeometry();
       };
-      if (document.fullscreenElement) apply();
-      else motion.run(apply, 210, { pictureOnly: true });
+      motion.run(apply, 210, { pictureOnly: true });
       if (onSavePrefs) onSavePrefs({ theaterRailCollapsed });
       showControls();
     };
@@ -2913,6 +2928,8 @@ const TheaterPlayer = (() => {
       syncRailMenu();
       syncControlBarState();
       syncSubOverlayGeometry();
+      // Entering or leaving fullscreen is instant here; the system animates it.
+      motion.cancel();
     };
     document.addEventListener?.('fullscreenchange', onFullscreenChange);
 
