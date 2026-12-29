@@ -2,6 +2,16 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.11] - 2026-12-29
+
+### Added
+- **Deno:** Installed automatically along with "Tải công cụ còn thiếu" (download missing tools); a missing Deno does not lock other features.
+- **Tool updates:** New "Cập nhật công cụ" button for yt-dlp, Deno, ffmpeg and rclone. A new version replaces the old one only after it runs successfully; ffmpeg/rclone installed by Homebrew or the system are left untouched.
+
+### Fixed
+- **YouTube download errors:** Sign-in requests, unreadable browser cookies and missing Deno now come with guidance in Vietnamese.
+- **Download cards:** Long errors now wrap onto multiple lines.
+
 ## [1.4.10] - 2026-12-29
 
 ### Added
