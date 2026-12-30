@@ -27,6 +27,9 @@
     "active": true,
     "createUpdaterArtifacts": true,
     "targets": "all",
+    "macOS": {
+      "hardenedRuntime": false
+    },
     "resources": {
       "../../extension": "extension"
     },

@@ -34,28 +34,30 @@ Keep the three signing concepts separate:
 
 | Mechanism | Purpose | Required for public GitHub `.dmg`? |
 |---|---|---|
-| **Apple Development** certificate | Local Xcode / `dev-mac-signed.sh` testing on your own Mac(s). | **No** — cannot substitute for public end-user distribution. |
-| **Developer ID Application** + **Apple Notarization** | Apple Developer Program identity for distributing macOS `.app`/`.dmg` outside the Mac App Store. Allows Gatekeeper acceptance without `xattr -cr` and keeps a stable Designated Requirement across app updates. | **Yes**, for Gatekeeper-clean public `.dmg` releases and stable Keychain ACLs across updates. |
+| **Apple Development** certificate | Local Xcode / `dev-mac-signed.sh` testing on your own Mac(s). | Also signs CI releases (section 3): keeps Keychain access across updates, does **not** satisfy Gatekeeper. |
+| **Developer ID Application** + **Apple Notarization** | Apple Developer Program identity for distributing macOS `.app`/`.dmg` outside the Mac App Store. Allows Gatekeeper acceptance without `xattr -cr` and keeps a stable Designated Requirement across app updates. | **Yes**, for Gatekeeper-clean public `.dmg` releases (not used yet). |
 | **Tauri Updater Key** (`TAURI_SIGNING_PRIVATE_KEY`) | Signs updater payloads (`latest.json`) in `.github/workflows/release.yml`. | Separate from Apple code signing; already used by Tauri updater. |
 
-### CI Release Status (Not Configured Yet)
+### CI Release Signing (Apple Development, not notarized)
 
-- `.github/workflows/release.yml` currently builds `macos-latest` via `tauri-apps/tauri-action@v0` with only `GITHUB_TOKEN` and `TAURI_SIGNING_PRIVATE_KEY` (no Apple signing or notarization credentials are configured yet).
-- When you are ready to ship signed and notarized `.dmg` builds on GitHub Releases, configure the following secrets directly in **GitHub Repository → Settings → Secrets and variables → Actions** and wire them into the `macos-latest` `env:` block in `.github/workflows/release.yml`:
+`.github/workflows/release.yml` signs the macOS `.app` (and the updater `.app.tar.gz`) with an **Apple Development** certificate, team `DE77S2J3G4`, hardened runtime off. The job fails, leaving the release as a draft, if the signature is wrong.
 
-| Category | Secret / Env Name | Purpose |
-|---|---|---|
-| **Apple Code Signing** *(Developer ID Application — NOT Apple Development)* | `APPLE_CERTIFICATE` | Base64-encoded `.p12` export of your **Developer ID Application** certificate + private key |
-| **Apple Code Signing** | `APPLE_CERTIFICATE_PASSWORD` | Password used when exporting the `.p12` certificate |
-| **Apple Code Signing** | `APPLE_SIGNING_IDENTITY` | Exact certificate identity string (e.g. `Developer ID Application: <Name> (<TEAM_ID>)`) |
-| **Apple Notarization (Option A — API Key, recommended)** | `APPLE_API_KEY` | App Store Connect API Key ID |
-| **Apple Notarization (Option A)** | `APPLE_API_ISSUER` | App Store Connect Issuer ID (UUID) |
-| **Apple Notarization (Option A)** | `APPLE_API_KEY_PATH` | Path on runner to `.p8` private key file materialized from a GitHub secret |
-| **Apple Notarization (Option B — Apple ID)** | `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Apple ID email, app-specific password (not main Apple password), and 10-character Team ID |
-| **Existing Release Secrets (already wired)** | `GITHUB_TOKEN` | Creates draft release and uploads release assets |
-| **Existing Updater Secret (already wired)** | `TAURI_SIGNING_PRIVATE_KEY` *(optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`)* | Signs Tauri updater artifacts matching `plugins.updater.pubkey` in `desktop/src-tauri/tauri.conf.json`; **separate** from Apple code signing and notarization |
+Secrets (**Settings → Secrets and variables → Actions**); both required, the workflow stops before creating a release without them:
 
-- Never share private keys, `.p12` passwords, `.p8` keys, or app-specific passwords in chat.
+| Secret | Value |
+|---|---|
+| `APPLE_CERTIFICATE` | `base64 -i cert.p12` of **exactly one** valid certificate + private key (Keychain Access → My Certificates → export; skip expired or other people's certificates) |
+| `APPLE_CERTIFICATE_PASSWORD` | Non-empty password chosen at export |
+
+`TAURI_SIGNING_PRIVATE_KEY` (updater signature) is separate and unchanged. Never share the `.p12` or its password in chat; delete the local `.p12` after setting the secret.
+
+**Dry run:** Actions → Release Desktop & Extension → *Run workflow* on a **branch** (not a tag). Builds and verifies macOS only; no release, tag or `latest.json`.
+
+**Limits:**
+- Not notarized: a downloaded `.dmg` still needs `xattr -cr`; Gatekeeper still blocks it on other Macs.
+- The first update from an ad-hoc build still prompts for Keychain access (enter password, **Always Allow**).
+
+**Certificate expires 2027-11-04.** Before then: create a new Apple Development certificate in Xcode (Settings → Accounts → Manage Certificates), export it, replace both secrets, do a dry run, then release. If the team ID changes, update it in the workflow check; users get one more Keychain prompt. The printed requirement names the certificate common name, so a changed name can also prompt once.
 
 ## 4. What to Expect from macOS Keychain Prompts
 

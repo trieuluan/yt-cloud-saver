@@ -12,13 +12,22 @@ concurrency:
 
 jobs:
   prepare-release:
-    if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
+      - name: Require macOS signing secrets
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_CERTIFICATE_PASSWORD" ]; then
+            echo "::error::Missing repository secret APPLE_CERTIFICATE and/or APPLE_CERTIFICATE_PASSWORD (see docs/macos-signing-and-dmg.md). Refusing to ship an ad-hoc macOS build."
+            exit 1
+          fi
       - uses: actions/checkout@v4
       - name: Create Draft Release with Changelog
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -61,13 +70,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: macos-26-intel
-            args: '--target aarch64-apple-darwin'
-          - platform: windows-latest
-            args: ''
-          - platform: ubuntu-24.04
-            args: ''
+        # workflow_dispatch on a branch = macOS signing dry run: no release, tag or latest.json
+        platform: ${{ fromJSON(startsWith(github.ref, 'refs/tags/v') && '["macos-26-intel","windows-latest","ubuntu-24.04"]' || '["macos-26-intel"]') }}
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -83,12 +87,32 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
         with:
           projectPath: desktop
-          args: ${{ matrix.args }}
-          tagName: ${{ github.ref_name }}
+          args: ${{ runner.os == 'macOS' && '--target aarch64-apple-darwin' || '' }}
+          # empty tagName = build only, nothing uploaded
+          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
           releaseName: 'YT Cloud Saver ${{ github.ref_name }}'
           releaseBody: 'Download the Desktop installer for your OS and yt-cloud-saver-extension.zip.'
           includeUpdaterJson: true
           releaseDraft: true
           prerelease: false
+      - name: Verify macOS signature
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          dir=desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos
+          out=$(mktemp -d)
+          tar -xzf "$dir"/*.app.tar.gz -C "$out" # the updater installs this, not the dmg
+          fail() { echo "::error::$*"; exit 1; }
+          for app in "$dir/YT Cloud Saver.app" "$out/YT Cloud Saver.app"; do
+            codesign --verify --strict --deep "$app" || fail "codesign verify failed: $app"
+            info=$(codesign -dv "$app" 2>&1)
+            grep -qx 'Identifier=com.louis.yt-cloud-saver' <<<"$info" || fail "wrong identifier: $app"
+            grep -qx 'TeamIdentifier=DE77S2J3G4' <<<"$info" || fail "wrong team: $app"
+            req=$(codesign -d -r- "$app" 2>/dev/null)
+            echo "$req"
+            [[ $req == *'anchor apple'* && $req != *cdhash* ]] || fail "requirement is not certificate-based: $app"
+          done
