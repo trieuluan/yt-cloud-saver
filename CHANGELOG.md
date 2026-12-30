@@ -2,6 +2,11 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.13] - 2026-12-30
+
+### Changed
+- **macOS signing:** The macOS app is now signed with a fixed certificate, so macOS no longer asks for Keychain access again after every update. Updating to 1.4.13 still asks one last time; choose "Always Allow". The app is not notarized by Apple, so downloaded copies still need the opening step described in the README.
+
 ## [1.4.12] - 2026-12-30
 
 ### Changed
