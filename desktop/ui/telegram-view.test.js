@@ -502,6 +502,35 @@ test('v3: two tabs Video/Tin nhắn, 40-msg paging, and link error states', asyn
   assert.match(h.container.innerHTML, /Tin cũ hơn/);
 });
 
+test('service messages: centred line with time, same text in the preview, escaped', async () => {
+  const text = 'An <b> đã đổi tên chủ đề thành “<img src=x>”';
+  const date = 1700000100;
+  const h = harness({
+    ...group,
+    telegram_topics: [topic(5, 'Tam Thể', { text, service: true })],
+    telegram_videos: { videos: [], nextOffset: null, total: 0 },
+    telegram_messages: {
+      messages: [
+        { messageId: 20, sender: '', text, date, service: true, video: null, links: [] },
+        { messageId: 21, sender: 'Út', text: 'Chào', date, service: false, video: null, links: [] },
+      ],
+      nextOffset: null,
+      total: 2,
+    },
+  });
+  const safe = 'An &lt;b&gt; đã đổi tên chủ đề thành “&lt;img src=x&gt;”';
+  await h.ctrl.open();
+  assert.ok(h.container.innerHTML.includes(`<span class="tg-prev">${safe}</span>`));
+  await h.ctrl.act('topic', { id: '5' });
+  await h.ctrl.act('tab', { id: 'messages' });
+  const html = h.container.innerHTML;
+  const time = new Date(date * 1000).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+  assert.ok(html.includes(`<div class="tg-day tg-service">${safe} · ${time}</div>`));
+  assert.equal(html.match(/class="tg-msg"/g).length, 1, 'only the normal message takes a full row');
+  assert.equal(html.match(/class="tg-day"/g).length, 1, 'day label unchanged');
+  assert.doesNotMatch(html, /<img src=x>|Hệ thống|Tin hệ thống/);
+});
+
 test('v3: scan filter 2 marks topics with links as link_unknown and scans 2 URL pages when video/file are empty', async () => {
   const h = scanner({
     '0:0': page([1], null, 1),

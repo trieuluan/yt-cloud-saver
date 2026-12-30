@@ -28,7 +28,8 @@ const TelegramView = (() => {
     return gb >= 1 ? `${gb.toFixed(2).replace('.', ',')} GB` : `${Math.max(1, Math.round(bytes / 1048576))} MB`;
   };
   const day = (unix) => (unix ? new Date(unix * 1000).toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' }) : '—');
-  const dayTime = (unix) => `${day(unix)} ${new Date(unix * 1000).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`;
+  const time = (unix) => new Date(unix * 1000).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+  const dayTime = (unix) => `${day(unix)} ${time(unix)}`;
   const secsText = (ms) => (ms == null ? '—' : `${(ms / 1000).toFixed(1).replace('.', ',')} s`);
   const mayNotPlay = (kind) => !['MP4', 'MOV', 'WEBM'].includes(kind);
 
@@ -821,7 +822,6 @@ const TelegramView = (() => {
     };
     const previewLine = (p = {}) => {
       if (p.video) return `▶ Video${p.text ? ` · ${p.text}` : ''}`;
-      if (p.service) return 'Tin hệ thống';
       const text = p.text || (p.sender ? 'Tệp hoặc ảnh' : '');
       return p.sender ? `${p.sender}: ${text}` : text;
     };
@@ -934,7 +934,8 @@ const TelegramView = (() => {
       st.messages.forEach((m) => {
         const d = day(m.date);
         if (d !== lastDay) { lastDay = d; parts.push(`<div class="tg-day">${esc(d)}</div>`); }
-        const who = m.sender || (m.service ? 'Hệ thống' : 'Thành viên');
+        if (m.service) { parts.push(`<div class="tg-day tg-service">${esc(m.text)} · ${esc(time(m.date))}</div>`); return; }
+        const who = m.sender || 'Thành viên';
         const linkCards = (m.links || []).map((l) => {
           if (l.status === 'ok' && l.videos?.length) {
             const first = l.videos[0];

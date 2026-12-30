@@ -1104,7 +1104,7 @@ fn message_to_info(
         tl::enums::Message::Service(m) => MessageInfo {
             message_id: m.id,
             sender: String::new(),
-            text: "Tin hệ thống".into(),
+            text: service_text(m, names),
             date: m.date as i64,
             service: true,
             video: None,
@@ -1132,6 +1132,84 @@ fn sender_names(users: &[tl::enums::User]) -> HashMap<i64, String> {
         .collect()
 }
 
+/// What a service message says, using only names already in the response.
+fn service_text(m: &tl::types::MessageService, names: &HashMap<i64, String>) -> String {
+    use tl::enums::MessageAction as A;
+    let place = if m.post { "kênh" } else { "nhóm" };
+    let name = |id: i64| names.get(&id).map(|n| n.trim()).filter(|n| !n.is_empty());
+    let actor_id = match &m.from_id {
+        Some(tl::enums::Peer::User(u)) => Some(u.user_id),
+        _ => None,
+    };
+    let actor = actor_id.and_then(name);
+    let did = |what: String| match actor {
+        Some(n) => format!("{n} đã {what}"),
+        None => format!("Đã {what}"),
+    };
+    let member = |id: Option<i64>| id.and_then(name).unwrap_or("Một thành viên").to_string();
+    let people = |ids: &[i64]| match ids.iter().map(|id| name(*id)).collect::<Option<Vec<_>>>() {
+        Some(known) if !known.is_empty() => known.join(", "),
+        _ if ids.len() > 1 => format!("{} người", ids.len()),
+        _ => "một người".into(),
+    };
+    let quoted = |title: &str| match title.trim() {
+        "" => String::new(),
+        t => format!(" “{t}”"),
+    };
+    match &m.action {
+        A::TopicCreate(a) => did(format!("tạo chủ đề{}", quoted(&a.title))),
+        A::TopicEdit(a) => {
+            let mut parts = Vec::new();
+            if let Some(title) = &a.title {
+                parts.push(format!("đổi tên chủ đề thành{}", quoted(title)));
+            }
+            if a.icon_emoji_id.is_some() {
+                parts.push("đổi biểu tượng chủ đề".into());
+            }
+            if let Some(closed) = a.closed {
+                parts.push(if closed { "đóng chủ đề" } else { "mở lại chủ đề" }.into());
+            }
+            if let Some(hidden) = a.hidden {
+                parts.push(if hidden { "ẩn chủ đề" } else { "hiện chủ đề" }.into());
+            }
+            did(if parts.is_empty() { "sửa chủ đề".into() } else { parts.join(", ") })
+        }
+        A::PinMessage => did("ghim một tin nhắn".into()),
+        A::ChatCreate(a) => did(format!("tạo nhóm{}", quoted(&a.title))),
+        A::ChannelCreate(a) => did(format!("tạo {place}{}", quoted(&a.title))),
+        A::ChatEditTitle(a) => did(format!("đổi tên {place} thành{}", quoted(&a.title))),
+        A::ChatEditPhoto(_) => did(format!("đổi ảnh {place}")),
+        A::ChatDeletePhoto => did(format!("xóa ảnh {place}")),
+        A::ChatAddUser(a) if actor_id.is_some() && a.users.iter().all(|u| Some(*u) == actor_id) => {
+            format!("{} đã vào {place}", member(actor_id))
+        }
+        A::ChatAddUser(a) => did(format!("thêm {} vào {place}", people(&a.users))),
+        A::ChatJoinedByLink(_) => format!("{} đã vào {place} qua link mời", member(actor_id)),
+        A::ChatJoinedByRequest => format!("{} đã được duyệt vào {place}", member(actor_id)),
+        A::ChatDeleteUser(a) if actor_id == Some(a.user_id) => format!("{} đã rời {place}", member(actor_id)),
+        // Without a sender there is no telling whether they left or were removed.
+        A::ChatDeleteUser(a) if m.from_id.is_none() => format!("{} không còn trong {place}", member(Some(a.user_id))),
+        A::ChatDeleteUser(a) => did(format!("xóa {} khỏi {place}", people(&[a.user_id]))),
+        A::GroupCall(a) if a.duration.is_some() => did("kết thúc cuộc gọi nhóm".into()),
+        A::GroupCall(_) => did("bắt đầu cuộc gọi nhóm".into()),
+        A::GroupCallScheduled(_) => did("lên lịch cuộc gọi nhóm".into()),
+        A::InviteToGroupCall(a) => did(format!("mời {} vào cuộc gọi nhóm", people(&a.users))),
+        A::SetMessagesTtl(a) if a.period <= 0 => did("tắt tự xóa tin".into()),
+        A::SetMessagesTtl(a) => {
+            let (n, unit) = match a.period {
+                p if p % 86_400 == 0 => (p / 86_400, "ngày"),
+                p if p % 3_600 == 0 => (p / 3_600, "giờ"),
+                p if p % 60 == 0 => (p / 60, "phút"),
+                p => (p, "giây"),
+            };
+            did(format!("đặt tin tự xóa sau {n} {unit}"))
+        }
+        A::ChatMigrateTo(_) => "Nhóm đã được nâng cấp thành siêu nhóm".into(),
+        A::ChannelMigrateFrom(a) => format!("Nhóm{} đã được nâng cấp thành siêu nhóm", quoted(&a.title)),
+        _ => "Hoạt động khác của nhóm".into(),
+    }
+}
+
 fn preview_of(msg: &tl::enums::Message, names: &HashMap<i64, String>) -> Preview {
     match msg {
         tl::enums::Message::Message(m) => Preview {
@@ -1143,7 +1221,7 @@ fn preview_of(msg: &tl::enums::Message, names: &HashMap<i64, String>) -> Preview
             video: video_of(msg, 0).is_some(),
             service: false,
         },
-        tl::enums::Message::Service(_) => Preview { service: true, ..Preview::default() },
+        tl::enums::Message::Service(m) => Preview { text: service_text(m, names), service: true, ..Preview::default() },
         tl::enums::Message::Empty(_) => Preview::default(),
     }
 }
@@ -1334,5 +1412,141 @@ impl ChunkSource for Document {
             *self.doc.lock().await = doc;
             Ok(Vec::new())
         })
+    }
+}
+
+#[cfg(test)]
+mod service_text_tests {
+    use super::*;
+    use tl::enums::{InputGroupCall, MessageAction as A, Peer};
+    use tl::types as t;
+
+    fn service(action: A, from: Option<i64>, post: bool) -> tl::enums::Message {
+        let user = |user_id| Peer::User(t::PeerUser { user_id });
+        t::MessageService {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            reactions_are_possible: false,
+            silent: false,
+            post,
+            legacy: false,
+            id: 9,
+            from_id: from.map(user),
+            peer_id: Peer::Channel(t::PeerChannel { channel_id: 77 }),
+            saved_peer_id: None,
+            reply_to: None,
+            date: 1_700_000_000,
+            action,
+            reactions: None,
+            ttl_period: None,
+        }
+        .into()
+    }
+
+    /// Both places that show the message must agree.
+    fn text(action: A, from: Option<i64>, post: bool) -> String {
+        let names = HashMap::from([(1, "An".to_string()), (2, "Bình".to_string()), (3, " ".to_string())]);
+        let msg = service(action, from, post);
+        let info = message_to_info(&msg, 0, &names, Vec::new());
+        let preview = preview_of(&msg, &names);
+        assert!(info.service && preview.service && info.sender.is_empty() && preview.sender.is_empty());
+        assert_eq!((info.message_id, info.date), (9, 1_700_000_000));
+        assert_eq!(info.text, preview.text);
+        info.text
+    }
+
+    #[track_caller]
+    fn check(action: impl Into<A>, named: &str, unnamed: &str) {
+        let action = action.into();
+        assert_eq!(text(action.clone(), Some(1), false), named);
+        assert_eq!(text(action, Some(999), false), unnamed);
+    }
+
+    #[test]
+    fn topics() {
+        let create = |title: &str| t::MessageActionTopicCreate {
+            title_missing: false,
+            title: title.into(),
+            icon_color: 0,
+            icon_emoji_id: None,
+        };
+        check(create("Phim"), "An đã tạo chủ đề “Phim”", "Đã tạo chủ đề “Phim”");
+        check(create(""), "An đã tạo chủ đề", "Đã tạo chủ đề");
+        let edit = |title: Option<&str>, icon_emoji_id, closed, hidden| t::MessageActionTopicEdit {
+            title: title.map(Into::into),
+            icon_emoji_id,
+            closed,
+            hidden,
+        };
+        check(edit(Some("Mới"), None, None, None), "An đã đổi tên chủ đề thành “Mới”", "Đã đổi tên chủ đề thành “Mới”");
+        check(edit(None, Some(5), None, None), "An đã đổi biểu tượng chủ đề", "Đã đổi biểu tượng chủ đề");
+        check(edit(None, None, Some(true), None), "An đã đóng chủ đề", "Đã đóng chủ đề");
+        check(edit(None, None, Some(false), None), "An đã mở lại chủ đề", "Đã mở lại chủ đề");
+        check(edit(None, None, None, Some(true)), "An đã ẩn chủ đề", "Đã ẩn chủ đề");
+        check(edit(None, None, None, Some(false)), "An đã hiện chủ đề", "Đã hiện chủ đề");
+        check(edit(None, None, Some(true), Some(true)), "An đã đóng chủ đề, ẩn chủ đề", "Đã đóng chủ đề, ẩn chủ đề");
+        check(edit(None, None, None, None), "An đã sửa chủ đề", "Đã sửa chủ đề");
+    }
+
+    #[test]
+    fn group_itself() {
+        check(A::PinMessage, "An đã ghim một tin nhắn", "Đã ghim một tin nhắn");
+        check(t::MessageActionChatCreate { title: "Hội".into(), users: vec![1] }, "An đã tạo nhóm “Hội”", "Đã tạo nhóm “Hội”");
+        check(t::MessageActionChannelCreate { title: "Hội".into() }, "An đã tạo nhóm “Hội”", "Đã tạo nhóm “Hội”");
+        check(t::MessageActionChatEditTitle { title: "Hội".into() }, "An đã đổi tên nhóm thành “Hội”", "Đã đổi tên nhóm thành “Hội”");
+        let photo = tl::enums::Photo::Empty(t::PhotoEmpty { id: 0 });
+        check(t::MessageActionChatEditPhoto { photo }, "An đã đổi ảnh nhóm", "Đã đổi ảnh nhóm");
+        check(A::ChatDeletePhoto, "An đã xóa ảnh nhóm", "Đã xóa ảnh nhóm");
+        let up = "Nhóm đã được nâng cấp thành siêu nhóm";
+        check(t::MessageActionChatMigrateTo { channel_id: 5 }, up, up);
+        let up = "Nhóm “Cũ” đã được nâng cấp thành siêu nhóm";
+        check(t::MessageActionChannelMigrateFrom { title: "Cũ".into(), chat_id: 5 }, up, up);
+        // Channel posts have no sender.
+        assert_eq!(text(t::MessageActionChannelCreate { title: "K".into() }.into(), None, true), "Đã tạo kênh “K”");
+        assert_eq!(text(A::ChatDeletePhoto, None, true), "Đã xóa ảnh kênh");
+    }
+
+    #[test]
+    fn members() {
+        let add = |users: &[i64]| t::MessageActionChatAddUser { users: users.to_vec() };
+        check(add(&[2]), "An đã thêm Bình vào nhóm", "Đã thêm Bình vào nhóm");
+        check(add(&[888]), "An đã thêm một người vào nhóm", "Đã thêm một người vào nhóm");
+        check(add(&[2, 888]), "An đã thêm 2 người vào nhóm", "Đã thêm 2 người vào nhóm");
+        assert_eq!(text(add(&[1]).into(), Some(1), false), "An đã vào nhóm");
+        assert_eq!(text(add(&[999]).into(), Some(999), false), "Một thành viên đã vào nhóm");
+        assert_eq!(text(add(&[3]).into(), Some(3), false), "Một thành viên đã vào nhóm", "blank name");
+        check(t::MessageActionChatJoinedByLink { inviter_id: 2 }, "An đã vào nhóm qua link mời", "Một thành viên đã vào nhóm qua link mời");
+        check(A::ChatJoinedByRequest, "An đã được duyệt vào nhóm", "Một thành viên đã được duyệt vào nhóm");
+        let gone = |user_id| t::MessageActionChatDeleteUser { user_id };
+        check(gone(2), "An đã xóa Bình khỏi nhóm", "Đã xóa Bình khỏi nhóm");
+        check(gone(888), "An đã xóa một người khỏi nhóm", "Đã xóa một người khỏi nhóm");
+        assert_eq!(text(gone(1).into(), Some(1), false), "An đã rời nhóm");
+        assert_eq!(text(gone(999).into(), Some(999), false), "Một thành viên đã rời nhóm");
+        assert_eq!(text(gone(2).into(), None, false), "Bình không còn trong nhóm");
+    }
+
+    #[test]
+    fn calls_and_auto_delete() {
+        let call = || InputGroupCall::Slug(t::InputGroupCallSlug { slug: String::new() });
+        check(t::MessageActionGroupCall { call: call(), duration: None }, "An đã bắt đầu cuộc gọi nhóm", "Đã bắt đầu cuộc gọi nhóm");
+        check(t::MessageActionGroupCall { call: call(), duration: Some(60) }, "An đã kết thúc cuộc gọi nhóm", "Đã kết thúc cuộc gọi nhóm");
+        check(t::MessageActionGroupCallScheduled { call: call(), schedule_date: 1 }, "An đã lên lịch cuộc gọi nhóm", "Đã lên lịch cuộc gọi nhóm");
+        check(t::MessageActionInviteToGroupCall { call: call(), users: vec![2] }, "An đã mời Bình vào cuộc gọi nhóm", "Đã mời Bình vào cuộc gọi nhóm");
+        let ttl = |period| t::MessageActionSetMessagesTtl { period, auto_setting_from: None };
+        check(ttl(0), "An đã tắt tự xóa tin", "Đã tắt tự xóa tin");
+        check(ttl(604_800), "An đã đặt tin tự xóa sau 7 ngày", "Đã đặt tin tự xóa sau 7 ngày");
+        check(ttl(3_600), "An đã đặt tin tự xóa sau 1 giờ", "Đã đặt tin tự xóa sau 1 giờ");
+        check(ttl(120), "An đã đặt tin tự xóa sau 2 phút", "Đã đặt tin tự xóa sau 2 phút");
+        check(ttl(5), "An đã đặt tin tự xóa sau 5 giây", "Đã đặt tin tự xóa sau 5 giây");
+    }
+
+    #[test]
+    fn anything_else_is_not_guessed() {
+        let other = "Hoạt động khác của nhóm";
+        check(A::Empty, other, other);
+        check(A::HistoryClear, other, other);
+        check(t::MessageActionCustomAction { message: "bí mật".into() }, other, other);
+        check(t::MessageActionBoostApply { boosts: 2 }, other, other);
     }
 }
