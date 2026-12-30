@@ -1654,6 +1654,7 @@ pub fn run() {
             telegram_topics,
             telegram_videos,
             telegram_messages,
+            telegram_part,
             telegram_thumb,
             telegram_scan,
             telegram_open,
@@ -2025,6 +2026,24 @@ async fn telegram_thumb(
     telegram_on(&state.data_dir)?;
     match state.telegram_live.fetch_thumb(chat_id, message_id).await {
         Ok(thumb) => Ok(thumb),
+        Err(e) => Err(telegram_fail(&state, e).await),
+    }
+}
+
+/// A link to a text message: that message and the videos posted after it.
+#[tauri::command]
+async fn telegram_part(
+    state: State<'_, AppState>,
+    chat_id: i64,
+    message_id: i32,
+    after: Option<i32>,
+    had_video: bool,
+    skip: Option<i32>,
+    stops: Vec<i32>,
+) -> Result<telegram::live::PartPage, String> {
+    telegram_on(&state.data_dir)?;
+    match state.telegram_live.read_part(chat_id, message_id, after, had_video, skip, &stops).await {
+        Ok(page) => Ok(page),
         Err(e) => Err(telegram_fail(&state, e).await),
     }
 }

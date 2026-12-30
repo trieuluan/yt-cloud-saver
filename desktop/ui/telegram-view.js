@@ -16,6 +16,14 @@ const TelegramView = (() => {
   };
   const message = (code) => MESSAGES[code] || `Có lỗi (${code}).`;
 
+  /** Fixed words only: a raw error may carry what should not be on screen. */
+  const pickMessage = (code, waitSecs) => {
+    if (code === 'telegram_flood') return `Telegram yêu cầu chờ${waitSecs ? ` ${clock(waitSecs)}` : ''}. Chọn lại video sau.`;
+    if (code.startsWith('keychain_')) return 'Không mở được keychain.';
+    if (code === 'telegram_network') return 'Không kết nối được Telegram. Kiểm tra mạng rồi chọn lại video.';
+    return MESSAGES[code] || 'Chưa mở được video. Thử lại sau.';
+  };
+
   const clock = (secs) => {
     const s = Math.max(0, Math.round(secs || 0));
     const h = Math.floor(s / 3600);
@@ -205,6 +213,7 @@ const TelegramView = (() => {
       chats: [], chatId: null, topics: null, topicId: null, videos: [], next: null, urlNext: null, loaded: false,
       hasUnresolvedLinks: false, linkError: null, focusVideoKey: null,
       tab: 'videos', messages: [], msgNext: null, msgLoaded: false, msgTotal: 0, msgBusy: false,
+      parts: [], marks: new Set(), part: null, keptScroll: null,
       busy: false, listError: null, logout: false,
       moreChats: false, seen: 0, pick: null, olderBusy: false, olderError: null,
       topicQ: '', topicCur: 0, filter: 'all', status: {}, hasLinked: {}, scan: null, scanned: false,
@@ -216,6 +225,8 @@ const TelegramView = (() => {
     let chatGen = 0; // bumps when the chat list is replaced
     let scanGen = 0; // bumps to stop a scan; its late answers are dropped
     let thumbGen = 0;
+    // Parts opened this run, by "chat:message". Memory only, never written out.
+    const opened = new Map();
     let thumbCache = createThumbCache();
     let thumbQueue = [];
     let thumbRunning = false;
@@ -236,7 +247,8 @@ const TelegramView = (() => {
       scanGen += 1;
       chatGen += 1;
       clearThumbs();
-      Object.assign(st, { view: 'phone', connected: false, error: code, logout: false, scan: null, pick: null, olderBusy: false });
+      opened.clear();
+      Object.assign(st, { part: null, view: 'phone', connected: false, error: code, logout: false, scan: null, pick: null, olderBusy: false });
     };
 
     const stopCountdown = () => {
@@ -328,7 +340,8 @@ const TelegramView = (() => {
       st.view = 'list';
       chatGen += 1;
       stopScan();
-      Object.assign(st, { pick: null, olderBusy: false, olderError: null });
+      opened.clear();
+      Object.assign(st, { part: null, pick: null, olderBusy: false, olderError: null });
       const [ok, page, code] = await call('telegram_chats');
       if (!ok) return fail(code, () => busy(loadChats));
       addChats(page, false);
@@ -345,6 +358,7 @@ const TelegramView = (() => {
         topicId: null, videos: [], next: null, urlNext: null, loaded: false,
         hasUnresolvedLinks: false, linkError: null, focusVideoKey: null,
         tab: 'videos', messages: [], msgNext: null, msgLoaded: false, msgTotal: 0, msgBusy: false,
+        parts: [], marks: new Set(), part: null, keptScroll: null,
       });
     };
 
@@ -410,6 +424,8 @@ const TelegramView = (() => {
         if (chatId !== st.chatId || topicId !== st.topicId) return;
         const keep = more || round ? st.videos : [];
         st.videos = mergeVideoLists(keep, batch.videos || [], chatId);
+        addParts(batch.parts || []);
+        addMarks(batch.marks || []);
         st.next = batch.nextOffset ?? null;
         st.urlNext = batch.urlNextOffset ?? null;
         // Never erase an earlier page's unresolved state just because a later page succeeded.
@@ -417,7 +433,8 @@ const TelegramView = (() => {
         st.linkError = batch.linkError || null;
         st.loaded = true;
         if (st.videos.some((v) => v.sourceType === 'linked')) st.hasLinked[topicId] = true;
-        if (st.videos.length) st.status[topicId] = 'has';
+        if (st.videos.length || st.parts.some((p) => groupVideos(p.key).length)) st.status[topicId] = 'has';
+        else if (st.parts.length) st.status[topicId] = 'link_unknown';
         else if (
           st.next == null
           && st.urlNext == null
@@ -443,8 +460,6 @@ const TelegramView = (() => {
       const { chatId, topicId } = st;
       if (st.msgBusy) return;
       const offsetId = more ? st.msgNext : null;
-      const pane = container.querySelector?.('[data-videos]');
-      const prevBottom = more && pane ? pane.scrollHeight - pane.scrollTop : null;
       st.msgBusy = true;
       render();
       const [ok, batch, code] = await call('telegram_messages', { chatId, topMsgId: topicId || null, offsetId });
@@ -457,6 +472,8 @@ const TelegramView = (() => {
       // Merge any resolved linked videos from chat directly into st.videos.
       const linkedFromChat = [];
       incoming.forEach((m) => {
+        addMarks((m.links || []).map((l) => l.target).filter(Boolean));
+        addParts((m.links || []).filter((l) => l.part).map((l) => ({ ...l.part, url: l.url, label: l.label, start: l.start, originId: m.messageId })));
         (m.links || []).forEach((l) => {
           if (l.status === 'ok' && l.videos?.length) linkedFromChat.push(...l.videos);
           else if (l.status === 'unchecked') st.hasUnresolvedLinks = true;
@@ -468,6 +485,11 @@ const TelegramView = (() => {
         st.hasLinked[topicId] = true;
         saveStatus();
       }
+      // Measured now, not when asked: the reader may have scrolled or opened a part since.
+      const pane = more && !st.part && st.tab === 'messages' ? container.querySelector?.('[data-videos]') : null;
+      const prevBottom = pane ? pane.scrollHeight - pane.scrollTop : null;
+      // Older messages go on top, so a part's way back is counted from the bottom.
+      if (more && st.part?.from.tab === 'messages') st.part.from.prepended = true;
       st.messages = more ? incoming.reverse().concat(keep) : incoming.reverse();
       st.msgNext = batch.nextOffset;
       st.msgTotal = batch.total || st.messages.length;
@@ -476,6 +498,84 @@ const TelegramView = (() => {
       if (prevBottom != null) {
         const nextPane = container.querySelector?.('[data-videos]');
         if (nextPane) nextPane.scrollTop = Math.max(0, nextPane.scrollHeight - prevBottom);
+      }
+    };
+
+    // --- parts: a link to a text message, and the videos under it --------------
+
+    const partKey = (p) => `${p.chatId}:${p.messageId}`;
+    /** The first mention wins; the list reads in the order of the messages. */
+    const addParts = (found) => {
+      const known = new Set(st.parts.map((p) => p.key));
+      found.forEach((p) => {
+        const key = partKey(p);
+        if (known.has(key)) return;
+        known.add(key);
+        st.parts.push({ ...p, key, label: p.label || p.title });
+      });
+      st.parts.sort((a, b) => a.originId - b.originId || a.start - b.start);
+    };
+    /** Where each listed link points, kept before any video is deduplicated. */
+    const addMarks = (found) => found.forEach((t) => st.marks.add(`${t.chatId}:${t.messageId}`));
+    /** What a part owns: its first segment, never what was read past the stop. */
+    const groupVideos = (key) => opened.get(key)?.segments[0]?.videos || [];
+    /** Opened groups and the rest of the topic, no video twice. */
+    const tabVideos = () => {
+      const seen = new Set();
+      const fresh = (v) => !seen.has(thumbKey(v, st.chatId)) && seen.add(thumbKey(v, st.chatId));
+      const groups = new Map(st.parts.map((p) => [p.key, groupVideos(p.key).filter(fresh)]));
+      const rest = st.videos.filter(fresh);
+      return { groups, rest, count: seen.size };
+    };
+
+    const loadPart = async (entry) => {
+      if (entry.busy) return;
+      if (st.wait) {
+        entry.wait = true;
+        retry = () => (st.part?.key === entry.key ? loadPart(entry) : undefined);
+        render();
+        return;
+      }
+      Object.assign(entry, { busy: true, wait: false, error: null });
+      render();
+      const last = entry.segments[entry.segments.length - 1];
+      // Targets of the other links in the same list are where a part ends.
+      const stops = [...new Set([...st.marks, ...st.parts.map((p) => p.key)])]
+        .map((key) => key.split(':').map(Number))
+        .filter(([chat, id]) => chat === entry.chatId && id !== entry.anchorId)
+        .map(([, id]) => id);
+      const args = { chatId: entry.chatId, messageId: entry.anchorId, after: last?.next?.after ?? null, hadVideo: last?.next?.hadVideo ?? false, skip: last?.next?.skip ?? null, stops };
+      try {
+        const page = await invoke('telegram_part', args);
+        if (opened.get(entry.key) !== entry) return; // reloaded or signed out meanwhile
+        entry.busy = false;
+        if (last && !entry.segments.includes(last)) return render(); // collapsed meanwhile
+        entry.anchor = page.anchor;
+        const have = new Set(entry.segments.flatMap((s) => s.videos).map((v) => v.messageId));
+        const videos = page.videos.filter((v) => !have.has(v.messageId)).map((v) => ({ ...v, sourceUrl: entry.url }));
+        const end = { reason: page.reason, stop: page.stop, next: page.next };
+        // After the read limit it is still the same stretch; after a real stop it is not.
+        if (last?.reason === 'limit') Object.assign(last, end, { videos: last.videos.concat(videos) });
+        else entry.segments.push({ head: last ? { ...last.stop, reason: last.reason } : null, videos, ...end });
+        if (entry.listChat === st.chatId && entry.topicId === st.topicId && groupVideos(entry.key).length) {
+          st.status[entry.topicId] = 'has';
+          st.hasLinked[entry.topicId] = true;
+          saveStatus();
+        }
+        render();
+      } catch (e) {
+        if (opened.get(entry.key) !== entry) return;
+        entry.busy = false;
+        const code = String(e?.message || e);
+        if (code === 'telegram_session') signedOut(code);
+        else if (code.startsWith('keychain_')) Object.assign(st, { view: 'keychain', error: code });
+        else if (code === 'telegram_flood') {
+          entry.wait = true;
+          retry = () => (st.part?.key === entry.key ? loadPart(entry) : undefined);
+          await startCountdown();
+          return;
+        } else entry.error = code;
+        render();
       }
     };
 
@@ -589,7 +689,13 @@ const TelegramView = (() => {
     };
 
     const open = async () => {
-      if (st.view === 'list' && st.connected) return render();
+      if (st.view === 'list' && st.connected) {
+        render();
+        const pane = container.querySelector?.('[data-videos]');
+        if (pane && st.keptScroll != null) pane.scrollTop = st.keptScroll; // hidden panes forget it
+        st.keptScroll = null;
+        return undefined;
+      }
       st.view = 'loading';
       await busy(async () => {
         const [ok, status, code] = await call('telegram_status');
@@ -731,6 +837,7 @@ const TelegramView = (() => {
       tab: ({ id }) => {
         if (st.topicId == null || !['videos', 'messages'].includes(id)) return;
         st.tab = id;
+        st.part = null;
         if (id !== 'videos') st.focusVideoKey = null;
         render();
         if (id === 'messages' && !st.msgLoaded && !st.msgBusy) return loadMessages(false);
@@ -742,13 +849,45 @@ const TelegramView = (() => {
         render();
         if (target) find(`v${target}`)?.scrollIntoView?.({ block: 'center' });
       },
+      part: ({ id, target }) => {
+        const ref = st.parts.find((p) => p.key === id);
+        if (!ref) return undefined;
+        let entry = opened.get(id);
+        if (!entry) {
+          entry = { key: id, chatId: ref.chatId, anchorId: ref.messageId, segments: [] };
+          opened.set(id, entry);
+        }
+        Object.assign(entry, { label: ref.label, url: ref.url, listChat: st.chatId, topicId: st.topicId });
+        const pane = container.querySelector?.('[data-videos]');
+        st.part = { key: id, from: { tab: st.tab, scroll: pane?.scrollTop || 0, bottom: pane ? pane.scrollHeight - pane.scrollTop : 0, focus: target } };
+        render();
+        const now = container.querySelector?.('[data-videos]');
+        if (now) now.scrollTop = 0;
+        focus('partBack');
+        return entry.segments.length ? undefined : loadPart(entry);
+      },
+      closePart: () => {
+        if (!st.part) return;
+        const { from } = st.part;
+        Object.assign(st, { part: null, tab: from.tab, keptScroll: null });
+        render();
+        const pane = container.querySelector?.('[data-videos]');
+        if (pane) pane.scrollTop = from.prepended ? pane.scrollHeight - from.bottom : from.scroll;
+        find(from.focus)?.focus({ preventScroll: true });
+      },
+      partMore: () => (st.part && !st.wait ? loadPart(opened.get(st.part.key)) : undefined),
+      partCollapse: () => { opened.get(st.part?.key)?.segments.splice(1); render(); focus('partMore'); },
       more: () => ((st.next != null || st.urlNext != null) && !st.wait && !st.listError ? busy(() => loadVideos(true)) : undefined),
       retryLinks: () => (!st.wait && !st.busy ? busy(() => loadVideos(true)) : undefined),
       moreMsgs: () => (st.msgNext != null && !st.wait && !st.msgBusy ? loadMessages(true) : undefined),
-      play: async ({ id, chatId }) => {
+      // `inPlayer`: picked from the playlist, so a failure is returned for the player to show.
+      play: async ({ id, chatId, inPlayer }) => {
         const msgId = Number(id);
         const targetChat = chatId != null ? Number(chatId) : null;
-        let video = st.videos.find((v) => v.messageId === msgId && (targetChat == null || (v.sourceChatId ?? st.chatId) === targetChat));
+        const entry = st.part && opened.get(st.part.key);
+        const onScreen = entry?.segments.flatMap((s) => s.videos) || [];
+        const same = (v) => v.messageId === msgId && (targetChat == null || (v.sourceChatId ?? st.chatId) === targetChat);
+        let video = onScreen.find(same) || st.parts.flatMap((p) => groupVideos(p.key)).find(same) || st.videos.find((v) => v.messageId === msgId && (targetChat == null || (v.sourceChatId ?? st.chatId) === targetChat));
         if (!video) {
           for (const m of st.messages) {
             if (m.video?.messageId === msgId && (targetChat == null || (m.video.sourceChatId ?? st.chatId) === targetChat)) { video = m.video; break; }
@@ -756,15 +895,28 @@ const TelegramView = (() => {
             if (lv) { video = lv; break; }
           }
         }
-        if (!video || st.busy) return;
+        if (inPlayer && !st.connected) return pickMessage('telegram_session');
+        if (!video || st.busy) return inPlayer ? 'Chưa mở được video. Quay lại danh sách rồi thử lại.' : undefined;
         const openChatId = video.sourceChatId ?? st.chatId;
         const clickedAt = timers.performance.now();
+        const shown = container.querySelector?.('[data-videos]');
+        const at = shown?.clientHeight ? shown.scrollTop : null;
+        let failed;
         await busy(async () => {
           const [ok, stream, code] = await call('telegram_open', { chatId: openChatId, messageId: video.messageId });
+          if (!ok && inPlayer) {
+            if (code === 'stale') return;
+            // No retry here: it would pull the reader back after they left the player.
+            const wait = code === 'telegram_flood' ? await invoke('telegram_wait').catch(() => null) : null;
+            failed = pickMessage(code, wait?.waitSecs);
+            return;
+          }
           if (!ok) return fail(code, () => actions.play({ id, chatId: openChatId }));
+          if (at != null) st.keptScroll = at;
           const row = describe(st.videos, st.next == null).find((r) => r.video.messageId === video.messageId && (r.video.sourceChatId ?? st.chatId) === openChatId);
           openPlayer({
             ...stream,
+            playlist: onScreen.includes(video) ? onScreen.map((v) => ({ messageId: v.messageId, chatId: v.sourceChatId, title: (v.caption || v.fileName || `Video ${v.messageId}`).split('\n')[0] })) : null,
             chatId: openChatId,
             playback: watched.get(watchedKey({ chatId: openChatId, messageId: video.messageId })) || null,
             title: (row?.title || video.caption || video.fileName || `Video ${video.messageId}`).split('\n')[0],
@@ -779,12 +931,15 @@ const TelegramView = (() => {
             topicName: st.topics?.find((t) => t.id === st.topicId)?.title || 'Tất cả',
           });
         });
+        return failed;
       },
       askLogout: () => { st.logout = true; render(); container.querySelector?.('[data-act="cancelLogout"]')?.focus(); },
       cancelLogout: () => { st.logout = false; render(); },
       logout: ({ forgetKeys }) => busy(async () => {
         stopScan();
         watched.clear();
+        opened.clear();
+        st.part = null;
         const [ok, revoked, code] = await call('telegram_logout', { forgetKeys: Boolean(forgetKeys) });
         forget(); // after the call, so a late answer cannot write it back
         st.logout = false;
@@ -805,7 +960,7 @@ const TelegramView = (() => {
 
     const off = () => (st.busy || st.wait ? ' disabled' : '');
     const errorBox = () => (st.error ? `<div class="tg-error" role="alert"><div>${esc(message(st.error))}</div></div>` : '');
-    const waitBox = (note) => (st.wait ? `<div class="tg-wait" role="status"><div><div class="tg-wait-title">Telegram yêu cầu chờ trước khi thử lại</div><div>${note}</div></div><div class="tg-countdown" data-countdown>${clock(st.wait)}</div></div>` : '');
+    const waitBox = (note, title = 'Telegram yêu cầu chờ trước khi thử lại') => (st.wait ? `<div class="tg-wait" role="status"><div><div class="tg-wait-title">${title}</div><div>${note}</div></div><div class="tg-countdown" data-countdown>${clock(st.wait)}</div></div>` : '');
     const done = (text) => `<div class="tg-done-row">${CHECK}<span>${text}</span></div>`;
 
     const loginForm = () => {
@@ -957,7 +1112,7 @@ const TelegramView = (() => {
       return `<span class="tg-thumb ph"><span>Không có ảnh</span></span>`;
     };
 
-    const videoRow = ({ video: v, title, file, album, part }) => {
+    const videoRow = ({ video: v, title, file, album, part, tag, compact }) => {
       const cid = v.sourceChatId ?? st.chatId;
       const isLinked = v.sourceType === 'linked';
       const vKey = `${cid}-${v.messageId}`;
@@ -965,10 +1120,10 @@ const TelegramView = (() => {
       const srcLabel = isLinked
         ? `Qua link trong chủ đề${album && part ? ` · Album ${part}` : ''}`
         : `Đăng trực tiếp trong chủ đề${album && part ? ` · Album ${part}` : ''}`;
-      return `<button class="tg-vid${isTarget}" type="button" data-act="play" data-id="${esc(v.messageId)}" data-chat-id="${esc(cid)}" data-focus="v${esc(vKey)}">
+      return `<button class="tg-vid${compact ? ' tg-vid-part' : ''}${isTarget}" type="button" data-act="play" data-id="${esc(v.messageId)}" data-chat-id="${esc(cid)}" data-focus="v${esc(vKey)}"${compact && v.fileName ? ` title="${esc(v.fileName)}"` : ''}>
         ${thumbHtml(v)}
         <span><span class="tg-title" title="${esc(title)}">${esc(title)}</span>${file ? `<span class="tg-file">${esc(file)}</span>` : ''}
-        <span class="tg-vid-meta">${size(v.size)} <i>·</i> ${esc(v.kind)} <i>·</i> ${dayTime(v.date)} <i>·</i> <span class="tg-src${isLinked ? '' : ' direct'}">${esc(srcLabel)}</span>${mayNotPlay(v.kind) ? '<span class="tg-warn-badge">Có thể không phát được</span>' : ''}</span></span>
+        <span class="tg-vid-meta">${size(v.size)} <i>·</i> ${esc(v.kind)} <i>·</i> ${compact ? (v.date ? time(v.date) : '—') : dayTime(v.date)} <i>·</i> <span class="tg-src${tag ? ` ${tag[1] || ''}` : isLinked ? '' : ' direct'}">${esc(tag ? tag[0] : srcLabel)}</span>${mayNotPlay(v.kind) ? '<span class="tg-warn-badge">Có thể không phát được</span>' : ''}</span></span>
         <span class="tg-vid-dur">${v.duration != null ? clock(v.duration) : '—'}</span></button>`;
     };
 
@@ -986,7 +1141,19 @@ const TelegramView = (() => {
         if (d !== lastDay) { lastDay = d; parts.push(`<div class="tg-day">${esc(d)}</div>`); }
         if (m.service) { parts.push(`<div class="tg-day tg-service">${esc(m.text)} · ${esc(time(m.date))}</div>`); return; }
         const who = m.sender || 'Thành viên';
-        const linkCards = (m.links || []).map((l) => {
+        const text = m.text || '';
+        const inline = (m.links || []).filter((l) => l.part).sort((a, b) => a.start - b.start);
+        const prose = (s) => { const t = s.replace(/^\s*\n|\n\s*$/g, ''); return t.trim() ? `<span class="tg-text">${esc(t)}</span>` : ''; };
+        let at = 0;
+        const body = inline.map((l) => {
+          const key = partKey(l.part);
+          const n = groupVideos(key).length;
+          const focusKey = `pm${m.messageId}-${key}`;
+          const before = prose(text.slice(at, l.start));
+          at = l.end;
+          return `${before}<button class="tg-link tg-part-link${n ? ' is-opened' : ''}" type="button" data-act="part" data-id="${esc(key)}" data-target="${esc(focusKey)}" data-focus="${esc(focusKey)}" title="${esc(l.url)}"><span class="tg-link-ico" aria-hidden="true">▶</span><span class="tg-link-label">${esc(l.label || l.part.title)}</span><span class="tg-link-cta">${n ? `${n} video` : 'Xem video'}</span></button>`;
+        }).join('') + prose(text.slice(at));
+        const linkCards = (m.links || []).filter((l) => !l.part).map((l) => {
           if (l.status === 'ok' && l.videos?.length) {
             const first = l.videos[0];
             const targetKey = `${first.sourceChatId ?? st.chatId}-${first.messageId}`;
@@ -999,18 +1166,85 @@ const TelegramView = (() => {
           ${thumbHtml(m.video)}<span class="tg-msg-vid-info"><strong>${esc(m.video.fileName || `Video ${m.video.messageId}`)}</strong><span>${size(m.video.size)} · ${esc(m.video.kind)} · Bấm để phát</span></span></button>` : '';
         parts.push(`<div class="tg-msg"><span class="tg-ava">${esc((who[0] || '?').toUpperCase())}</span><span>
           <span class="tg-line"><span class="tg-who">${esc(who)}</span><span class="tg-when">${esc(dayTime(m.date))}</span></span>
-          ${m.text ? `<span class="tg-text">${esc(m.text)}</span>` : ''}${linkCards}${vidCard}</span></div>`);
+          ${body}${linkCards}${vidCard}</span></div>`);
       });
       parts.push('<div class="tg-ro-bar"><span>Chế độ chỉ đọc — app không gửi tin, không thả biểu cảm và không đánh dấu đã đọc.</span><span>Giữ nguyên vị trí đọc</span></div>');
       return parts.join('');
     };
 
+    const partRow = (p) => {
+      const n = opened.get(p.key)?.segments.length ? groupVideos(p.key).length : null;
+      return `<button class="tg-part-row" type="button" data-act="part" data-id="${esc(p.key)}" data-target="pv${esc(p.key)}" data-focus="pv${esc(p.key)}" title="${esc(p.url)}"><span class="tg-link-ico" aria-hidden="true">▶</span><span class="tg-link-label">${esc(p.label)}</span><span class="tg-part-sub">${n === 0 ? 'Đã mở · Không thấy video' : 'Chưa mở · Bấm để đọc từ tin gốc'}</span><span class="tg-link-cta">Xem video</span></button>`;
+    };
+
+    const partsHtml = ({ groups }) => {
+      const any = [...groups.values()].some((v) => v.length);
+      const head = st.parts.length && !any ? `<div class="tg-sec tg-sec-row"><span>Các phần trong chủ đề · ${st.parts.length} phần</span><span class="tg-sec-note">Chỉ đọc khi bấm</span></div>` : '';
+      return head + st.parts.map((p) => {
+        const videos = groups.get(p.key);
+        if (!videos.length) return groupVideos(p.key).length ? '' : partRow(p);
+        return `<button class="tg-sec tg-sec-row" type="button" data-act="part" data-id="${esc(p.key)}" data-target="pv${esc(p.key)}" data-focus="pv${esc(p.key)}"><span>${esc(p.label)} · ${videos.length} video</span><span class="tg-sec-note">Gom theo vị trí ›</span></button>${videos.map((v) => videoRow(plainRow(v, [`Qua link ${p.label}`]))).join('')}`;
+      }).join('');
+    };
+
+    /** Inside a part the captions stay as posted, oldest first. */
+    const plainRow = (v, tag) => ({ video: v, title: v.caption || v.fileName || `Video ${v.messageId}`, tag, compact: true });
+
+    const stopCard = (entry, seg) => {
+      const at = seg.stop ? ` lúc ${time(seg.stop.date)}` : '';
+      const [title, note] = {
+        text: [`Dừng trước tin chữ${at}`, `“${seg.stop?.text.split('\n')[0]}”`],
+        link: [`Dừng trước tin của phần khác${at}`, `“${seg.stop?.text.split('\n')[0]}”`],
+        end: ['Đã hết tin trong chủ đề', 'Không còn tin nào đăng sau đó.'],
+        limit: ['Đã đọc 100 tin nhưng chưa gặp điểm dừng', 'Có thể còn video bên dưới. Bấm Xem tiếp để đọc thêm tối đa 100 tin.'],
+      }[seg.reason];
+      const more = seg.next ? `<button class="btn-secondary btn-xs" type="button" data-act="partMore" data-focus="partMore"${entry.busy || st.wait ? ' disabled' : ''}>${entry.busy ? 'Đang tải…' : 'Xem tiếp'}</button>` : '';
+      return `<div class="tg-stop-card"><div class="tg-stop-info"><span class="tg-stop-label">${title}</span><span class="tg-stop-quote">${esc(note)}</span></div>${more}</div>`;
+    };
+
+    const partHtml = () => {
+      const entry = opened.get(st.part.key);
+      const [first, ...extra] = entry.segments;
+      const label = esc(entry.label);
+      const extraCount = extra.reduce((n, s) => n + s.videos.length, 0);
+      const count = !first ? (st.wait ? 'Đang tạm dừng' : entry.busy ? 'Đang tải…' : '') : extra.length ? `${first.videos.length} video ${label} + ${extraCount} video tiếp`
+        : first.reason === 'limit' ? `${first.videos.length} video · Đã đạt giới hạn 100 tin` : first.videos.length ? `${first.videos.length} video · Cũ → mới` : '0 video';
+      let out = `<div class="tg-anchor-bar"><button class="btn-ghost btn-xs" type="button" data-act="closePart" data-focus="partBack">← Quay lại vị trí cũ</button><span class="tg-anchor-name">${label}</span><span class="tg-anchor-pill">Gom theo vị trí</span><span class="grow"></span><span class="tg-anchor-count">${count}</span></div>`;
+      const retryBtn = '<button class="btn-secondary btn-xs" type="button" data-act="partMore">Thử lại</button>';
+      const problem = st.wait ? waitBox('Tạm dừng đọc tin để tránh giới hạn. App sẽ tự thử lại khi hết giờ.', 'Telegram yêu cầu chờ')
+        : entry.error === 'telegram_file_gone' ? `<div class="tg-error" role="alert"><div><strong>Tin gốc đã bị xóa hoặc không còn truy cập được</strong>Telegram không trả về tin nhắn gốc của link đã chọn.</div><span class="grow"></span><button class="btn-secondary btn-xs" type="button" data-act="closePart">Quay lại</button></div>`
+          : entry.error ? `<div class="tg-error" role="alert"><div>${esc(message(entry.error))}</div><span class="grow"></span>${retryBtn}</div>` : '';
+      if (!first) {
+        if (problem) return out + problem;
+        if (!entry.busy) return `${out}<div class="tg-error" role="alert"><div>Chưa đọc được phần này.</div><span class="grow"></span>${retryBtn}</div>`;
+        return `${out}<div class="tg-part-loading" role="status"><span>Đang đọc tin gốc và gom video bên dưới…</span><span>Chỉ đọc khi bấm</span></div>${'<div class="tg-skeleton"></div>'.repeat(3)}`;
+      }
+      const a = entry.anchor;
+      out += `<div class="tg-origin"><div class="tg-line"><span class="tg-origin-tag">Tin gốc${a.sender ? ` · ${esc(a.sender)}` : ''}</span><span class="tg-when">${esc(time(a.date))}</span></div><div class="tg-origin-text">${esc(a.text)}</div></div>`;
+      if (!extra.length && !first.videos.length) {
+        const why = { link: 'App dừng trước tin mà link khác trỏ tới, chưa thấy video nào.', end: 'Đã đọc hết tin đăng sau tin gốc trong chủ đề.', limit: 'Đã đọc 100 tin sau tin gốc, chưa thấy video nào.', text: 'App dừng trước tin chữ kế tiếp.' }[first.reason];
+        const more = first.next ? `<button class="btn-secondary btn-xs" type="button" data-act="partMore" data-focus="partMore"${entry.busy || st.wait ? ' disabled' : ''}>${entry.busy ? 'Đang tải…' : 'Xem tiếp'}</button>` : '';
+        return `${out}${problem}${empty('Không có video bên dưới tin gốc', why, `<div class="tg-part-actions">${more}<button class="btn-ghost btn-xs" type="button" data-act="closePart">Quay lại vị trí cũ</button></div>`)}`;
+      }
+      out += first.videos.map((v) => videoRow(plainRow(v, [`Link ${entry.label}`]))).join('');
+      extra.forEach((s) => {
+        const heading = s.head.reason === 'link' ? 'Tin của phần khác' : 'Tin chữ kế tiếp';
+        out += `<div class="tg-next-head"><div class="tg-line"><span>${heading} · ${esc(time(s.head.date))}</span><span>Ngoài nhóm ${label}</span></div><div class="tg-origin-text">${esc(s.head.text)}</div></div>`;
+        out += s.videos.map((v) => videoRow(plainRow(v, ['Đọc tiếp sau điểm dừng', 'after']))).join('');
+      });
+      const tail = entry.segments[entry.segments.length - 1];
+      out += problem;
+      if (!extra.length || tail.next) out += stopCard(entry, tail);
+      if (extra.length) out += `<div class="tg-stop-card"><div class="tg-stop-info"><span class="tg-stop-label">Video đọc thêm không gộp vào nhóm ${label} ở tab Video</span><span class="tg-stop-quote">Bạn có thể thu gọn lại về đúng ${first.videos.length} video của phần ${label}.</span></div><button class="btn-secondary btn-xs" type="button" data-act="partCollapse" data-focus="partCollapse">Thu gọn</button></div>`;
+      return out;
+    };
+
     const videosHtml = () => {
-      if (st.listError && !st.videos.length) return empty('Chưa tải được danh sách video', 'Bấm Thử lại ở trên.');
+      if (st.listError && !st.videos.length && !st.parts.length) return empty('Chưa tải được danh sách video', 'Bấm Thử lại ở trên.');
       if (st.topicId == null) return st.topics ? idleHtml() : '';
       const hasMore = st.next != null || st.urlNext != null;
       const unsure = hasMore || st.hasUnresolvedLinks || Boolean(st.linkError) || statusOf({ id: st.topicId }) === 'link_unknown';
-      if (!st.videos.length) {
+      if (!st.videos.length && !st.parts.length) {
         if (st.busy) return skeletons;
         if (st.wait) return empty('Chưa tải được danh sách video', 'Danh sách sẽ tự tải khi hết giờ chờ.');
         if (!st.loaded) return empty('Chưa tải được danh sách video', 'Chọn lại chủ đề để tải.');
@@ -1023,10 +1257,12 @@ const TelegramView = (() => {
           return empty('Chưa kiểm tra hết link trong chủ đề này', 'Có link chưa kiểm tra được hoặc gặp lỗi tạm thời; thử tải lại sau.');
         }
       }
-      const rows = describe(st.videos, !hasMore);
+      const tabbed = tabVideos();
+      const rows = describe(tabbed.rest, !hasMore);
       const loaded = !hasMore ? '' : ' đã tải';
       let body;
-      if (!rows.length) body = empty('Chưa thấy video trong phần đã tải', 'Còn tin cũ hơn hoặc link chưa kiểm tra tới.');
+      if (!rows.length && st.parts.length) body = '';
+      else if (!rows.length) body = empty('Chưa thấy video trong phần đã tải', 'Còn tin cũ hơn hoặc link chưa kiểm tra tới.');
       else if (!rows.some((r) => r.season)) body = rows.map(videoRow).join('');
       else {
         body = [...new Set(rows.map((r) => r.season))].sort((a, b) => b - a).map((season) => {
@@ -1039,7 +1275,7 @@ const TelegramView = (() => {
         : hasMore
           ? `<button class="btn-ghost btn-xs tg-more" type="button" data-act="more"${off()}>${st.busy ? 'Đang tải…' : 'Cuộn xuống hoặc bấm để tải tiếp'}</button>`
           : '';
-      return body + foot;
+      return partsHtml(tabbed) + body + foot;
     };
 
     const groupList = () => {
@@ -1064,13 +1300,14 @@ const TelegramView = (() => {
       const offline = st.listError?.code === 'telegram_network';
       const topicName = st.topicId ? st.topics?.find((t) => t.id === st.topicId)?.title : null;
       const tabsHtml = st.topicId != null ? `<div class="tg-tabs" role="tablist">
-        <button class="tg-tab${st.tab === 'videos' ? ' on' : ''}" role="tab" aria-selected="${st.tab === 'videos'}" type="button" data-act="tab" data-id="videos">Video ${st.videos.length}</button>
+        <button class="tg-tab${st.tab === 'videos' ? ' on' : ''}" role="tab" aria-selected="${st.tab === 'videos'}" type="button" data-act="tab" data-id="videos">Video ${tabVideos().count}</button>
         <button class="tg-tab${st.tab === 'messages' ? ' on' : ''}" role="tab" aria-selected="${st.tab === 'messages'}" type="button" data-act="tab" data-id="messages">Tin nhắn${st.msgTotal ? ` ${st.msgTotal.toLocaleString('vi-VN')}` : ''}</button>
       </div>` : '';
       const count = st.tab === 'messages'
         ? (st.messages.length ? `<span class="nav-count">${st.messages.length} tin</span>` : '')
-        : (st.videos.length ? `<span class="nav-count">${st.videos.length}${st.next == null ? '' : ' đã tải'}</span>` : '');
-      const rightBody = st.tab === 'messages' ? messagesHtml() : videosHtml();
+        : tabVideos().count ? `<span class="nav-count">${tabVideos().count}${st.next != null ? ' đã tải' : st.parts.length ? ' video' : ''}</span>`
+          : st.parts.length ? `<span class="nav-count">${st.parts.length} phần</span>` : '';
+      const rightBody = st.part ? partHtml() : st.tab === 'messages' ? messagesHtml() : videosHtml();
       return `<div class="tg-list-bar">
           ${pickerHtml()}
           <span class="tg-badge${offline ? ' is-off' : ''}">${offline ? 'Mất kết nối' : `${CHECK}Đã đăng nhập`}</span>
@@ -1078,7 +1315,7 @@ const TelegramView = (() => {
           <button class="btn-ghost btn-xs" type="button" data-act="reload"${off()}>Tải lại</button>
           <button class="btn-danger-ghost" type="button" data-act="askLogout">Đăng xuất</button>
         </div>
-        ${waitBox('Tạm dừng mọi yêu cầu tới Telegram. Danh sách sẽ tự tải tiếp khi hết giờ.')}
+        ${st.part ? '' : waitBox('Tạm dừng mọi yêu cầu tới Telegram. Danh sách sẽ tự tải tiếp khi hết giờ.')}
         ${st.listError ? `<div class="tg-error" role="alert"><div>${esc(message(st.listError.code))}</div><span class="grow"></span><button class="btn-secondary btn-xs" type="button" data-act="retry">Thử lại</button></div>` : ''}
         <div class="tg-list-split">
           <div class="tg-pane"><div class="tg-pane-head"><div class="tg-pane-title">Chủ đề</div>${st.topics ? `<span class="nav-count">${st.topics.length || 1}</span>` : ''}</div>${topicTools()}<div class="tg-pane-body" data-topics>${topicsHtml()}</div></div>
@@ -1252,10 +1489,11 @@ const TelegramView = (() => {
       const box = e.target.dataset?.search;
       if (box) return searchKey(box, e);
       if (e.key === 'Escape' && st.pick) actions.closePick();
+      else if (e.key === 'Escape' && st.part) actions.closePart();
     });
     container.addEventListener?.('scroll', (e) => {
       const el = e.target;
-      if (el.hasAttribute?.('data-videos') && st.tab === 'videos' && el.scrollHeight - el.scrollTop - el.clientHeight < 120) actions.more();
+      if (el.hasAttribute?.('data-videos') && st.tab === 'videos' && !st.part && el.scrollHeight - el.scrollTop - el.clientHeight < 120) actions.more();
     }, true);
 
     return {
@@ -1270,6 +1508,7 @@ const TelegramView = (() => {
         stopCountdown();
         clearThumbs();
         retry = null;
+        opened.clear();
         st = fresh();
         container.innerHTML = '';
       },
@@ -1326,7 +1565,7 @@ const TelegramView = (() => {
     else watched.set(watchedKey(source), { positionSec: position, durationSec: duration });
   }
 
-  function attachPlayer({ root, source, invoke, onBack, onRelogin, timers = globalThis }) {
+  function attachPlayer({ root, source, invoke, onBack, onRelogin, onPick, timers = globalThis }) {
     const video = root.querySelector('#tpVideo');
     const stage = root.querySelector('#tpStage');
     const rail = root.querySelector('.tp-rail');
@@ -1335,6 +1574,7 @@ const TelegramView = (() => {
     let ticker = null;
     let dead = false;
     let position = 0;
+    let pickError = '';
 
     const overlay = timers.document.createElement('div');
     overlay.className = 'tg-stage-overlay hidden';
@@ -1350,9 +1590,12 @@ const TelegramView = (() => {
       const urlRow = source.sourceUrl ? kv('Link gốc', esc(source.sourceUrl)) : '';
       const open = rail.querySelector?.('details')?.open ? ' open' : '';
       const scroll = rail.querySelector?.('.tg-rail-body')?.scrollTop || 0;
+      const list = source.playlist?.length > 1
+        ? `<div class="tg-card tg-playlist"><div class="tg-sec">Danh sách phát · ${source.playlist.length} video</div>${source.playlist.map((v, i) => `<button class="tg-opt${v.messageId === source.messageId ? ' cur' : ''}" type="button" data-tg-pick="${i}"${v.messageId === source.messageId ? ' aria-current="true"' : ''}><span>${i + 1}. ${esc(v.title)}</span></button>`).join('')}</div>`
+        : '';
       rail.innerHTML = `<div class="tp-rail-head"><div class="tp-rail-title-row"><div class="tp-rail-title">Nguồn Telegram</div><button id="tpRailCollapseBtn" class="btn-ghost btn-xs" type="button" aria-label="Đóng bảng bên">Đóng ×</button></div></div>
         <div class="tg-rail-body">
-          <div class="tg-side-note tg-card">${kv('Nhóm', esc(source.chatName))}${kv('Chủ đề', esc(source.topicName))}${srcRow}${urlRow}${source.season ? kv('Mùa', Number(source.season)) : ''}${source.fileName ? kv('Tên tệp', esc(source.fileName)) : ''}${kv('Dung lượng', size(source.size))}${kv('Đăng ngày', dayTime(source.date))}${kv('Loại file', esc(source.kind) + (mayNotPlay(source.kind) ? ' · có thể không phát được' : ''))}</div>
+          ${pickError ? `<div class="tg-error" role="alert"><div>${esc(pickError)}</div></div>` : ''}${list}<div class="tg-side-note tg-card">${kv('Nhóm', esc(source.chatName))}${kv('Chủ đề', esc(source.topicName))}${srcRow}${urlRow}${source.season ? kv('Mùa', Number(source.season)) : ''}${source.fileName ? kv('Tên tệp', esc(source.fileName)) : ''}${kv('Dung lượng', size(source.size))}${kv('Đăng ngày', dayTime(source.date))}${kv('Loại file', esc(source.kind) + (mayNotPlay(source.kind) ? ' · có thể không phát được' : ''))}</div>
           ${source.caption ? `<div class="tg-caption tg-card">${esc(source.caption)}</div>` : ''}
           <div class="tg-note tg-card">Phát trực tiếp, không lưu phim xuống máy. Rời trang phát sẽ dừng phát.</div>
           <details class="tg-card"${open}><summary>Thông số phát</summary><div class="tg-side-note">${kv('Bắt đầu phát', secsText(m.startMs))}${kv('Tua gần nhất', secsText(m.seekMs))}${kv('Số lần dừng để tải', m.startMs == null ? '—' : m.stalls)}
@@ -1361,6 +1604,15 @@ const TelegramView = (() => {
         </div>`;
       const body = rail.querySelector?.('.tg-rail-body');
       if (body) body.scrollTop = scroll;
+      rail.querySelectorAll?.('[data-tg-pick]').forEach((b) => b.addEventListener('click', async () => {
+        pickError = '';
+        paintRail();
+        const failed = await onPick?.(source.playlist[Number(b.dataset.tgPick)]);
+        if (dead || !failed) return;
+        pickError = failed;
+        paintRail();
+        rail.querySelector('[role="alert"]')?.scrollIntoView?.({ block: 'nearest' }); // a long list may be scrolled past it
+      }));
       rail.querySelector('[data-tg-copy]')?.addEventListener('click', () => {
         timers.navigator.clipboard?.writeText(`${source.fileName || source.title}\nBắt đầu phát: ${secsText(m.startMs)}\nTua gần nhất: ${secsText(m.seekMs)}\nSố lần dừng để tải: ${m.stalls}`);
       });

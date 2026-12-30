@@ -599,6 +599,17 @@ pub fn topic_of(header: Option<(bool, Option<i32>, Option<i32>)>) -> Option<i32>
     }
 }
 
+pub async fn part_topic<F: Future<Output = Result<bool, TgError>>>(
+    header: Option<(bool, Option<i32>, Option<i32>)>,
+    probe: impl FnOnce() -> F,
+) -> Result<Option<i32>, TgError> {
+    if probe().await? {
+        Ok(Some(topic_of(header).ok_or(TgError::Internal)?))
+    } else {
+        Ok(None)
+    }
+}
+
 // --- what counts as a video ---------------------------------------------------
 
 /// The container label, or `None` when this is not a video. Telegram does not
@@ -751,18 +762,8 @@ pub fn extract_tme_links(text: &str, entity_urls: &[&str]) -> Vec<ParsedTmeLink>
         }
     };
     for token in text.split_whitespace() {
-        let low = token.to_ascii_lowercase();
-        if let Some(pos) = low.find("t.me/").or_else(|| low.find("telegram.me/")) {
-            let candidate = if pos >= 8 && low[pos - 8..pos].eq("https://") {
-                &token[pos - 8..]
-            } else if pos >= 7 && low[pos - 7..pos].eq("http://") {
-                &token[pos - 7..]
-            } else {
-                &token[pos..]
-            };
-            if let Some(p) = parse_tme_url(candidate) {
-                push(p);
-            }
+        if let Some((_, p)) = token_link(token) {
+            push(p);
         }
     }
     for url in entity_urls {
@@ -771,6 +772,327 @@ pub fn extract_tme_links(text: &str, entity_urls: &[&str]) -> Vec<ParsedTmeLink>
         }
     }
     out
+}
+
+/// The `t.me` message link inside one word, with the byte where it starts.
+fn token_link(token: &str) -> Option<(usize, ParsedTmeLink)> {
+    let low = token.to_ascii_lowercase();
+    let pos = low.find("t.me/").or_else(|| low.find("telegram.me/"))?;
+    let start = if low[..pos].ends_with("https://") {
+        pos - 8
+    } else if low[..pos].ends_with("http://") {
+        pos - 7
+    } else {
+        pos
+    };
+    Some((start, parse_tme_url(&token[start..])?))
+}
+
+/// Where one link sits in a message, and the words that name it. `start` and
+/// `end` count UTF-16 units of the trimmed text, as Telegram and JS both do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkSpot {
+    pub url: String,
+    pub start: usize,
+    pub end: usize,
+    /// Empty when the line has no words for it.
+    pub label: String,
+}
+
+/// `hidden` is `(url, offset, length)` of each TextUrl entity, offsets into `raw`.
+pub fn link_spots(raw: &str, hidden: &[(&str, i32, i32)]) -> Vec<LinkSpot> {
+    let units = |s: &str| s.encode_utf16().count();
+    let clean = |s: &str| {
+        s.trim_matches(|c: char| c.is_whitespace() || ":-–—|=•·,;<>→▶►👉🔗⏩➡\u{fe0f}".contains(c)).to_string()
+    };
+    let text = raw.trim();
+    let lead = units(&raw[..raw.len() - raw.trim_start().len()]);
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut out: Vec<LinkSpot> = hidden
+        .iter()
+        .filter_map(|(url, offset, length)| {
+            let url = parse_tme_url(url)?.url;
+            let start = usize::try_from(*offset).ok()?.saturating_sub(lead).min(wide.len());
+            let end = (start + usize::try_from(*length).ok()?).min(wide.len());
+            let shown = String::from_utf16_lossy(&wide[start..end]);
+            // Visible text that is itself the address names nothing.
+            let label = if token_link(shown.trim()).is_some() { String::new() } else { clean(&shown) };
+            Some(LinkSpot { url, start, end, label })
+        })
+        .collect();
+    let mut line_start = 0;
+    for line in text.split('\n') {
+        let line_end = line_start + units(line);
+        let shared = out.iter().any(|s| s.start < line_end && s.end > line_start);
+        let found: Vec<(usize, usize, String)> = line
+            .split_whitespace()
+            .filter_map(|token| {
+                let at = token.as_ptr() as usize - line.as_ptr() as usize;
+                let (inner, link) = token_link(token)?;
+                Some((at + inner, at + token.len(), link.url))
+            })
+            .collect();
+        let mut from = 0;
+        for (i, (url_start, url_end, url)) in found.iter().enumerate() {
+            // Words before the link name it; the last link also takes what follows.
+            let (a, b) = if shared {
+                (*url_start, *url_end)
+            } else {
+                (from, if i + 1 == found.len() { line.len() } else { *url_end })
+            };
+            let label = if shared { String::new() } else {
+                clean(&format!("{} {}", clean(&line[a..*url_start]), clean(&line[*url_end..b])))
+            };
+            let (start, end) = (line_start + units(&line[..a]), line_start + units(&line[..b]));
+            from = b;
+            if !out.iter().any(|s| s.url == *url || (s.start < end && s.end > start)) {
+                out.push(LinkSpot { url: url.clone(), start, end, label });
+            }
+        }
+        line_start = line_end + 1;
+    }
+    out.sort_by_key(|s| s.start);
+    out
+}
+
+// --- the videos under a text message (a "part") -----------------------------
+
+/// Most messages read by one tap.
+pub const PART_LIMIT: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartKind {
+    Video,
+    /// Words only: no file, photo or sticker.
+    Text,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PartItem {
+    pub id: i32,
+    pub kind: PartKind,
+    pub album: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartStop {
+    /// The next heading, at this message.
+    Text(i32),
+    /// Another link of the list points at this message.
+    Link(i32),
+    End,
+    Limit,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PartCut {
+    pub videos: Vec<i32>,
+    pub stop: PartStop,
+    /// Where "read on" starts, after this id.
+    pub after: i32,
+    pub had_video: bool,
+}
+
+/// `items` oldest first, all newer than `after`, at most one read of
+/// `PART_LIMIT`; `full` says that read came back full. `skip` is the stop the
+/// reader chose to go past.
+pub fn cut_part(items: &[PartItem], stops: &[i32], after: i32, had_video: bool, skip: Option<i32>, full: bool) -> PartCut {
+    let mut videos = Vec::new();
+    let previously_had_video = had_video;
+    let mut had_video = had_video;
+    for (i, item) in items.iter().enumerate() {
+        // An album is judged once, at its first message, so it is never split.
+        let inside = item.album.is_some() && i > 0 && items[i - 1].album == item.album;
+        if !inside {
+            let mut group = items[i..].iter().enumerate().take_while(|(n, o)| *n == 0 || (item.album.is_some() && o.album == item.album)).map(|(_, o)| o.id);
+            let linked = group.clone().any(|id| stops.contains(&id)) && !group.any(|id| Some(id) == skip);
+            let stop = if linked {
+                Some(PartStop::Link(item.id))
+            } else {
+                (item.kind == PartKind::Text && had_video).then_some(PartStop::Text(item.id))
+            };
+            if let Some(stop) = stop {
+                return PartCut { videos, stop, after: item.id - 1, had_video: false };
+            }
+        }
+        if item.kind == PartKind::Video {
+            videos.push(item.id);
+            had_video = true;
+        }
+    }
+    let mut after = items.last().map_or(after, |i| i.id);
+    if !full {
+        return PartCut { videos, stop: PartStop::End, after, had_video };
+    }
+    // The read may end inside an album: leave it whole for the next one.
+    if let Some(album) = items.last().and_then(|i| i.album) {
+        let first = items.iter().rposition(|i| i.album != Some(album)).map_or(0, |i| i + 1);
+        if first > 0 {
+            after = items[first].id - 1;
+            videos.retain(|id| *id <= after);
+            had_video = previously_had_video || !videos.is_empty();
+        }
+    }
+    PartCut { videos, stop: PartStop::Limit, after, had_video }
+}
+
+/// One read of what follows `from`, oldest first, only the anchor's topic
+/// (`None`: the chat has no topics). `head` is `(id, topic)`; `read` asks for at
+/// most `PART_LIMIT` messages. The flag says the read came back full.
+pub async fn read_after<M, F>(
+    from: i32,
+    topic: Option<i32>,
+    head: impl Fn(&M) -> Option<(i32, Option<i32>)>,
+    read: impl FnOnce(i32) -> F,
+) -> Result<(Vec<M>, bool, i32), TgError>
+where
+    F: Future<Output = Result<Vec<M>, TgError>>,
+{
+    let mut messages = read(from).await?;
+    let full = messages.len() >= PART_LIMIT;
+    let raw_after = messages.iter().filter_map(|m| head(m).map(|(id, _)| id)).max().unwrap_or(from).max(from);
+    messages.retain(|m| head(m).is_some_and(|(id, t)| id > from && (topic.is_none() || t == topic)));
+    messages.sort_by_key(|m| head(m).map(|(id, _)| id));
+    Ok((messages, full, raw_after))
+}
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+    use PartKind::{Other, Text, Video};
+
+    fn item(id: i32, kind: PartKind) -> PartItem {
+        PartItem { id, kind, album: None }
+    }
+    fn cut(items: &[PartItem], stops: &[i32]) -> PartCut {
+        cut_part(items, stops, 955, false, None, false)
+    }
+
+    #[test]
+    fn owners_case_four_videos_then_the_next_heading() {
+        let items: Vec<PartItem> = [(956, Video), (957, Video), (958, Video), (959, Video), (960, Text), (961, Video)]
+            .map(|(id, k)| item(id, k)).to_vec();
+        let c = cut(&items, &[]);
+        assert_eq!((c.videos, c.stop, c.after), (vec![956, 957, 958, 959], PartStop::Text(960), 959));
+        // Reading on goes past that heading.
+        let c = cut_part(&items[4..], &[], 959, false, Some(960), false);
+        assert_eq!((c.videos, c.stop), (vec![961], PartStop::End));
+    }
+
+    #[test]
+    fn stop_rules() {
+        let items = [item(1, Text), item(2, Other), item(3, Video), item(4, Other), item(5, Video)];
+        assert_eq!(cut(&items, &[]).videos, vec![3, 5], "leading text, photos and service messages do not stop");
+        let c = cut(&items, &[2]);
+        assert_eq!((c.videos, c.stop), (vec![], PartStop::Link(2)), "another link's target, even before any video");
+        let c = cut_part(&items[1..], &[2], 1, false, Some(2), false);
+        assert_eq!((c.videos, c.stop), (vec![3, 5], PartStop::End), "read on past it");
+        assert_eq!(cut(&[], &[]).stop, PartStop::End);
+    }
+
+    #[test]
+    fn a_direct_link_target_ends_the_part_before_it() {
+        // S1 is text at 951; S2 links straight to the video at 954.
+        let items = [item(952, Video), item(953, Video), item(954, Video), item(955, Video)];
+        let c = cut_part(&items, &[954], 951, false, None, false);
+        assert_eq!((c.videos, c.stop), (vec![952, 953], PartStop::Link(954)));
+    }
+
+    #[test]
+    fn limit_and_albums() {
+        let album = |id| PartItem { id, kind: Video, album: Some(7) };
+        let items = [item(1, Video), album(2), album(3)];
+        let c = cut_part(&items, &[], 0, false, None, true);
+        assert_eq!((c.videos, c.stop, c.after, c.had_video), (vec![1], PartStop::Limit, 1, true));
+        let c = cut_part(&items, &[3], 0, false, None, false);
+        assert_eq!((c.videos, c.stop), (vec![1], PartStop::Link(2)), "a link into an album stops before all of it");
+        // After the limit, a heading still stops the same part.
+        assert_eq!(cut_part(&[item(9, Text)], &[], 8, true, None, false).stop, PartStop::Text(9));
+        let c = cut_part(&[item(8, Other), album(9)], &[], 7, true, None, true);
+        assert_eq!((c.after, c.had_video), (8, true));
+        let c = cut_part(&[album(9), album(10), item(11, Text)], &[], c.after, c.had_video, None, false);
+        assert_eq!((c.videos, c.stop), (vec![9, 10], PartStop::Text(11)));
+    }
+
+    #[tokio::test]
+    async fn fake_pages_preserve_album_across_limit_and_linked_video_on_continue() {
+        let mut all: Vec<PartItem> = (1..100).map(|id| item(id, Other)).collect();
+        all.extend((100..=102).map(|id| PartItem { id, kind: Video, album: Some(42) }));
+        all.push(item(103, Video));
+        let head = |entry: &PartItem| Some((entry.id, Some(1)));
+        let read = |from| {
+            let page = all.iter().filter(|entry| entry.id > from).take(PART_LIMIT).cloned().collect::<Vec<_>>();
+            async move { Ok(page) }
+        };
+        let (page, full, _) = read_after(0, Some(1), head, read).await.unwrap();
+        let first = cut_part(&page, &[103], 0, false, None, full);
+        assert_eq!((first.after, &first.videos), (99, &Vec::new()));
+        let (page, full, _) = read_after(first.after, Some(1), head, read).await.unwrap();
+        let second = cut_part(&page, &[103], first.after, first.had_video, None, full);
+        assert_eq!((second.videos, second.stop, second.after), (vec![100, 101, 102], PartStop::Link(103), 102));
+        let (page, full, _) = read_after(second.after, Some(1), head, read).await.unwrap();
+        let third = cut_part(&page, &[103], second.after, false, Some(103), full);
+        assert_eq!((third.videos, third.stop), (vec![103], PartStop::End));
+    }
+
+    #[tokio::test]
+    async fn general_keeps_out_other_topics() {
+        type Header = Option<(bool, Option<i32>, Option<i32>)>;
+        // General: no header, or a plain reply. 961 sits in topic 7, 962 cannot be told.
+        let fake: Vec<(i32, Header)> = vec![
+            (962, Some((true, None, None))),
+            (961, Some((true, None, Some(7)))),
+            (960, Some((false, None, Some(956)))),
+            (956, None),
+            (955, None),
+        ];
+        let head = |m: &(i32, Header)| Some((m.0, topic_of(m.1)));
+        let (got, full, _) = read_after(955, Some(1), head, |from| {
+            assert_eq!(from, 955);
+            let fake = fake.clone();
+            async move { Ok(fake) }
+        })
+        .await
+        .unwrap();
+        assert_eq!((got.iter().map(|m| m.0).collect::<Vec<_>>(), full), (vec![956, 960], false));
+    }
+
+    #[tokio::test]
+    async fn uncached_forum_is_probed_for_general_and_errors_are_not_ignored() {
+        assert_eq!(part_topic(None, || async { Ok(true) }).await.unwrap(), Some(1));
+        assert_eq!(part_topic(None, || async { Ok(false) }).await.unwrap(), None);
+        assert_eq!(part_topic(None, || async { Err(TgError::Flood(5)) }).await, Err(TgError::Flood(5)));
+    }
+
+    #[tokio::test]
+    async fn full_page_from_other_topics_advances_cursor() {
+        let (got, full, raw_after) = read_after(955, Some(1), |m: &(i32, i32)| Some((m.0, Some(m.1))), |_| async {
+            Ok((956..1056).map(|id| (id, 7)).collect::<Vec<_>>())
+        }).await.unwrap();
+        assert!(got.is_empty() && full);
+        assert_eq!(raw_after, 1055);
+    }
+
+    #[test]
+    fn labels_from_lines_hidden_links_and_utf16() {
+        let text = "  Danh sách:\n🔥 S1 https://t.me/c/1/10\nS8~11 https://t.me/c/4307086989/1/955\n👉 Xem 三体 😀 phần cuối";
+        let at = |needle: &str| text[..text.find(needle).unwrap()].encode_utf16().count() as i32;
+        let hidden = [("https://t.me/c/1/12", at("phần cuối"), 9)];
+        let spots = link_spots(text, &hidden);
+        let shown: Vec<u16> = text.trim().encode_utf16().collect();
+        let got: Vec<(&str, &str, String)> = spots.iter()
+            .map(|s| (s.url.as_str(), s.label.as_str(), String::from_utf16(&shown[s.start..s.end]).unwrap()))
+            .collect();
+        assert_eq!(got, vec![
+            ("t.me/c/1/10", "🔥 S1", "🔥 S1 https://t.me/c/1/10".to_string()),
+            ("t.me/c/4307086989/1/955", "S8~11", "S8~11 https://t.me/c/4307086989/1/955".to_string()),
+            ("t.me/c/1/12", "phần cuối", "phần cuối".to_string()),
+        ]);
+        let two = link_spots("A t.me/c/1/2 B: https://t.me/c/1/3 hết", &[]);
+        assert_eq!(two.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["A", "B hết"]);
+        assert_eq!(link_spots("https://t.me/c/1/2", &[])[0].label, "");
+    }
 }
 
 // --- Thumbnails (RAM-only bounded cache & stripped JPEG) --------------------

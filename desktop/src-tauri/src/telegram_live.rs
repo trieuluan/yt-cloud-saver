@@ -4,8 +4,8 @@
 
 use super::{
     album_window_ids, all_pages, base64_encode, classify_link_error, decode_stripped_photo,
-    extract_tme_links, fetch_one, get_from_dc, means_no_forum, merge_videos, paginate_url_links,
-    topic_activity, topic_of, video_kind, within, AuthCopies, ChunkFuture, ChunkSource,
+    cut_part, extract_tme_links, fetch_one, link_spots, LinkSpot, PartItem, PartKind, PartStop, PART_LIMIT, read_after, get_from_dc, means_no_forum, merge_videos, paginate_url_links,
+    part_topic, topic_activity, topic_of, video_kind, within, AuthCopies, ChunkFuture, ChunkSource,
     ChunkedFile, CodeReply, FileCallError, FloodGate, LoginFlow, LoginStep, ParsedTmeLink,
     SearchPage, TgError, ThumbCache, TmeTarget, UrlCursor, UrlPageItem, UrlSearchResult,
     VideoBatch, CHUNK_SIZE, SEARCH_LIMIT,
@@ -415,6 +415,9 @@ impl Live {
         let mut url_next_offset = None;
         let mut has_unresolved_links = false;
         let mut link_error = None;
+        let parts = Arc::new(Mutex::new(Vec::<PartLink>::new()));
+        // Where every listed link points, noted before videos are deduplicated.
+        let marks = Arc::new(Mutex::new(Vec::<LinkMark>::new()));
 
         if !skip_urls {
             let start = url_cursor.unwrap_or(UrlCursor { offset_id: 0, link_index: 0 });
@@ -424,32 +427,49 @@ impl Live {
                 15,
                 |off| {
                     let (client, peer, flood) = (client.clone(), peer.clone(), Arc::clone(&self.flood));
+                    let marks = Arc::clone(&marks);
                     async move {
                         let (url_msgs, _, complete) =
                             search_with_limit(&client, &peer, &flood, top_msg_id, 2, off, 40).await?;
+                        // `c/` links need no lookup, so those past the resolve budget count too.
+                        let mut seen_marks = Vec::new();
                         let items = url_msgs
                             .iter()
                             .filter_map(|m| {
                                 let (id, _) = id_and_date(m)?;
                                 let cap = message_text(m);
+                                let spots = message_spots(m);
                                 let links = message_tme_links(m)
                                     .into_iter()
-                                    .map(|l| (l, cap.clone()))
+                                    .inspect(|l| seen_marks.extend(channel_mark(l)))
+                                    .map(|l| {
+                                        let spot = spots.iter().find(|s| s.url == l.url).cloned();
+                                        (l, cap.clone(), spot)
+                                    })
                                     .collect();
                                 Some(UrlPageItem { message_id: id, links })
                             })
                             .collect();
+                        marks.lock().await.extend(seen_marks);
                         Ok(UrlSearchResult { items, complete })
                     }
                 },
-                |_mid, (link, origin_caption)| {
+                |mid, (link, origin_caption, spot)| {
                     let client = client.clone();
+                    let parts = Arc::clone(&parts);
+                    let marks = Arc::clone(&marks);
                     let seen_urls = Arc::clone(&seen_urls);
                     async move {
                         if !seen_urls.lock().await.insert(link.url.clone()) {
                             return (false, Vec::new());
                         }
                         let resolved = self.resolve_tme_link(&client, &link, Some(origin_caption)).await;
+                        marks.lock().await.extend(resolved.target);
+                        if let Some(part) = resolved.part {
+                            let (label, start) = spot.map_or_else(Default::default, |s| (s.label, s.start));
+                            let PartRef { chat_id, message_id, title } = part;
+                            parts.lock().await.push(PartLink { url: link.url, label, chat_id, message_id, title, origin_id: mid, start });
+                        }
                         (resolved.status == "unchecked", resolved.videos)
                     }
                 },
@@ -482,8 +502,12 @@ impl Live {
             }
         }
 
+        let parts = std::mem::take(&mut *parts.lock().await);
+        let marks = std::mem::take(&mut *marks.lock().await);
         Ok(VideoListPage {
             videos,
+            parts,
+            marks,
             next_offset: batch.next,
             url_next_offset,
             total: batch.total,
@@ -533,16 +557,142 @@ impl Live {
                 min_id = Some(min_id.map_or(id, |cur| cur.min(id)));
             }
             let parsed = message_tme_links(m);
+            let spots = message_spots(m);
             let origin_caption = message_text(m);
             let mut links = Vec::with_capacity(parsed.len());
             for link in parsed {
-                let res_link = self.resolve_tme_link(&client, &link, Some(origin_caption.clone())).await;
+                let mut res_link = self.resolve_tme_link(&client, &link, Some(origin_caption.clone())).await;
+                if let Some(spot) = spots.iter().find(|s| s.url == link.url) {
+                    (res_link.label, res_link.start, res_link.end) = (spot.label.clone(), spot.start, spot.end);
+                }
                 links.push(res_link);
             }
             out.push(message_to_info(m, chat_id, &names, links));
         }
         let next_offset = if complete || messages.len() < 40 { None } else { min_id };
         Ok(MessageBatch { messages: out, next_offset, total: count })
+    }
+
+    /// The message `anchor_id` and one read of what was posted after it in the
+    /// same topic, oldest first, cut by `cut_part`. Read-only, on tap only.
+    pub async fn read_part(
+        &self,
+        chat_id: i64,
+        anchor_id: i32,
+        after: Option<i32>,
+        had_video: bool,
+        skip: Option<i32>,
+        stops: &[i32],
+    ) -> Result<PartPage, TgError> {
+        let client = self.client().await?;
+        let peer = self.peer_of(chat_id).await?;
+        self.flood.check().await?;
+        let chat = peer.id.bot_api_dialog_id().ok_or(TgError::FileGone)?;
+        let found = fetch_one(
+            peer.id.kind() == PeerKind::Channel,
+            chat,
+            anchor_id,
+            |is_channel| {
+                let (client, peer) = (&client, &peer);
+                async move {
+                    let id = vec![tl::enums::InputMessage::Id(tl::types::InputMessageId { id: anchor_id })];
+                    let res = if is_channel {
+                        let channel = tl::enums::InputChannel::from(peer);
+                        timed(client.invoke(&tl::functions::channels::GetMessages { channel, id })).await?
+                    } else {
+                        timed(client.invoke(&tl::functions::messages::GetMessages { id })).await?
+                    };
+                    let (messages, users, _, _) = messages_full(res);
+                    let names = sender_names(&users);
+                    Ok(messages.into_iter().map(|m| (part_message(&m, &names), m)).collect::<Vec<_>>())
+                }
+            },
+            |(_, m)| match m {
+                tl::enums::Message::Message(m) => {
+                    Some((m.id, PeerId::from(m.peer_id.clone()).bot_api_dialog_id()?))
+                }
+                _ => None,
+            },
+        )
+        .await;
+        let (anchor, anchor_raw) = match found {
+            Ok(found) => found,
+            Err(e) => return Err(self.flood.note(e).await),
+        };
+        let topic = part_topic(reply_header(&anchor_raw), || async {
+          if peer.id.kind() == PeerKind::Channel {
+            self.flood.check().await?;
+            let req = tl::functions::messages::GetForumTopics {
+                peer: tl::enums::InputPeer::from(&peer), q: None,
+                offset_date: 0, offset_id: 0, offset_topic: 0, limit: 1,
+            };
+            match within(client.invoke(&req)).await? {
+                Ok(_) => Ok(true),
+                Err(InvocationError::Rpc(rpc)) if means_no_forum(&rpc.name) => Ok(false),
+                Err(e) => Err(self.flood.note(map_err(&e)).await),
+            }
+          } else { Ok(false) }
+        }).await?;
+        let from = after.unwrap_or(anchor_id).max(anchor_id);
+        self.flood.check().await?;
+        // A negative `add_offset` turns the page around: the messages just after `from`.
+        let req = tl::functions::messages::Search {
+            peer: tl::enums::InputPeer::from(&peer),
+            q: String::new(),
+            from_id: None,
+            saved_peer_id: None,
+            saved_reaction: None,
+            top_msg_id: topic,
+            filter: tl::enums::MessagesFilter::InputMessagesFilterEmpty,
+            min_date: 0,
+            max_date: 0,
+            offset_id: from.saturating_add(1),
+            add_offset: -(PART_LIMIT as i32),
+            limit: PART_LIMIT as i32,
+            max_id: 0,
+            min_id: from,
+            hash: 0,
+        };
+        let mut names = HashMap::new();
+        let head = |m: &tl::enums::Message| Some((id_and_date(m)?.0, topic_of(reply_header(m))));
+        let (messages, full, raw_after) = read_after(from, topic, head, |_| async {
+            let res = match within(client.invoke(&req)).await? {
+                Ok(r) => r,
+                Err(e) => return Err(self.flood.note(map_err(&e)).await),
+            };
+            let (messages, users, _, _) = messages_full(res);
+            names = sender_names(&users);
+            Ok(messages)
+        })
+        .await?;
+        let items: Vec<PartItem> = messages.iter().filter_map(|m| part_item(m, chat_id)).collect();
+        let mut cut = cut_part(&items, stops, from, had_video, skip, full);
+        if full && items.is_empty() {
+            cut.after = raw_after;
+        }
+        let by_id = |id: i32| messages.iter().find(|m| id_and_date(m).is_some_and(|(i, _)| i == id));
+        let videos = cut
+            .videos
+            .iter()
+            .filter_map(|id| {
+                let mut v = video_of(by_id(*id)?, chat_id)?;
+                v.source_type = "linked";
+                Some(v)
+            })
+            .collect();
+        let (reason, stop_id, skip) = match cut.stop {
+            PartStop::Text(id) => ("text", Some(id), Some(id)),
+            PartStop::Link(id) => ("link", Some(id), Some(id)),
+            PartStop::End => ("end", None, None),
+            PartStop::Limit => ("limit", None, None),
+        };
+        Ok(PartPage {
+            anchor,
+            videos,
+            reason,
+            stop: stop_id.and_then(by_id).map(|m| part_message(m, &names)),
+            next: (cut.stop != PartStop::End).then_some(PartNext { after: cut.after, had_video: cut.had_video, skip }),
+        })
     }
 
     /// Resolves a single `t.me` link strictly via joined peers (never joins or opens URLs).
@@ -560,7 +710,7 @@ impl Live {
                 Ok(id) => id,
                 Err(e) => {
                     let (status, detail) = classify_link_error(&e);
-                    return LinkInfo { url: link.url.clone(), status, detail: Some(detail.into()), videos: Vec::new() };
+                    return LinkInfo { url: link.url.clone(), status, detail: Some(detail.into()), videos: Vec::new(), ..Default::default() };
                 }
             },
         };
@@ -578,19 +728,23 @@ impl Live {
                     "Nhóm bạn chưa tham gia — app không tự vào nhóm".into()
                 }),
                 videos: Vec::new(),
+                ..Default::default()
             };
         };
+        let target = Some(LinkMark { chat_id: target_chat, message_id: msg_id });
         let Ok(peer) = self.peer_of(target_chat).await else {
             return LinkInfo {
                 url: link.url.clone(),
                 status: "not_joined",
                 detail: Some("Nhóm bạn chưa tham gia — app không tự vào nhóm".into()),
                 videos: Vec::new(),
+                target,
+                ..Default::default()
             };
         };
         if let Err(e) = self.flood.check().await {
             let (status, detail) = classify_link_error(&e);
-            return LinkInfo { url: link.url.clone(), status, detail: Some(detail.into()), videos: Vec::new() };
+            return LinkInfo { url: link.url.clone(), status, detail: Some(detail.into()), videos: Vec::new(), target, ..Default::default() };
         }
         let ids = vec![tl::enums::InputMessage::Id(tl::types::InputMessageId { id: msg_id })];
         let is_channel = peer.id.kind() == PeerKind::Channel;
@@ -605,12 +759,12 @@ impl Live {
             Ok(Err(e)) => {
                 let err = self.flood.note(map_err(&e)).await;
                 let (status, detail) = classify_link_error(&err);
-                return LinkInfo { url: link.url.clone(), status, detail: Some(detail.into()), videos: Vec::new() };
+                return LinkInfo { url: link.url.clone(), status, detail: Some(detail.into()), videos: Vec::new(), target, ..Default::default() };
             }
             Err(err) => {
                 let err = self.flood.note(err).await;
                 let (status, detail) = classify_link_error(&err);
-                return LinkInfo { url: link.url.clone(), status, detail: Some(detail.into()), videos: Vec::new() };
+                return LinkInfo { url: link.url.clone(), status, detail: Some(detail.into()), videos: Vec::new(), target, ..Default::default() };
             }
         };
         let msgs = messages_of(res).0;
@@ -626,6 +780,8 @@ impl Live {
                 status: "deleted",
                 detail: Some("Tin đã bị xóa hoặc không còn xem được".into()),
                 videos: Vec::new(),
+                target,
+                ..Default::default()
             };
         };
         let grouped_id = match &target_msg {
@@ -679,9 +835,12 @@ impl Live {
                 status: "text_only",
                 detail: Some("Tin đích chỉ có chữ, không chứa video đính kèm".into()),
                 videos,
+                part: Some(PartRef { chat_id: target_chat, message_id: msg_id, title: first_line(&target_msg) }),
+                target,
+                ..Default::default()
             };
         }
-        LinkInfo { url: link.url.clone(), status: "ok", detail: None, videos }
+        LinkInfo { url: link.url.clone(), status: "ok", detail: None, videos, target, ..Default::default() }
     }
 
     /// Checks whether a public username corresponds to a chat already joined by the user.
@@ -892,6 +1051,8 @@ pub struct TopicInfo {
 #[serde(rename_all = "camelCase")]
 pub struct VideoListPage {
     pub videos: Vec<VideoInfo>,
+    pub parts: Vec<PartLink>,
+    pub marks: Vec<LinkMark>,
     pub next_offset: Option<i32>,
     pub url_next_offset: Option<UrlCursor>,
     pub total: usize,
@@ -924,8 +1085,82 @@ pub struct VideoInfo {
 
 #[derive(serde::Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
+pub struct PartRef {
+    pub chat_id: i64,
+    pub message_id: i32,
+    /// First line of the target message.
+    pub title: String,
+}
+
+/// The message one link points at.
+#[derive(serde::Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkMark {
+    pub chat_id: i64,
+    pub message_id: i32,
+}
+
+/// The mark of a `t.me/c/` link; a username link needs its chat looked up first.
+fn channel_mark(link: &ParsedTmeLink) -> Option<LinkMark> {
+    let TmeTarget::Channel { channel_id, msg_id, .. } = &link.target else { return None };
+    let chat_id = PeerId::channel(*channel_id)?.bot_api_dialog_id()?;
+    Some(LinkMark { chat_id, message_id: *msg_id })
+}
+
+/// A part found while listing a topic's videos.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartLink {
+    pub url: String,
+    pub label: String,
+    pub chat_id: i64,
+    pub message_id: i32,
+    pub title: String,
+    /// The listing message and the place in it, for ordering.
+    pub origin_id: i32,
+    pub start: usize,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartMessage {
+    pub message_id: i32,
+    pub sender: String,
+    pub text: String,
+    pub date: i64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartNext {
+    pub after: i32,
+    pub had_video: bool,
+    pub skip: Option<i32>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartPage {
+    pub anchor: PartMessage,
+    pub videos: Vec<VideoInfo>,
+    /// "text", "link", "end" or "limit".
+    pub reason: &'static str,
+    pub stop: Option<PartMessage>,
+    pub next: Option<PartNext>,
+}
+
+#[derive(serde::Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct LinkInfo {
     pub url: String,
+    /// Words beside the link, and its UTF-16 span in the message text.
+    pub label: String,
+    pub start: usize,
+    pub end: usize,
+    /// Set when the target has no video of its own: it opens as a part.
+    pub part: Option<PartRef>,
+    /// Set once the chat is known, whatever became of the message.
+    pub target: Option<LinkMark>,
     pub status: &'static str,
     pub detail: Option<String>,
     pub videos: Vec<VideoInfo>,
@@ -1065,6 +1300,48 @@ fn message_text(msg: &tl::enums::Message) -> String {
         tl::enums::Message::Message(m) => m.message.trim().to_string(),
         _ => String::new(),
     }
+}
+
+fn message_spots(msg: &tl::enums::Message) -> Vec<LinkSpot> {
+    let tl::enums::Message::Message(m) = msg else { return Vec::new() };
+    let hidden: Vec<(&str, i32, i32)> = m
+        .entities
+        .iter()
+        .flatten()
+        .filter_map(|e| match e {
+            tl::enums::MessageEntity::TextUrl(u) => Some((u.url.as_str(), u.offset, u.length)),
+            _ => None,
+        })
+        .collect();
+    link_spots(&m.message, &hidden)
+}
+
+fn first_line(msg: &tl::enums::Message) -> String {
+    let text = message_text(msg);
+    match text.lines().next() {
+        Some(line) => line.chars().take(80).collect(),
+        None => "Tin gốc".into(),
+    }
+}
+
+fn part_message(msg: &tl::enums::Message, names: &HashMap<i64, String>) -> PartMessage {
+    let info = message_to_info(msg, 0, names, Vec::new());
+    PartMessage { message_id: info.message_id, sender: info.sender, text: info.text, date: info.date }
+}
+
+fn part_item(msg: &tl::enums::Message, chat_id: i64) -> Option<PartItem> {
+    let (id, _) = id_and_date(msg)?;
+    let tl::enums::Message::Message(m) = msg else { return Some(PartItem { id, kind: PartKind::Other, album: None }) };
+    let kind = if video_of(msg, chat_id).is_some() {
+        PartKind::Video
+    } else if !m.message.trim().is_empty()
+        && matches!(m.media, None | Some(tl::enums::MessageMedia::Empty | tl::enums::MessageMedia::WebPage(_)))
+    {
+        PartKind::Text
+    } else {
+        PartKind::Other
+    };
+    Some(PartItem { id, kind, album: m.grouped_id })
 }
 
 fn message_tme_links(msg: &tl::enums::Message) -> Vec<ParsedTmeLink> {

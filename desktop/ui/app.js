@@ -4213,6 +4213,7 @@ const theaterCtrl = viewPlayer && typeof TheaterPlayer !== 'undefined'
         source,
         invoke,
         onBack: () => switchTab('telegram'),
+        onPick: (v) => telegramCtrl?.act('play', { id: v.messageId, chatId: v.chatId, inPlayer: true }),
         onRelogin: () => { telegramCtrl?.reset(); switchTab('telegram'); },
       }),
       onExpandMini: () => switchTab('player'),

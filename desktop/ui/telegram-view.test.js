@@ -842,3 +842,273 @@ test('remembered: broken or unavailable storage changes nothing', async () => {
   await h.ctrl.act('scan');
   assert.deepEqual(tags(h), [4, 2, 2, 0]);
 });
+
+// --- parts: a link to a text message ---------------------------------------
+const HEAD = { messageId: 955, sender: 'Means', text: '( FULL ) Season 8~11 <b>', date: 1765548240 };
+const NEXT = { messageId: 960, sender: 'Means', text: 'Season 4~5', date: 1765589000 };
+const part = (messageId, label, start) => ({ url: `t.me/c/1/1/${messageId}`, label, chatId: -1001, messageId, title: label, originId: 10, start });
+const linked = (id) => video(id, { sourceType: 'linked', sourceChatId: -1001, caption: `Season ${id}` });
+const partPage = (a) => (a.after == null
+  ? { anchor: HEAD, videos: [956, 957].map(linked), reason: 'text', stop: NEXT, next: { after: 959, hadVideo: false, skip: 960 } }
+  : { anchor: HEAD, videos: [linked(961)], reason: 'end', stop: null, next: null });
+const withParts = (extra = {}) => harness({
+  ...listing,
+  telegram_videos: { videos: [], parts: [part(700, 'S1', 0), part(955, 'S8~11', 20)], nextOffset: null, total: 0 },
+  telegram_part: partPage,
+  telegram_open: { streamUrl: 'http://x', size: 1, kind: 'MP4', date: 0 },
+  telegram_wait: { waitSecs: 2 },
+  ...extra,
+});
+const openTopic = async (h) => { await h.ctrl.open(); await h.ctrl.act('topic', { id: '5' }); };
+const openPart = (h, id = '-1001:955') => h.ctrl.act('part', { id });
+
+test('part rows keep captions and file tooltip without a second filename line', async () => {
+  const h = withParts({ telegram_part: { anchor: HEAD, videos: [linked(956), video(957, { sourceChatId: -1001 })], reason: 'end', stop: null, next: null } });
+  await openTopic(h);
+  await openPart(h);
+  assert.match(h.container.innerHTML, /title="E956.mp4"/);
+  assert.match(h.container.innerHTML, /class="tg-title" title="Season 956">Season 956/);
+  assert.match(h.container.innerHTML, /class="tg-title" title="E957.mp4">E957.mp4/);
+  assert.doesNotMatch(h.container.innerHTML, /class="tg-file"/);
+  await h.ctrl.act('closePart');
+  assert.doesNotMatch(h.container.innerHTML, /class="tg-file"/);
+});
+
+test('parts list in order, unread until tapped; then the group, and reading on stays outside it', async () => {
+  const h = withParts();
+  await openTopic(h);
+  assert.equal(h.calls.filter(([c]) => c === 'telegram_part').length, 0, 'no scanning ahead');
+  assert.ok(h.container.innerHTML.indexOf('>S1<') < h.container.innerHTML.indexOf('>S8~11<'));
+  await openPart(h);
+  assert.deepEqual(h.calls.at(-1), ['telegram_part', { chatId: -1001, messageId: 955, after: null, hadVideo: false, skip: null, stops: [700] }]);
+  assert.match(h.container.innerHTML, /Tin gốc · Means/);
+  assert.match(h.container.innerHTML, /&lt;b&gt;/);
+  assert.match(h.container.innerHTML, /Dừng trước tin chữ lúc/);
+  await h.ctrl.act('partMore');
+  assert.match(h.container.innerHTML, /2 video S8~11 \+ 1 video tiếp/);
+  await h.ctrl.act('play', { id: '961', chatId: '-1001' });
+  assert.deepEqual(h.played[0].playlist.map((v) => v.messageId), [956, 957, 961]);
+  await h.ctrl.act('closePart');
+  assert.match(h.container.innerHTML, /S8~11 · 2 video/);
+  assert.match(h.container.innerHTML, /Video 2</);
+  await openPart(h);
+  assert.equal(h.calls.filter(([c]) => c === 'telegram_part').length, 2, 'kept in memory');
+});
+
+test('after the read limit the rest still belongs to the part', async () => {
+  const h = withParts({ telegram_part: (a) => (a.after == null
+    ? { anchor: HEAD, videos: [linked(956)], reason: 'limit', stop: null, next: { after: 1055, hadVideo: true, skip: null } }
+    : partPage({ after: null })) });
+  await openTopic(h);
+  await openPart(h);
+  assert.match(h.container.innerHTML, /Đã đọc 100 tin/);
+  await h.ctrl.act('partMore');
+  await h.ctrl.act('closePart');
+  assert.match(h.container.innerHTML, /S8~11 · 2 video/);
+});
+
+test('a late answer never replaces the screen opened after it', async () => {
+  const waiting = [];
+  const h = withParts({ telegram_part: (a) => new Promise((done) => waiting.push(() => done({ ...partPage(a), anchor: { ...HEAD, text: `anchor ${a.messageId}` } }))) });
+  await openTopic(h);
+  const first = openPart(h, '-1001:700');
+  const second = openPart(h);
+  waiting[1](); await second;
+  waiting[0](); await first;
+  assert.match(h.container.innerHTML, /anchor 955/);
+  assert.doesNotMatch(h.container.innerHTML, /anchor 700/);
+});
+
+test('deleted anchor, flood wait and empty part each say what happened', async () => {
+  const gone = withParts({ telegram_part: new Error('telegram_file_gone') });
+  await openTopic(gone);
+  await openPart(gone);
+  assert.match(gone.container.innerHTML, /Tin gốc đã bị xóa/);
+
+  let n = 0;
+  const flood = withParts({ telegram_part: (a) => (++n === 1 ? new Error('telegram_flood') : partPage(a)) });
+  await openTopic(flood);
+  await openPart(flood);
+  assert.match(flood.container.innerHTML, /00:02/);
+  await flood.second(); await flood.second();
+  assert.equal(n, 2);
+  assert.match(flood.container.innerHTML, /Season 956/);
+
+  const none = withParts({ telegram_part: { anchor: HEAD, videos: [], reason: 'end', stop: null, next: null } });
+  await openTopic(none);
+  await openPart(none);
+  assert.match(none.container.innerHTML, /Không có video bên dưới tin gốc/);
+  assert.doesNotMatch(none.container.innerHTML, /Xem tiếp/);
+});
+
+test('loading a part shows its own three placeholders', async () => {
+  let finish;
+  const h = withParts({ telegram_part: () => new Promise((resolve) => { finish = resolve; }) });
+  await openTopic(h);
+  const opening = openPart(h);
+  assert.match(h.container.innerHTML, /Đang tải…/);
+  assert.match(h.container.innerHTML, /Chỉ đọc khi bấm/);
+  assert.equal((h.container.innerHTML.match(/class="tg-skeleton"/g) || []).length, 3);
+  finish(partPage({}));
+  await opening;
+});
+
+test('a part link becomes a button on its own line and the other words stay', async () => {
+  const text = 'Danh sách <các> phần:\nS8~11 https://t.me/c/1/1/955\nhết';
+  const start = text.indexOf('S8~11');
+  const link = { url: 't.me/c/1/1/955', status: 'text_only', videos: [], label: 'S8~11', start, end: text.indexOf('\nhết'), part: { chatId: -1001, messageId: 955, title: 'x' } };
+  const h = withParts({ telegram_messages: { messages: [{ messageId: 10, sender: 'M', text, date: 0, links: [link] }], nextOffset: null, total: 1 } });
+  await openTopic(h);
+  await h.ctrl.act('tab', { id: 'messages' });
+  const html = h.container.innerHTML;
+  assert.match(html, /Danh sách &lt;các&gt; phần:<\/span><button[^>]*data-act="part"/);
+  assert.match(html, />hết<\/span>/);
+  assert.doesNotMatch(html, /https:\/\/t\.me\/c\/1\/1\/955/);
+});
+
+// --- parts: the six replayed faults ------------------------------------------
+const paneFor = (h) => {
+  const pane = { scrollTop: 0, scrollHeight: 1000, clientHeight: 400 };
+  const focused = [];
+  h.container.querySelector = (q) => {
+    if (q === '[data-videos]') return pane;
+    const key = /data-focus="([^"]+)"/.exec(q)?.[1];
+    return key ? { focus: () => focused.push(key) } : null;
+  };
+  return { pane, focused };
+};
+const gate = () => { let open; const wait = new Promise((r) => { open = r; }); return { wait, open }; };
+
+test('link marks, not loaded videos, are where a part stops: both tabs and later pages', async () => {
+  const mark = (messageId, chatId = -1001) => ({ chatId, messageId });
+  const h = withParts({
+    telegram_videos: (a) => (a.offsetId == null
+      ? { videos: [linked(954), linked(953)], parts: [part(951, 'S1', 0)], marks: [mark(954), mark(999, -2002)], nextOffset: 900, total: 2 }
+      : { videos: [], parts: [], marks: [mark(800)], nextOffset: null, total: 2 }),
+    telegram_messages: { messages: [{ messageId: 10, text: 'x', date: 0, links: [{ url: 't.me/c/1/1/700', status: 'ok', videos: [], target: mark(700) }] }], nextOffset: null, total: 1 },
+  });
+  await openTopic(h);
+  await h.ctrl.act('more');
+  await h.ctrl.act('tab', { id: 'messages' });
+  await openPart(h, '-1001:951');
+  assert.deepEqual([...h.calls.at(-1)[1].stops].sort((a, b) => a - b), [700, 800, 954], '953 is only an album member; 999 is another chat');
+});
+
+test('a failed play or next page never hides the parts', async () => {
+  const h = withParts({ telegram_videos: { videos: [], parts: [part(955, 'S8~11', 0)], nextOffset: null, total: 0 }, telegram_open: new Error('telegram_network') });
+  await openTopic(h);
+  await openPart(h);
+  await h.ctrl.act('play', { id: '956', chatId: '-1001' });
+  await h.ctrl.act('closePart');
+  assert.match(h.container.innerHTML, /S8~11 · 2 video/);
+  assert.match(h.container.innerHTML, /Không kết nối được Telegram/);
+
+  const paged = withParts({ telegram_videos: (a) => (a.offsetId == null ? { videos: [], parts: [part(955, 'S8~11', 0)], nextOffset: 9, total: 0 } : new Error('telegram_network')) });
+  await openTopic(paged);
+  await paged.ctrl.act('more');
+  assert.match(paged.container.innerHTML, /data-act="part"/);
+});
+
+test('a failed playlist pick is reported to the player, never retried behind its back', async () => {
+  let code = null;
+  const h = withParts({ telegram_open: () => (code ? new Error(code) : { streamUrl: 'http://x', size: 1, kind: 'MP4', date: 0 }) });
+  await openTopic(h);
+  await openPart(h);
+  const pick = () => h.ctrl.act('play', { id: '957', chatId: '-1001', inPlayer: true });
+  assert.equal(await pick(), undefined);
+  code = 'telegram_network';
+  assert.match(await pick(), /Không kết nối được Telegram/);
+  code = 'secret /Users/x';
+  assert.doesNotMatch(await pick(), /secret|Users/);
+  code = 'telegram_flood';
+  assert.match(await pick(), /00:02/);
+  const opens = () => h.calls.filter(([c]) => c === 'telegram_open').length;
+  const before = opens();
+  await h.second(); await h.second();
+  assert.equal(opens(), before);
+  code = 'telegram_session';
+  assert.match(await pick(), /Phiên đăng nhập/);
+  assert.match(await pick(), /Phiên đăng nhập/, 'a second pick still says why');
+});
+
+test('the player shows the pick error beside the playlist', async () => {
+  const listen = [];
+  const pickButton = { addEventListener: (k, fn) => listen.push(fn), dataset: { tgPick: '1' } };
+  const rail = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [pickButton] };
+  const node = () => ({ classList: { add() {}, remove() {} }, setAttribute() {}, addEventListener() {}, appendChild() {}, remove() {} });
+  const el = { addEventListener() {}, removeEventListener() {} };
+  TelegramView.attachPlayer({
+    root: { querySelector: (q) => (q === '#tpVideo' ? el : q === '#tpStage' ? node() : rail) },
+    source: { size: 1, date: 0, kind: 'MP4', messageId: 1, playlist: [{ messageId: 1, title: 'a' }, { messageId: 2, title: 'b' }] },
+    invoke: async () => ({}), onPick: async () => 'Lỗi <thử>', timers: { document: { createElement: node }, performance: { now: () => 0 } },
+  });
+  await listen[0]();
+  assert.match(rail.innerHTML, /role="alert"[^]*Lỗi &lt;thử&gt;/);
+});
+
+test('collapsing while reading on drops the late stretch', async () => {
+  const late = gate();
+  let n = 0;
+  const h = withParts({ telegram_part: async (a) => {
+    n += 1;
+    if (n === 1) return partPage(a);
+    if (n === 2) return { anchor: HEAD, videos: [linked(961)], reason: 'text', stop: NEXT, next: { after: 970, hadVideo: false, skip: 971 } };
+    if (n === 3) await late.wait;
+    return { anchor: HEAD, videos: [linked(n === 3 ? 980 : 961)], reason: 'end', stop: null, next: null };
+  } });
+  await openTopic(h);
+  await openPart(h);
+  await h.ctrl.act('partMore');
+  const reading = h.ctrl.act('partMore');
+  await h.ctrl.act('partCollapse');
+  late.open();
+  await reading;
+  assert.doesNotMatch(h.container.innerHTML, /Season 980|Season 961/);
+  await h.ctrl.act('partMore');
+  assert.equal(h.calls.at(-1)[1].after, 959, 'reads on from the first stretch again');
+});
+
+test('older messages arriving late leave the part alone; going back keeps place and focus', async () => {
+  const late = gate();
+  const h = withParts({ telegram_messages: async (a) => {
+    if (a.offsetId != null) await late.wait;
+    return { messages: [{ messageId: a.offsetId == null ? 20 : 10, text: 't', date: 0, links: [] }], nextOffset: a.offsetId == null ? 20 : null, total: 2 };
+  } });
+  await openTopic(h);
+  const { pane, focused } = paneFor(h);
+  await h.ctrl.act('tab', { id: 'messages' });
+  pane.scrollTop = 300;
+  const older = h.ctrl.act('moreMsgs');
+  await h.ctrl.act('part', { id: '-1001:955', target: 'pm20-x' });
+  pane.scrollTop = 50;
+  pane.scrollHeight = 1600; // the list behind the part will be this tall
+  late.open();
+  await older;
+  assert.equal(pane.scrollTop, 50);
+  await h.ctrl.act('closePart');
+  assert.equal(pane.scrollTop, 900, '700 from the bottom, as before');
+  assert.equal(focused.at(-1), 'pm20-x');
+});
+
+test('the place kept for the player is used once, and only when it opened', async () => {
+  let ok = false;
+  const h = withParts({ telegram_open: () => (ok ? { streamUrl: 'http://x', size: 1, kind: 'MP4', date: 0 } : new Error('telegram_network')) });
+  await openTopic(h);
+  await openPart(h);
+  const { pane } = paneFor(h);
+  const play = () => h.ctrl.act('play', { id: '956', chatId: '-1001' });
+  pane.scrollTop = 500;
+  await play();
+  pane.scrollTop = 1500;
+  await h.ctrl.open();
+  assert.equal(pane.scrollTop, 1500, 'a failed open keeps nothing');
+  ok = true;
+  pane.scrollTop = 500;
+  await play();
+  pane.scrollTop = 0;
+  await h.ctrl.open();
+  assert.equal(pane.scrollTop, 500);
+  pane.scrollTop = 1500;
+  await h.ctrl.open();
+  assert.equal(pane.scrollTop, 1500);
+});
