@@ -2,6 +2,15 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.12] - 2026-12-30
+
+### Changed
+- **Theater mode:** Redesigned for both Google Drive and Telegram playback, with a smooth transition when entering and leaving.
+- **Side panel:** Subtitle and playlist panels now slide smoothly in fullscreen, the control bar moves with them, and opening them from the settings menu is animated too.
+
+### Fixed
+- **Telegram system messages:** Now describe what happened (topic created or renamed, message pinned, members joining or leaving, and more) instead of "Tin hệ thống", both in the Messages tab and in previews.
+
 ## [1.4.11] - 2026-12-29
 
 ### Added
