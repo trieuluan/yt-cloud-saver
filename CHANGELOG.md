@@ -2,6 +2,11 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.14] - 2026-12-30
+
+### Fixed
+- **Telegram topics:** The app now remembers which topics have video after reloading, switching groups or reopening the app. Topics with no video are checked again when they get new messages. These results are stored only on this computer and are deleted when you sign out.
+
 ## [1.4.13] - 2026-12-30
 
 ### Changed
