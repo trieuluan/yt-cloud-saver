@@ -2,6 +2,11 @@
 
 All notable changes to **YT Cloud Saver** will be documented in this file.
 
+## [1.4.15] - 2026-12-31
+
+### Added
+- **Telegram links:** Open a link to a text message from the Videos or Messages tab to gather the videos posted after it in the same topic, in order. You can keep watching past where that group ends.
+
 ## [1.4.14] - 2026-12-30
 
 ### Fixed
