@@ -6,6 +6,15 @@ const TheaterPlayer = require('./theater-player.js');
 
 const tick = () => new Promise((r) => setImmediate(r));
 
+const KEY = 'ytcs_telegram_topics';
+let stored;
+test.beforeEach(() => {
+  stored = new Map();
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, String(v)), removeItem: (k) => stored.delete(k),
+  } });
+});
+
 function harness(handlers) {
   const calls = [];
   const played = [];
@@ -694,4 +703,142 @@ test('the side panel has no narrow strip left and carries its own close button',
   const read = (f) => fs.readFileSync(`${__dirname}/${f}`, 'utf8');
   assert.doesNotMatch(read('styles.css') + read('theater-player.js'), /56px 1fr|minmax\(0, 1fr\) 56px|tp-rail-collapsed|tp-rc-/);
   assert.match(read('telegram-view.js'), /id="tpRailCollapseBtn"/);
+});
+
+// --- remembered topic status -------------------------------------------------
+
+const none = { videos: [], nextOffset: null, total: 0 };
+const one = { videos: [video(1)], nextOffset: null, total: 1 };
+const tags = (h) => ['Tất cả', 'Có video', 'Không có video', 'Chưa kiểm'].map((l) => Number(h.container.innerHTML.match(new RegExp(`data-focus="f-\\w+">${l} (\\d+)<`))[1]));
+const fullScan = { '0:0': page([1], null), '1:0': page([], null), '2:0': page([], null) };
+// A group whose topic list the test can change between loads.
+const remembering = (extra = {}) => {
+  const box = { topics: group.telegram_topics };
+  box.h = scanner(fullScan, { telegram_topics: () => box.topics, telegram_videos: none, telegram_logout: true, ...extra });
+  return box;
+};
+const newer = (topics) => topics.map((t) => ({ ...t, date: t.date + 60 }));
+
+test('remembered: reload, group switch and reopening the app keep the scan, with no extra calls', async () => {
+  const chats = { chats: [{ id: -1001, name: 'A', kind: 'forum' }, { id: -2, name: 'B', kind: 'forum' }], more: false };
+  const box = remembering({ telegram_chats: chats });
+  await box.h.ctrl.open();
+  await box.h.ctrl.act('scan');
+  assert.deepEqual(tags(box.h), [4, 2, 2, 0]);
+  for (const again of [() => box.h.ctrl.act('reload'), async () => { await box.h.ctrl.act('chat', { id: '-2' }); await box.h.ctrl.act('chat', { id: '-1001' }); }]) {
+    box.h.calls.length = 0;
+    await again();
+    assert.deepEqual(tags(box.h), [4, 2, 2, 0]);
+    assert.ok(box.h.calls.every(([c]) => c === 'telegram_chats' || c === 'telegram_topics'));
+    assert.doesNotMatch(box.h.container.innerHTML, /data-act="scan"/);
+    assert.match(box.h.container.innerHTML, /Chưa chọn chủ đề/);
+  }
+  const reopened = remembering({ telegram_chats: chats }).h;
+  await reopened.ctrl.open();
+  assert.deepEqual(tags(reopened), [4, 2, 2, 0]);
+  assert.deepEqual(reopened.calls.map(([c]) => c), ['telegram_status', 'telegram_connect', 'telegram_chats', 'telegram_topics']);
+});
+
+test('remembered: a changed last message drops "none" and "link_unknown", never "has"', async () => {
+  const box = remembering({ telegram_scan: ({ filter }) => ({ ...page(filter ? [] : [1], null), linkTopics: filter === 2 ? [7] : [] }) });
+  await box.h.ctrl.open();
+  await box.h.ctrl.act('scan');
+  await box.h.ctrl.act('reload');
+  assert.deepEqual(box.h.ctrl.state().status, { 1: 'has', 5: 'has', 7: 'link_unknown', 8: 'none' });
+  for (const shift of [60, -60]) {
+    box.topics = group.telegram_topics.map((t) => ({ ...t, date: t.date + shift }));
+    stored.set(KEY, JSON.stringify({ '-1001': { 1: ['has', 1], 7: ['link_unknown', 1765548240], 8: ['none', 1765548240] } }));
+    await box.h.ctrl.act('reload');
+    assert.deepEqual(box.h.ctrl.state().status, { 1: 'has' });
+    assert.deepEqual(tags(box.h), [4, 2, 0, 2]);
+    assert.match(box.h.container.innerHTML, /2 chủ đề chưa biết/);
+  }
+});
+
+test('remembered: opening a "has" topic that is now empty forgets it, also with a preview link', async () => {
+  const box = remembering();
+  box.topics = [topic(1, 'a'), topic(7, 'b', { text: 't.me/abcde/1' })];
+  const date = topic(1).date;
+  stored.set(KEY, JSON.stringify({ '-1001': { 1: ['has', date], 7: ['has', date], 99: ['has', date] } }));
+  await box.h.ctrl.open();
+  assert.equal(JSON.parse(stored.get(KEY))['-1001'][99], undefined, 'a deleted topic is pruned');
+  await box.h.ctrl.act('topic', { id: '1' });
+  await box.h.ctrl.act('topic', { id: '7' });
+  await box.h.ctrl.act('reload');
+  assert.deepEqual(box.h.ctrl.state().status, { 1: 'none' });
+});
+
+test('remembered: a list that may be cut short prunes nothing', async () => {
+  const box = remembering();
+  box.topics = Array.from({ length: 2000 }, (_, i) => topic(i + 1, 't'));
+  stored.set(KEY, JSON.stringify({ '-1001': { 9999: ['has', 1] } }));
+  await box.h.ctrl.open();
+  assert.deepEqual(JSON.parse(stored.get(KEY))['-1001'][9999], ['has', 1]);
+});
+
+test('remembered: a scan stopped halfway keeps what it found and no "none"; a link video keeps its label', async () => {
+  const box = remembering({ telegram_scan: () => page([7], 900, 500), telegram_videos: { ...one, videos: [video(1, { sourceType: 'linked' })] } });
+  await box.h.ctrl.open();
+  await box.h.ctrl.act('scan');
+  await box.h.ctrl.act('scanStop');
+  await box.h.ctrl.act('topic', { id: '8' });
+  await box.h.ctrl.act('reload');
+  assert.deepEqual(box.h.ctrl.state().status, { 5: 'has', 7: 'has', 8: 'has' });
+  assert.match(box.h.container.innerHTML, /Có video qua link/);
+});
+
+test('remembered: only ids, status and time are stored, per group', async () => {
+  const box = remembering();
+  await box.h.ctrl.open();
+  await box.h.ctrl.act('scan');
+  const all = JSON.parse(stored.get(KEY));
+  assert.deepEqual(Object.keys(all), ['-1001']);
+  for (const [id, [status, date, ...rest]] of Object.entries(all['-1001'])) {
+    assert.match(id, /^\d+$/);
+    assert.ok(['has', 'none'].includes(status) && Number.isInteger(date) && !rest.length);
+  }
+  assert.doesNotMatch(stored.get(KEY), /General|Tam Thể|hay quá|Út|Hội Quán/);
+  // Same topic ids in another group do not borrow the answers.
+  const other = remembering({ telegram_chats: { chats: [{ id: -2, name: 'B', kind: 'forum' }], more: false } }).h;
+  await other.ctrl.open();
+  assert.deepEqual(other.ctrl.state().status, {});
+});
+
+test('remembered: logout and a lost session erase it, a passing error does not', async () => {
+  const seed = () => stored.set(KEY, JSON.stringify({ '-1001': { 8: ['none', topic(8).date] } }));
+  const erases = [
+    async (h) => { await h.ctrl.open(); await h.ctrl.act('logout', { forgetKeys: false }); },
+    async (h) => { await h.ctrl.open(); await h.ctrl.act('topic', { id: '8' }); },
+  ];
+  for (const [i, run] of erases.entries()) {
+    seed();
+    await run(remembering(i ? { telegram_videos: new Error('telegram_session') } : {}).h);
+    assert.equal(stored.has(KEY), false);
+  }
+  for (const extra of [{ telegram_status: { enabled: true, hasKeys: true, hasSession: false } }, { telegram_connect: false }]) {
+    seed();
+    await remembering(extra).h.ctrl.open();
+    assert.equal(stored.has(KEY), false);
+  }
+  for (const extra of [{ telegram_connect: new Error('telegram_network') }, { telegram_videos: new Error('telegram_network') }, { telegram_status: { enabled: false, hasKeys: false, hasSession: false } }]) {
+    seed();
+    const h = remembering(extra).h;
+    await h.ctrl.open();
+    if (extra.telegram_videos) await h.ctrl.act('topic', { id: '8' });
+    assert.equal(stored.has(KEY), true);
+  }
+});
+
+test('remembered: broken or unavailable storage changes nothing', async () => {
+  for (const bad of ['{', 'null', '5', '[1]', '{"-1001":"x"}', '{"-1001":{"8":"none"}}']) {
+    stored.set(KEY, bad);
+    const h = remembering().h;
+    await h.ctrl.open();
+    assert.deepEqual(h.ctrl.state().status, {});
+  }
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('blocked'); } });
+  const h = remembering().h;
+  await h.ctrl.open();
+  await h.ctrl.act('scan');
+  assert.deepEqual(tags(h), [4, 2, 2, 0]);
 });

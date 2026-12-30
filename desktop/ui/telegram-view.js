@@ -189,6 +189,16 @@ const TelegramView = (() => {
   const PLAY = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M5 3.3 12.4 8 5 12.7V3.3Z"/></svg>';
   const PLANE = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.2 3.4 2.9 8.9c-.7.3-.7 1.2 0 1.4l3.5 1.1 1.4 4.1c.2.6 1 .7 1.4.2l1.9-2.2 3.6 2.6c.5.4 1.2.1 1.3-.5l2-10.9c.1-.7-.6-1.2-1.2-.9Z"/></svg>';
 
+  // Which topics have video, kept across reloads: ids, status and last-message time only.
+  const MEMORY = 'ytcs_telegram_topics';
+  const readMemory = () => {
+    try {
+      const all = JSON.parse(localStorage.getItem(MEMORY));
+      return all && typeof all === 'object' && !Array.isArray(all) ? all : {};
+    } catch { return {}; }
+  };
+  const forget = () => { try { localStorage.removeItem(MEMORY); } catch {} };
+
   function createController({ container, invoke, openPlayer, timers = globalThis }) {
     const fresh = () => ({
       view: 'loading', error: null, wait: 0, hasKeys: false, connected: false, phone: '', notice: false,
@@ -222,6 +232,7 @@ const TelegramView = (() => {
     };
     const stopScan = () => { scanGen += 1; st.scan = null; };
     const signedOut = (code) => {
+      forget(); // the backend sends telegram_session only once Telegram confirms it
       scanGen += 1;
       chatGen += 1;
       clearThumbs();
@@ -337,6 +348,32 @@ const TelegramView = (() => {
       });
     };
 
+    const saveStatus = () => {
+      if (st.view !== 'list' || !st.topics) return;
+      const all = readMemory();
+      // ponytail: telegram_topics stops at 2000, so a list that long may be cut: drop nothing then.
+      const kept = st.topics.length < 2000 ? {} : { ...all[st.chatId] };
+      st.topics.forEach((t) => {
+        let s = st.status[t.id] || (t.preview?.video ? 'has' : null);
+        if (s === 'has' && st.hasLinked[t.id]) s = 'link';
+        if (s) kept[t.id] = [s, t.date ?? null];
+        else delete kept[t.id];
+      });
+      all[st.chatId] = kept;
+      try { localStorage.setItem(MEMORY, JSON.stringify(all)); } catch {}
+    };
+
+    /** "has" stays; the other answers only while the topic's newest message is the same. */
+    const recallStatus = () => {
+      const kept = readMemory()[st.chatId];
+      st.topics.forEach((t) => {
+        const [s, date] = Array.isArray(kept?.[t.id]) ? kept[t.id] : [];
+        if (s === 'has' || s === 'link') st.status[t.id] = 'has';
+        else if ((s === 'none' || s === 'link_unknown') && date != null && date === t.date) st.status[t.id] = s;
+        if (s === 'link') st.hasLinked[t.id] = true;
+      });
+    };
+
     const loadTopics = async () => {
       stopScan();
       clearThumbs();
@@ -348,6 +385,8 @@ const TelegramView = (() => {
       if (!ok) return fail(code, () => busy(loadTopics));
       if (chatId !== st.chatId) return;
       st.topics = topics;
+      recallStatus();
+      saveStatus();
     };
 
     // `topicId` 0 is the single "all messages" entry of a chat without topics.
@@ -388,7 +427,10 @@ const TelegramView = (() => {
           && !hasTmeLink(st.topics?.find((t) => t.id === topicId)?.preview?.text)
         ) {
           st.status[topicId] = 'none';
+        } else if (st.next == null && st.urlNext == null && !st.hasUnresolvedLinks && !st.linkError && st.status[topicId] === 'has') {
+          delete st.status[topicId]; // remembered video is gone, but a preview link blocks "none"
         }
+        saveStatus();
         offsetId = st.next;
         urlCursor = st.urlNext;
         skipVideos = st.next == null;
@@ -424,6 +466,7 @@ const TelegramView = (() => {
         st.videos = mergeVideoLists(st.videos, linkedFromChat, chatId);
         st.status[topicId] = 'has';
         st.hasLinked[topicId] = true;
+        saveStatus();
       }
       st.messages = more ? incoming.reverse().concat(keep) : incoming.reverse();
       st.msgNext = batch.nextOffset;
@@ -475,6 +518,7 @@ const TelegramView = (() => {
         if (!before) scan.totals[filter] = page.total;
         scan.next[filter] = page.next;
         scan.calls += 1;
+        saveStatus();
         return true;
       } catch (e) {
         if (gen !== scanGen) return false;
@@ -492,6 +536,7 @@ const TelegramView = (() => {
       if (!scan.unknown) st.topics.forEach((t) => { if (statusOf(t) === 'unknown') st.status[t.id] = 'none'; });
       scan.phase = 'done';
       st.scanned = true;
+      saveStatus();
       render();
     };
 
@@ -532,6 +577,7 @@ const TelegramView = (() => {
     const connect = async (args = {}) => {
       const [ok, authorized, code] = await call('telegram_connect', args);
       if (!ok) return { ok, code };
+      if (!authorized) forget(); // no session, or Telegram just refused the stored one
       st.connected = true;
       st.hasKeys = true;
       return { ok, authorized };
@@ -551,7 +597,10 @@ const TelegramView = (() => {
         st.hasKeys = status.hasKeys;
         if (!status.hasKeys) { st.view = 'keys'; return; }
         st.view = 'phone';
-        if (!status.hasSession) return;
+        if (!status.hasSession) {
+          if (status.enabled !== false) forget(); // switched off reports no session either
+          return;
+        }
         const res = await connect();
         if (!res.ok) {
           retry = () => open();
@@ -737,6 +786,7 @@ const TelegramView = (() => {
         stopScan();
         watched.clear();
         const [ok, revoked, code] = await call('telegram_logout', { forgetKeys: Boolean(forgetKeys) });
+        forget(); // after the call, so a late answer cannot write it back
         st.logout = false;
         if (!ok) return fail(code);
         stopCountdown();
